@@ -1,6 +1,11 @@
 ### CUSTOM ###
 application-local.yml
 tmp
+docs
+scripts
+licenses
+deploy
+LOCAL_DEVELOPMENT.md
 
 HELP.md
 target/
