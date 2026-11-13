@@ -1,0 +1,78 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sharkat
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${SHOWCASE_DB_ADMIN_PASSWORD:?Set SHOWCASE_DB_ADMIN_PASSWORD}
+      PGVECTOR_PASSWORD: ${PGVECTOR_PASSWORD:?Set PGVECTOR_PASSWORD}
+      FOCUSBUDDY_MIGRATIONS_DIR: /opt/focusbuddy/sql
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/showcase/init-db.sh:/docker-entrypoint-initdb.d/10-focusbuddy.sh:ro
+      - ./server/src/main/resources/db/focusbuddy:/opt/focusbuddy/sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "sharkat"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [data]
+
+  backend:
+    image: focusbuddy-backend:${SHOWCASE_REVISION:?Set SHOWCASE_REVISION from the snapshot manifest}
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      SPRING_APPLICATION_JSON: >-
+        {"server":{"forward-headers-strategy":"native","tomcat":{"remoteip":{
+        "internal-proxies":"\\Q${SHOWCASE_PROXY_IP:-172.29.91.2}\\E",
+        "port-header":"X-Forwarded-Port","protocol-header":"X-Forwarded-Proto"}}}}
+      PGVECTOR_URL: jdbc:postgresql://db:5432/sharkat
+      PGVECTOR_USERNAME: focusbuddy_app
+      PGVECTOR_PASSWORD: ${PGVECTOR_PASSWORD:?Set PGVECTOR_PASSWORD}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-not-configured}
+      FOCUSBUDDY_SCHEDULE_QWEN_ENABLED: "false"
+      FOCUSBUDDY_WECHAT_ENABLED: "false"
+    networks: [edge, data]
+
+  web:
+    image: focusbuddy-web:${SHOWCASE_REVISION:?Set SHOWCASE_REVISION from the snapshot manifest}
+    build:
+      context: ./client
+      args:
+        VITE_FOCUSBUDDY_WECHAT_ENABLED: "false"
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      SHOWCASE_DOMAIN: ${SHOWCASE_DOMAIN:?Set SHOWCASE_DOMAIN}
+      SHOWCASE_HTTPS_PORT: ${SHOWCASE_HTTPS_PORT:-8443}
+      NGINX_ENVSUBST_FILTER: ^SHOWCASE_
+    ports:
+      - "${SHOWCASE_BIND_IP:-127.0.0.1}:${SHOWCASE_HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ./deploy/showcase/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ${SHOWCASE_TLS_DIR:?Set SHOWCASE_TLS_DIR}:/etc/focusbuddy/tls:ro
+    networks:
+      edge:
+        ipv4_address: ${SHOWCASE_PROXY_IP:-172.29.91.2}
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: ${SHOWCASE_EDGE_SUBNET:-172.29.91.0/28}
+          # Reserve the trusted web address outside the dynamic pool.
+          ip_range: ${SHOWCASE_EDGE_IP_RANGE:-172.29.91.8/29}
+  data:
+    internal: true
+
+volumes:
+  pgdata:

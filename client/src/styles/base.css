@@ -1,0 +1,7 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { color-scheme: light; background: #fff; }
+body { min-width: 320px; min-height: 100vh; color: #171717; background: #fff; font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+#app { width: 100%; }
+a { text-decoration: none; color: inherit; }
+button { cursor: pointer; }
+button, input, textarea, select { font-family: inherit; }

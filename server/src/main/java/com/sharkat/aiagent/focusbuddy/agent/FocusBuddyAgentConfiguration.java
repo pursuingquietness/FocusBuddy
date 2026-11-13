@@ -1,0 +1,98 @@
+package com.sharkat.aiagent.focusbuddy.agent;
+
+import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeChatProperties;
+import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeConnectionProperties;
+import com.alibaba.cloud.ai.dashscope.api.DashScopeApi;
+import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatModel;
+import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
+import com.sharkat.aiagent.focusbuddy.service.UserPreferenceService;
+import com.sharkat.aiagent.focusbuddy.service.TaskHistoryService;
+import com.sharkat.aiagent.focusbuddy.service.EvidenceValidationService;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.tool.ToolCallback;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.http.client.reactive.JdkClientHttpConnector;
+import org.springframework.retry.support.RetryTemplate;
+import org.springframework.util.StringUtils;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Mono;
+
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.util.concurrent.*;
+
+@Configuration(proxyBeanMethods = false)
+@Profile("focusbuddy | (focusbuddy-dev & !prod)")
+public class FocusBuddyAgentConfiguration {
+    @Bean
+    FocusBuddyPromptContext focusBuddyPromptContext(UserPreferenceService preferences, TaskHistoryService history,
+            ObjectMapper json, @Value("${focusbuddy.agent.context.max-messages:6}") int maxMessages,
+            @Value("${focusbuddy.agent.context.history-limit:3}") int historyLimit,
+            @Value("${focusbuddy.agent.context.max-conversations:64}") int maxConversations) {
+        return new FocusBuddyPromptContext(preferences, history, json, maxMessages, historyLimit, maxConversations);
+    }
+
+    @Bean(destroyMethod = "shutdownNow")
+    ExecutorService focusBuddyAgentWorkers() {
+        return new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new SynchronousQueue<>(),
+                Thread.ofPlatform().daemon(true).name("focusbuddy-agent-", 0).factory(), new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    @Bean
+    FocusBuddyAgent focusBuddyAgent(DashScopeConnectionProperties connection, DashScopeChatProperties chat,
+            @Qualifier("focusBuddyTools") ToolCallback[] tools, CurrentUserProvider identity, ObjectMapper json,
+            @Qualifier("focusBuddyAgentWorkers") ExecutorService workers, FocusBuddyPromptContext context, EvidenceValidationService evidence) {
+        return new FocusBuddyAgent(createModel(connection, chat), tools, identity, json, workers, Duration.ofSeconds(25), 3, 4, context, evidence);
+    }
+
+    // Keep this model private to the agent: no additional global ChatModel bean or mutation of shared defaults.
+    static ChatModel createModel(DashScopeConnectionProperties connection, DashScopeChatProperties chat) {
+        var http = newHttpClient();
+        var factory = new JdkClientHttpRequestFactory(http);
+        factory.setReadTimeout(Duration.ofSeconds(20));
+        var connector = connector(http);
+        var api = DashScopeApi.builder().apiKey(prefer(chat.getApiKey(), connection.getApiKey()))
+                .restClientBuilder(RestClient.builder().requestFactory(factory))
+                .webClientBuilder(WebClient.builder().clientConnector((method, uri, request) ->
+                        Mono.deferContextual(context -> {
+                            var active = context.hasKey(FocusBuddyAgent.STREAM_TRANSPORT)
+                                    ? connector(context.get(FocusBuddyAgent.STREAM_TRANSPORT)) : connector;
+                            return active.connect(method, uri, request);
+                        })));
+        String baseUrl = prefer(chat.getBaseUrl(), connection.getBaseUrl());
+        if (StringUtils.hasText(baseUrl)) api.baseUrl(baseUrl);
+        String workspace = prefer(chat.getWorkspaceId(), connection.getWorkspaceId());
+        if (StringUtils.hasText(workspace)) api.workSpaceId(workspace);
+        var configured = chat.getOptions();
+        var options = DashScopeChatOptions.builder().withModel(configured.getModel())
+                .withMultiModel(configured.getMultiModel()).withEnableThinking(configured.getEnableThinking())
+                .withTemperature(configured.getTemperature()).withTopP(configured.getTopP())
+                .withTopK(configured.getTopK()).withSeed(configured.getSeed())
+                .withRepetitionPenalty(configured.getRepetitionPenalty()).withMaxToken(1536)
+                .withEnableSearch(false).withInternalToolExecutionEnabled(false).build();
+        return DashScopeChatModel.builder().dashScopeApi(api.build()).defaultOptions(options)
+                .retryTemplate(RetryTemplate.builder().maxAttempts(1).build()).build();
+    }
+
+    static HttpClient newHttpClient() {
+        return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    }
+
+    private static JdkClientHttpConnector connector(HttpClient client) {
+        var connector = new JdkClientHttpConnector(client);
+        connector.setReadTimeout(Duration.ofSeconds(20));
+        return connector;
+    }
+
+    private static String prefer(String specific, String common) {
+        return StringUtils.hasText(specific) ? specific : common;
+    }
+}

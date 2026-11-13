@@ -1,0 +1,7 @@
+{
+  "version": "focusbuddy-agent-v3",
+  "baseVersion": "focusbuddy-agent-v2",
+  "assertions": [
+    {"id":"EVID-01","statusComparable":false,"assertion":"返回 VERIFIED_REFERENCES、从仓储重读的事实，以及根据该事实生成的正式正文"}
+  ]
+}

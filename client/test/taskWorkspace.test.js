@@ -1,0 +1,802 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readChatEvents } from '../src/api/chatStream.js'
+import { createTaskWorkspace } from '../src/composables/taskWorkspace.js'
+import { orderedSteps, fromLocalDeadline, toLocalDeadline, isOverdue } from '../src/constants/taskDeadlines.js'
+
+const user = { id: 7, displayName: 'Test A', identityMode: 'LOCAL_DEVELOPMENT' }
+const candidate = { title: 'Prepare meeting', steps: ['Open notes', 'Write one point'], suggestedFirstStep: 'Open notes', suggestedTimeboxSeconds: 120, reason: 'Small action first', evidenceRecordIds: [] }
+const task = { id: 70, title: 'Prepare meeting', steps: [{ id: 71, stepOrder: 1, description: 'Open notes', status: 'TODO' }, { id: 72, stepOrder: 2, description: 'Write one point', status: 'TODO' }], status: 'TODO' }
+const key = '35235885-162c-4cdd-9a1a-e5d3867f3590'
+const failed = (status, code) => Object.assign(new Error('private diagnostic'), { response: { status, data: { code, message: 'private diagnostic' } } })
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
+
+function fixture(overrides = {}, storage = new Map(), options = {}) {
+  const calls = []
+  const api = {
+    getMe: async () => user,
+    suggest: async (description) => { calls.push(['suggest', description]); return candidate },
+    createTask: async (payload, requestKey) => { calls.push(['create', structuredClone(payload), requestKey]); return { ...task, title: payload.title } },
+    getTask: async (id) => { calls.push(['get', id]); return task },
+    ...overrides
+  }
+  const saved = []
+  const persistence = { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) }
+  const workspace = createTaskWorkspace(api, { storage: persistence, createRequestKey: () => key, onSaved: id => saved.push(id), ...options })
+  return { workspace, calls, storage, saved, api }
+}
+
+test('deadline list follows the server cursor and saves a new direction before restarting the list', async () => {
+  const pages = []
+  const saved = []
+  const { workspace } = fixture({
+    listPreferences: async () => [{ key: 'task_deadline_order', value: 'desc', source: 'USER' }],
+    setDeadlineOrder: async (...args) => saved.push(args.slice(0, 2)),
+    listTasks: async query => {
+      pages.push(query)
+      return { items: [{ id: query.cursor ? 8 : 9 }], nextCursor: query.cursor ? null : 'serverCursor' }
+    }
+  }, new Map(), { deadlineScope: 'task' })
+  await workspace.loadTasks()
+  await workspace.loadTasks({ more: true })
+  assert.deepEqual(workspace.state.items.map(item => item.id), [9, 8])
+  await workspace.setDeadlineOrder('asc')
+  assert.deepEqual(pages, [
+    { deadlineOrder: 'desc', cursor: undefined },
+    { deadlineOrder: 'desc', cursor: 'serverCursor' },
+    { deadlineOrder: 'asc', cursor: undefined }
+  ])
+  assert.deepEqual(saved, [['task', 'asc']])
+  assert.deepEqual(workspace.state.items.map(item => item.id), [9])
+})
+
+test('task shuffle sends the loaded version and reloads the first random page', async () => {
+  const calls = []
+  const { workspace } = fixture({
+    listPreferences: async () => [],
+    listTasks: async query => {
+      calls.push(['list', query])
+      return { items: [{ id: 9 }, { id: 8 }], nextCursor: null, orderVersion: query.sort ? 5 : 4 }
+    },
+    reorderTasks: async change => calls.push(['write', change]),
+    setOrderMode: async (scope, mode) => calls.push(['mode', scope, mode])
+  }, new Map(), { deadlineScope: 'task' })
+  await workspace.loadTasks()
+  await workspace.reorder({ action: 'SHUFFLE' })
+  assert.deepEqual(calls, [
+    ['list', { deadlineOrder: 'asc', cursor: undefined }],
+    ['write', { action: 'SHUFFLE', version: 4 }],
+    ['mode', 'task', 'random'],
+    ['list', { sort: 'random', cursor: undefined }]
+  ])
+  assert.equal(workspace.state.taskOrderVersion, 5)
+})
+
+test('deadline creation keeps step alignment and unknown results replay exactly the same UTC payload', async () => {
+  const calls = []
+  const storage = new Map()
+  const api = { createTask: async (payload, requestKey) => {
+    calls.push([structuredClone(payload), requestKey])
+    if (calls.length === 1) throw new Error('lost response')
+    return task
+  } }
+  const first = fixture(api, storage).workspace
+  await first.open()
+  first.state.draft.title = 'Task'
+  first.state.draft.steps.splice(0, 2, 'first', 'second', 'third')
+  first.state.draft.deadlineAt = '2027-01-02T10:00:00.000Z'
+  first.setDraftStepDeadline(1, '2027-01-03T10:00:00.000Z')
+  first.removeStep(0)
+  await first.confirm()
+  const second = fixture(api, storage).workspace
+  await second.open()
+  await second.confirm()
+  assert.deepEqual(calls[0], calls[1])
+  assert.deepEqual(calls[1][0], { title: 'Task', steps: ['second', 'third'],
+    deadlineAt: '2027-01-02T10:00:00.000Z', stepDeadlines: ['2027-01-03T10:00:00.000Z', null] })
+})
+
+test('step deadlines are sorted independently with stable ties, nulls last and explicit overdue states', () => {
+  const due = '2027-01-02T10:00:00.000Z'
+  const local = '2027-01-02T10:30'
+  assert.equal(toLocalDeadline(fromLocalDeadline(local)), local)
+  assert.equal(fromLocalDeadline(''), null)
+  const steps = [{ id: 1, stepOrder: 1 }, { id: 2, stepOrder: 2, deadlineAt: due },
+    { id: 3, stepOrder: 3, deadlineAt: due }, { id: 4, stepOrder: 4, deadlineAt: '2027-01-01T10:00:00Z' }]
+  assert.deepEqual(orderedSteps(steps, 'asc').map(step => step.id), [4, 2, 3, 1])
+  assert.deepEqual(orderedSteps(steps, 'desc').map(step => step.id), [2, 3, 4, 1])
+  assert.equal(isOverdue(due, true, Date.parse(due)), true)
+  assert.equal(isOverdue(due, false, Date.parse(due)), false)
+  assert.equal(isOverdue(null, true, Date.parse(due)), false)
+})
+
+test('generating produces an editable unsaved draft and never confirms it', async () => {
+  const { workspace: w, calls } = fixture()
+  await w.open()
+  w.state.description = 'Prepare tomorrow meeting'
+  await w.generate()
+  assert.equal(w.state.user.id, 7)
+  assert.equal(w.state.savedTask, null)
+  assert.equal(w.state.draft.title, 'Prepare meeting')
+  assert.deepEqual([...w.state.draft.steps], ['Open notes', 'Write one point'])
+  assert.deepEqual(calls, [['suggest', 'Prepare tomorrow meeting']])
+})
+
+test('manual edited confirmation is explicit and only sends the current title and steps', async () => {
+  const { workspace: w, calls, saved, storage } = fixture()
+  await w.open()
+  Object.assign(w.state.draft, { title: ' Edited task ', steps: [' a ', 'b'] })
+  await w.confirm()
+  assert.deepEqual(calls, [['create', { title: 'Edited task', steps: ['a', 'b'] }, key]])
+  assert.equal(w.state.savedTask.id, 70)
+  assert.deepEqual(saved, ['70'])
+  assert.equal(storage.size, 0)
+})
+
+test('model failure preserves existing draft and manual confirmation remains available', async () => {
+  const { workspace: w, calls } = fixture({ suggest: async () => { throw failed(502, 'MODEL_UNAVAILABLE') } })
+  await w.open()
+  Object.assign(w.state.draft, { title: 'Manual task', steps: ['a', 'b'] })
+  w.state.description = 'Help'
+  await w.generate()
+  assert.match(w.state.error, /手动/)
+  assert.doesNotMatch(w.state.error, /private/)
+  assert.equal(w.state.draft.title, 'Manual task')
+  await w.confirm()
+  assert.equal(calls.filter(row => row[0] === 'create').length, 1)
+})
+
+test('validates 1/2/5/6 step and text boundaries before any confirmation', async () => {
+  for (const steps of [['one'], Array(6).fill('a'), ['', 'b'], ['a'.repeat(501), 'b']]) {
+    const { workspace: w, calls } = fixture()
+    await w.open()
+    Object.assign(w.state.draft, { title: 'Task', steps })
+    await w.confirm()
+    assert.ok(w.state.error)
+    assert.equal(calls.length, 0)
+  }
+  for (const length of [2, 5]) {
+    const { workspace: w, calls } = fixture()
+    await w.open()
+    Object.assign(w.state.draft, { title: '😀'.repeat(200), steps: Array.from({ length }, (_, i) => `Step ${i}`) })
+    await w.confirm()
+    assert.equal(calls.length, 1)
+  }
+})
+
+test('identity failure and changed identity cannot send or transfer drafts', async () => {
+  const first = fixture({ getMe: async () => { throw failed(403, 'FORBIDDEN') } })
+  await first.workspace.open()
+  await first.workspace.generate()
+  await first.workspace.confirm()
+  assert.equal(first.calls.length, 0)
+  assert.equal(first.workspace.state.user, null)
+  const { workspace: w, api, calls } = fixture()
+  await w.open()
+  Object.assign(w.state.draft, { title: 'Task', steps: ['a', 'b'] })
+  api.getMe = async () => ({ ...user, id: 8 })
+  await w.confirm()
+  assert.match(w.state.error, /身份.*变化/)
+  assert.equal(calls.length, 0)
+})
+
+test('response lost after commit retries the identical payload and key, including after refresh', async () => {
+  const storage = new Map()
+  const sent = []
+  const first = fixture({ createTask: async (payload, k) => { sent.push([structuredClone(payload), k]); throw new Error('connection lost') } }, storage)
+  await first.workspace.open()
+  Object.assign(first.workspace.state.draft, { title: 'Pending task', steps: ['a', 'b'] })
+  await first.workspace.confirm()
+  assert.ok(first.workspace.state.pending)
+  assert.equal(storage.size, 1)
+  const second = fixture({ createTask: async (payload, k) => { sent.push([structuredClone(payload), k]); return task } }, storage)
+  await second.workspace.open()
+  assert.equal(sent.length, 1, 'refresh must not automatically retry')
+  assert.equal(second.workspace.state.draft.title, 'Pending task')
+  second.workspace.state.draft.title = 'A direct mutation must not change a pending request'
+  await second.workspace.confirm()
+  assert.deepEqual(sent, [[{ title: 'Pending task', steps: ['a', 'b'] }, key], [{ title: 'Pending task', steps: ['a', 'b'] }, key]])
+  assert.equal(storage.size, 0)
+})
+
+test('temporary identity rejection during replay cannot delete an unknown committed request key', async () => {
+  const sent = []
+  let rejectIdentity = false
+  let completed = false
+  let serial = 0
+  const storage = new Map()
+  const w = createTaskWorkspace({
+    getMe: async () => { if (rejectIdentity) throw failed(403, 'FORBIDDEN'); return user },
+    createTask: async (payload, requestKey) => {
+      sent.push([structuredClone(payload), requestKey])
+      if (!completed) { completed = true; throw new Error('response lost after commit') }
+      return task
+    }
+  }, { storage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) },
+    createRequestKey: () => `${key.slice(0, -1)}${serial++}` })
+  await w.open()
+  Object.assign(w.state.draft, { title: 'Pending', steps: ['a', 'b'] })
+  await w.confirm()
+  const original = JSON.stringify(w.state.pending)
+  rejectIdentity = true
+  await w.confirm()
+  assert.equal(JSON.stringify(w.state.pending), original)
+  assert.equal(storage.size, 1)
+  rejectIdentity = false
+  await w.confirm()
+  assert.deepEqual(sent[0], sent[1])
+  assert.equal(serial, 1)
+})
+
+test('generation checks current identity and explicit reopening removes old description', async () => {
+  let generated = 0
+  const { workspace: w, api } = fixture({ suggest: async () => { generated++; return candidate } })
+  await w.open()
+  w.state.description = 'Private task from user A'
+  w.state.suggestion = candidate
+  api.getMe = async () => ({ ...user, id: 8 })
+  await w.generate()
+  assert.equal(generated, 0)
+  assert.equal(w.state.description, '')
+  assert.equal(w.state.suggestion, null)
+  await w.open()
+  assert.equal(w.state.user.id, 8)
+  assert.equal(w.state.description, '')
+})
+
+test('duplicate clicks cannot send a second confirmation while the first is pending', async () => {
+  const reply = deferred()
+  let count = 0
+  const { workspace: w } = fixture({ createTask: async () => { count++; return reply.promise } })
+  await w.open()
+  Object.assign(w.state.draft, { title: 'Task', steps: ['a', 'b'] })
+  const first = w.confirm()
+  const second = w.confirm()
+  await Promise.resolve()
+  reply.resolve(task)
+  await Promise.all([first, second])
+  assert.equal(count, 1)
+})
+
+test('refresh of a saved URL reads its actual server task without generating or saving', async () => {
+  const { workspace: w, calls } = fixture()
+  await w.open('70')
+  assert.equal(w.state.savedTask.id, 70)
+  assert.deepEqual(calls, [['get', '70']])
+})
+
+test('invalid or foreign task URLs never invent saved task data', async () => {
+  for (const id of [null, '', '0', '1/other', '1.5', '9223372036854775808']) {
+    const { workspace: w, calls } = fixture()
+    await w.open(id)
+    assert.equal(w.state.savedTask, null)
+    assert.ok(w.state.error)
+    assert.equal(calls.length, 0)
+  }
+  const { workspace: w } = fixture({ getTask: async () => { throw failed(404, 'NOT_FOUND') } })
+  await w.open('70')
+  assert.equal(w.state.savedTask, null)
+  assert.match(w.state.error, /未找到/)
+})
+
+test('offline mode blocks remote actions and reconnect never automatically retries', async () => {
+  const { workspace: w, calls } = fixture()
+  await w.open()
+  w.setOnline(false)
+  w.state.description = 'Task'
+  Object.assign(w.state.draft, { title: 'Task', steps: ['a', 'b'] })
+  await w.generate()
+  await w.confirm()
+  w.setOnline(true)
+  assert.equal(calls.length, 0)
+  await w.confirm()
+  assert.equal(calls.length, 1)
+})
+
+test('unavailable or corrupt browser storage cannot silently create a replacement intent', async () => {
+  const first = fixture()
+  await first.workspace.open()
+  Object.assign(first.workspace.state.draft, { title: 'Task', steps: ['a', 'b'] })
+  first.storage.set('focusbuddy:pending-task:v1:7', 'broken JSON')
+  const next = fixture({}, first.storage)
+  await next.workspace.open()
+  await next.workspace.confirm()
+  assert.ok(next.workspace.state.recoveryError)
+  assert.equal(next.calls.length, 0)
+  const brokenStorage = { getItem: () => null, setItem: () => { throw new Error('denied') }, removeItem: () => {} }
+  let count = 0
+  const w = createTaskWorkspace({ getMe: async () => user, createTask: async () => { count++; return task } }, { storage: brokenStorage, createRequestKey: () => key })
+  await w.open()
+  Object.assign(w.state.draft, { title: 'Task', steps: ['a', 'b'] })
+  await w.confirm()
+  assert.equal(count, 0)
+  assert.match(w.state.error, /暂存/)
+})
+
+test('late responses and disposed workspaces cannot overwrite a later task page', async () => {
+  const reply = deferred()
+  let signal
+  const { workspace: w } = fixture({ suggest: async (_, options) => { signal = options.signal; return reply.promise } })
+  await w.open()
+  w.state.description = 'Task'
+  const pending = w.generate()
+  await Promise.resolve()
+  await w.open('70')
+  assert.equal(signal.aborted, true)
+  reply.resolve(candidate)
+  await pending
+  assert.equal(w.state.savedTask.id, 70)
+  assert.equal(w.state.draft.title, '')
+  w.dispose()
+  await w.generate()
+  assert.equal(w.state.savedTask.id, 70)
+})
+
+
+test('cursor pages preserve server order, deduplicate and retain the cursor after failure', async () => {
+  const seen = []
+  let fail = true
+  const { workspace: w } = fixture({ listTasks: async ({ beforeId }) => {
+    seen.push(beforeId)
+    if (beforeId && fail) { fail = false; throw new Error('lost page') }
+    return beforeId ? { items: [{ id: 8 }, { id: 7 }], nextBeforeId: null }
+      : { items: [{ id: 9 }, { id: 8 }], nextBeforeId: 8 }
+  } })
+  await w.loadTasks()
+  assert.deepEqual(w.state.items.map(t => t.id), [9, 8])
+  await w.loadTasks({ more: true })
+  assert.equal(w.state.nextBeforeId, 8)
+  assert.deepEqual(w.state.items.map(t => t.id), [9, 8])
+  assert.ok(w.state.error)
+  await w.loadTasks({ more: true })
+  assert.deepEqual(w.state.items.map(t => t.id), [9, 8, 7])
+  await w.loadTasks({ more: true })
+  assert.deepEqual(seen, [undefined, 8, 8])
+})
+
+test('empty lists stay empty and list reads never create or restore a task intent', async () => {
+  const { workspace: w, calls, storage } = fixture({ listTasks: async () => ({ items: [], nextBeforeId: null }) })
+  await w.loadTasks()
+  assert.deepEqual(w.state.items, [])
+  assert.equal(w.state.savedTask, null)
+  assert.equal(storage.size, 0)
+  assert.equal(calls.some(call => call[0] === 'create'), false)
+})
+
+test('step completion is explicit, prevents duplicate clicks and never completes the parent', async () => {
+  let resolve
+  let requests = 0
+  const original = { id: 70, status: 'TODO', steps: [{ id: 71, status: 'TODO' }, { id: 72, status: 'TODO' }] }
+  const { workspace: w } = fixture({ getTask: async () => original, completeStep: async () => {
+    requests++; return new Promise(done => { resolve = done })
+  } })
+  await w.open('70')
+  const pending = w.completeStep(71)
+  await new Promise(done => setImmediate(done))
+  await w.completeStep(71)
+  assert.equal(requests, 1)
+  assert.equal(w.state.savedTask.steps[0].status, 'TODO')
+  resolve({ ...original, steps: [{ id: 71, status: 'COMPLETED' }, original.steps[1]] })
+  await pending
+  assert.equal(w.state.savedTask.steps[0].status, 'COMPLETED')
+  assert.equal(w.state.savedTask.status, 'TODO')
+})
+
+test('task completion applies the server result and does not mark remaining steps complete', async () => {
+  const original = { id: 70, status: 'TODO', steps: [{ id: 71, status: 'TODO' }] }
+  let writes = 0
+  const { workspace: w } = fixture({ getTask: async () => original, completeTask: async () => {
+    writes++; return { ...original, status: 'COMPLETED' }
+  } })
+  await w.open('70')
+  await w.completeTask()
+  await w.completeTask()
+  assert.equal(writes, 1)
+  assert.equal(w.state.savedTask.status, 'COMPLETED')
+  assert.equal(w.state.savedTask.steps[0].status, 'TODO')
+})
+
+test('cancel conflict preserves the task and a subsequent explicit reload reads the server', async () => {
+  let reads = 0
+  const original = { id: 70, status: 'TODO', steps: [] }
+  const { workspace: w } = fixture({ getTask: async () => ({ ...original, version: ++reads }),
+    cancelTask: async () => { throw { response: { status: 409, data: { code: 'CONFLICT' } } } } })
+  await w.open('70')
+  await w.cancelTask()
+  assert.equal(w.state.savedTask.status, 'TODO')
+  assert.match(w.state.error, /专注|状态/)
+  await w.open('70')
+  assert.equal(reads, 2)
+  assert.equal(w.state.savedTask.version, 2)
+})
+
+test('successful cancellation synchronizes loaded summaries from the server', async () => {
+  const original = { id: 70, status: 'TODO', steps: [] }
+  const { workspace: w } = fixture({ listTasks: async () => ({ items: [original], nextBeforeId: null }),
+    getTask: async () => original, cancelTask: async () => ({ ...original, status: 'CANCELLED' }) })
+  await w.loadTasks()
+  await w.selectTask(70)
+  await w.cancelTask()
+  assert.equal(w.state.savedTask.status, 'CANCELLED')
+  assert.equal(w.state.items[0].status, 'CANCELLED')
+})
+
+test('identity change blocks task mutations and discards visible data from the former user', async () => {
+  let identityReads = 0
+  let writes = 0
+  const { workspace: w } = fixture({ getMe: async () => (++identityReads === 1 ? user : { ...user, id: 8 }),
+    completeTask: async () => { writes++; return task } })
+  await w.open('70')
+  await w.completeTask()
+  assert.equal(writes, 0)
+  assert.equal(w.state.savedTask, null)
+  assert.match(w.state.error, /身份/)
+})
+
+// Chat shares the existing workspace, identity checks and confirmed task writer.
+const conversation = '65b420cf-75fb-4c8d-9c9f-67c02bb30b28'
+const chatReply = (toolResults = [], extra = {}) => ({ reply: '请核对结果。', toolResults, conversationId: conversation,
+  evidence_record_ids: [], evidence_status: 'GENERAL_ADVICE', evidence_records: [], ...extra })
+const pendingTool = () => ({ toolName: 'create_micro_task', result: { code: 'PENDING_CONFIRMATION',
+  pendingAction: { type: 'CREATE_MICRO_TASK', requestId: key,
+    candidate: { title: 'Agent task', category: 'study', steps: ['Open paper', 'Write a question'] } }, task: null } })
+
+test('chat posts only a message then continues the returned conversation, never saving or starting', async () => {
+  const sent = []
+  const { workspace: w, calls } = fixture({ chat: async payload => { sent.push(payload); return chatReply() } })
+  await w.open()
+  w.state.description = '  Check my task  '
+  await w.sendChat()
+  assert.deepEqual(sent, [{ message: 'Check my task' }])
+  assert.deepEqual(w.state.messages.map(m => m.role), ['user', 'assistant'])
+  assert.equal(w.state.messages[1].text, '请核对结果。')
+  w.state.description = 'And now?'
+  await w.sendChat()
+  assert.deepEqual(sent[1], { message: 'And now?', conversationId: conversation })
+  assert.equal(calls.length, 0)
+})
+
+test('pending action needs explicit adoption and the original edited confirmation writer with a fresh key', async () => {
+  const { workspace: w, calls, storage } = fixture({ chat: async () => chatReply([pendingTool()]) })
+  await w.open()
+  w.state.description = 'Help me prepare'
+  await w.sendChat()
+  assert.equal(w.state.draft.title, '')
+  assert.equal(w.state.pending, null)
+  assert.equal(storage.size, 0)
+  assert.equal(calls.length, 0)
+  await w.useChatCandidate(1, 0)
+  assert.equal(w.state.draft.title, 'Agent task')
+  assert.equal(w.state.draft.category, 'study')
+  w.state.draft.title = 'Edited agent task'
+  await w.confirm()
+  assert.deepEqual(calls, [['create', { title: 'Edited agent task', category: 'study', steps: ['Open paper', 'Write a question'] }, key]])
+  assert.equal(w.state.savedTask.id, 70)
+})
+
+test('chat read results expose only allowed fields and do not treat raw history as verified evidence', async () => {
+  const secret = 'PRIVATE_TOKEN'
+  const tools = [
+    { toolName: 'get_task_status', result: { code: 'OK', task: { id: 70, status: 'TODO', stepCount: 2, completedStepCount: 0, token: secret }, session: null, token: secret } },
+    { toolName: 'get_user_preferences', result: { code: 'OK', preferences: [{ key: 'reply_style', value: '简短', source: 'USER', token: secret }] } },
+    { toolName: 'get_recent_task_records', result: { code: 'OK', records: [{ event_id: '21', task_title: secret }] } },
+    { toolName: 'terminal', result: { code: 'OK', token: secret } }
+  ]
+  const { workspace: w } = fixture({ chat: async () => chatReply(tools) })
+  await w.open(); w.state.description = 'Read'; await w.sendChat()
+  const reply = w.state.messages[1]
+  assert.equal(reply.tools.length, 4)
+  assert.equal(reply.tools[0].task.id, 70)
+  assert.deepEqual(reply.tools[1].preferences, [{ key: 'reply_style', value: '简短' }])
+  assert.equal(reply.evidence.length, 0)
+  assert.match(reply.tools[3].summary, /不支持|无法/)
+  assert.doesNotMatch(JSON.stringify(reply), /PRIVATE_TOKEN/)
+})
+
+test('only matching server-verified evidence is shown, with decimal string IDs unchanged', async () => {
+  const record = { event_id: '9223372036854775807', event_time: '2026-11-01T10:00:00Z', event_type: 'USER_REPORTED_NOT_STARTED',
+    task_id: 70, task_title: 'Paper', category: 'study', current_task_status: 'TODO', reported_started: false, session_id: null, planned_duration_seconds: null }
+  const { workspace: w, api } = fixture({ chat: async () => chatReply([], { evidence_record_ids: [record.event_id], evidence_status: 'VERIFIED_REFERENCES', evidence_records: [record] }) })
+  await w.open(); w.state.description = 'Evidence'; await w.sendChat()
+  assert.equal(w.state.messages[1].evidence[0].eventId, '9223372036854775807')
+  assert.equal(w.state.messages[1].evidence[0].reportedStarted, false)
+  api.chat = async () => chatReply([], { evidence_record_ids: ['22'], evidence_status: 'VERIFIED_REFERENCES', evidence_records: [record] })
+  w.state.description = 'Bad evidence'; await w.sendChat()
+  assert.equal(w.state.messages.length, 3)
+  assert.ok(w.state.error)
+})
+
+test('empty and invalid replies stay failed, retain the draft and never invent an assistant message', async () => {
+  for (const response of [null, chatReply([], { reply: '  ' }), chatReply([], { conversationId: 'bad' })]) {
+    const { workspace: w, calls } = fixture({ chat: async () => response })
+    await w.open(); Object.assign(w.state.draft, { title: 'Manual', steps: ['a', 'b'] })
+    w.state.notice = '建议已生成。'; w.state.description = 'Hello'; await w.sendChat()
+    assert.equal(w.state.notice, '')
+    assert.ok(w.state.error)
+    assert.equal(w.state.messages.length, 1)
+    assert.equal(w.state.messages[0].status, 'failed')
+    assert.equal(w.state.draft.title, 'Manual')
+    assert.equal(calls.length, 0)
+  }
+})
+
+test('timeout has a sanitized explicit retry without duplicating the user row or auto saving', async () => {
+  let count = 0
+  const { workspace: w, calls } = fixture({ chat: async () => { if (++count === 1) throw failed(504, 'MODEL_TIMEOUT'); return chatReply() } })
+  await w.open(); w.state.description = 'Hello'; await w.sendChat()
+  assert.match(w.state.error, /超时/)
+  assert.doesNotMatch(w.state.error, /private/)
+  assert.equal(count, 1)
+  await w.sendChat({ retry: true })
+  assert.equal(count, 2)
+  assert.deepEqual(w.state.messages.map(m => m.role), ['user', 'assistant'])
+  assert.equal(calls.length, 0)
+})
+
+test('failed tool codes are rendered as failures and SAVED from chat cannot become a local save result', async () => {
+  for (const tool of [ { toolName: 'get_task_status', result: { code: 'UNAVAILABLE', message: 'private diagnostic' } },
+    { toolName: 'create_micro_task', result: { code: 'SAVED', task: { id: 70, status: 'TODO', stepCount: 2 } } } ]) {
+    const { workspace: w, calls } = fixture({ chat: async () => chatReply([tool]) })
+    await w.open(); w.state.description = 'Read'; await w.sendChat()
+    assert.equal(w.state.messages[1].tools[0].kind, 'error')
+    assert.doesNotMatch(JSON.stringify(w.state.messages[1].tools), /private diagnostic/)
+    assert.equal(w.state.savedTask, null)
+    assert.equal(calls.length, 0)
+  }
+})
+
+test('chat blocks duplicate submission and ignores a disposed late response', async () => {
+  const wait = deferred(); let count = 0
+  const { workspace: w } = fixture({ chat: async () => { count++; return wait.promise } })
+  await w.open(); w.state.description = 'Hello'
+  const first = w.sendChat(); await new Promise(resolve => setImmediate(resolve))
+  await w.sendChat(); assert.equal(count, 1)
+  w.dispose(); wait.resolve(chatReply()); await first
+  assert.equal(w.state.messages.filter(m => m.role === 'assistant').length, 0)
+})
+
+test('identity changes during chat discard the reply, transcript and candidate before display', async () => {
+  const wait = deferred()
+  const { workspace: w, api } = fixture({ chat: async () => wait.promise })
+  await w.open(); w.state.description = 'Hello'
+  const request = w.sendChat(); await new Promise(resolve => setImmediate(resolve))
+  api.getMe = async () => ({ ...user, id: 8 })
+  wait.resolve(chatReply([pendingTool()])); await request
+  assert.equal(w.state.messages.length, 0)
+  assert.equal(w.state.draft.title, '')
+  assert.equal(w.state.user, null)
+  assert.match(w.state.error, /身份.*变化/)
+})
+
+test('a restored unknown save cannot be replaced by chat or an old candidate', async () => {
+  const { workspace: w, api, calls } = fixture({ chat: async () => chatReply([pendingTool()]) })
+  await w.open(); w.state.description = 'Create'; await w.sendChat(); await w.useChatCandidate(1, 0)
+  api.createTask = async () => { throw new Error('lost response') }
+  await w.confirm()
+  const payload = JSON.stringify(w.state.pending)
+  w.state.description = 'Other'; await w.sendChat(); await w.useChatCandidate(1, 0)
+  assert.equal(JSON.stringify(w.state.pending), payload)
+  assert.equal(calls.length, 0)
+})
+
+test('agent category survives unknown-save reload and retry with the same request key', async () => {
+  const storage = new Map()
+  const first = fixture({ chat: async () => chatReply([pendingTool()]), createTask: async () => { throw new Error('lost') } }, storage)
+  await first.workspace.open(); first.workspace.state.description = 'Create'; await first.workspace.sendChat()
+  await first.workspace.useChatCandidate(1, 0); await first.workspace.confirm()
+  const second = fixture({}, storage); await second.workspace.open(); await second.workspace.confirm()
+  assert.deepEqual(second.calls[0], ['create', { title: 'Agent task', category: 'study', steps: ['Open paper', 'Write a question'] }, key])
+})
+
+test('legacy generation after an identity change also clears the previous chat transcript', async () => {
+  const { workspace: w, api } = fixture({ chat: async () => chatReply([pendingTool()]) })
+  await w.open(); w.state.description = 'Create'; await w.sendChat()
+  api.getMe = async () => ({ ...user, id: 8 })
+  w.state.description = 'Generate'; await w.generate()
+  assert.equal(w.state.messages.length, 0)
+  assert.equal(w.state.conversationId, null)
+  assert.equal(w.state.user, null)
+})
+
+test('candidate adoption rechecks identity and hides old chat when identity is no longer accessible', async () => {
+  const { workspace: w, api, calls } = fixture({ chat: async () => chatReply([pendingTool()]) })
+  await w.open(); w.state.description = 'Create'; await w.sendChat()
+  api.getMe = async () => { throw failed(403, 'FORBIDDEN') }
+  await w.useChatCandidate(1, 0)
+  assert.equal(w.state.messages.length, 0)
+  assert.equal(w.state.draft.title, '')
+  assert.equal(w.state.user, null)
+  assert.equal(calls.length, 0)
+})
+
+test('a failed new suggestion clears the previous success notice and retains its candidate', async () => {
+  const { workspace: w, api } = fixture()
+  await w.open(); w.state.description = 'First'; await w.generate()
+  assert.ok(w.state.notice)
+  api.suggest = async () => { throw failed(503, 'MODEL_UNAVAILABLE') }
+  w.state.description = 'Second'; await w.generate()
+  assert.ok(w.state.error); assert.equal(w.state.notice, '')
+  assert.equal(w.state.draft.title, candidate.title)
+})
+
+test('stream preview is provisional, cancellation aborts it, and retry reuses the user row', async () => {
+  const entered = deferred()
+  const late = deferred()
+  let requests = 0
+  const { workspace: w, calls } = fixture({
+    chatStream: async (_, { onEvent, signal }) => {
+      if (++requests === 1) {
+        onEvent({ type: 'delta', data: { text: '<img src=x>' } })
+        entered.resolve(signal)
+        return late.promise
+      }
+      onEvent({ type: 'tool', data: { toolName: 'create_micro_task', phase: 'running', arguments: 'private' } })
+      return chatReply([pendingTool()])
+    }
+  }, new Map(), { streamChat: true })
+  await w.open()
+  w.state.description = 'Create'
+  const pending = w.sendChat()
+  const signal = await entered.promise
+  assert.equal(w.state.chatPreview.text, '<img src=x>')
+  assert.equal(w.state.messages.length, 1)
+  await w.sendChat()
+  assert.equal(requests, 1)
+  w.cancelChat()
+  assert.equal(signal.aborted, true)
+  assert.equal(w.state.chatPreview, null)
+  assert.equal(w.state.messages[0].status, 'cancelled')
+  late.resolve(chatReply())
+  await pending
+  assert.equal(w.state.messages.length, 1)
+  await w.sendChat({ retry: true })
+  assert.equal(w.state.messages.length, 2)
+  assert.equal(w.state.messages[1].tools[0].kind, 'candidate')
+  assert.equal(w.state.draft.title, '')
+  assert.equal(calls.length, 0)
+})
+
+test('offline and interrupted streams clear provisional text and never auto-retry', async () => {
+  const entered = deferred()
+  let attempts = 0
+  const { workspace: w } = fixture({
+    chatStream: async (_, { signal, onEvent }) => {
+      attempts++
+      onEvent({ type: 'delta', data: { text: 'temporary' } })
+      if (attempts === 1) await new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true })
+        entered.resolve()
+      })
+      throw Object.assign(new Error('private'), { code: 'STREAM_INTERRUPTED' })
+    }
+  }, new Map(), { streamChat: true })
+  await w.open(); w.state.description = 'Test'
+  const pending = w.sendChat()
+  await entered.promise
+  w.setOnline(false)
+  await pending
+  assert.equal(w.state.chatPreview, null)
+  assert.equal(w.state.messages[0].status, 'failed')
+  w.setOnline(true)
+  assert.equal(attempts, 1)
+  await w.sendChat({ retry: true })
+  assert.equal(w.state.messages.length, 1)
+  assert.equal(w.state.chatPreview, null)
+  assert.match(w.state.error, /连接中断/)
+})
+
+test('app_error after a delta never commits the preview to chat history', async () => {
+  const { workspace: w } = fixture({
+    chatStream: (_, { onEvent }) => readChatEvents(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('event: delta\ndata: {"text":"provisional"}\n\n'
+          + 'event: app_error\ndata: {"code":"INVALID_EVIDENCE"}\n\n'))
+        controller.close()
+      }
+    }), onEvent)
+  }, new Map(), { streamChat: true })
+  await w.open()
+  w.state.description = 'Check my evidence'
+  await w.sendChat()
+  assert.equal(w.state.chatPreview, null)
+  assert.deepEqual(w.state.messages.map(message => [message.role, message.status]), [['user', 'failed']])
+})
+
+const sseFrame = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+const previewFrames = sseFrame('delta', { text: '临时' }) + sseFrame('delta', { text: '内容' })
+const readFixtureEvents = (source, onEvent) => readChatEvents(new ReadableStream({
+  start(controller) {
+    controller.enqueue(new TextEncoder().encode(source))
+    controller.close()
+  }
+}), onEvent)
+
+test('several deltas and duplicate done frames commit only the first validated reply', async () => {
+  const { workspace: w, calls } = fixture({
+    chatStream: (_, { onEvent }) => readFixtureEvents(previewFrames
+      + sseFrame('done', chatReply([], { reply: '正式回答' }))
+      + sseFrame('done', chatReply([pendingTool()], { reply: '重复的结束事件' })), onEvent)
+  }, new Map(), { streamChat: true })
+  await w.open()
+  w.state.description = 'Fixture'
+  await w.sendChat()
+  assert.deepEqual(w.state.messages.map(message => message.text), ['Fixture', '正式回答'])
+  assert.equal(w.state.chatPreview, null)
+  assert.equal(w.state.messages[1].tools.length, 0)
+  assert.deepEqual(calls, [])
+})
+
+test('several deltas are cleared after invalid evidence, model timeout, EOF or malformed done', async () => {
+  for (const ending of [
+    sseFrame('app_error', { code: 'INVALID_EVIDENCE' }),
+    sseFrame('app_error', { code: 'MODEL_TIMEOUT' }),
+    '',
+    sseFrame('done', { reply: 'missing validated fields' })
+  ]) {
+    const { workspace: w, calls } = fixture({
+      chatStream: (_, { onEvent }) => readFixtureEvents(previewFrames + ending, onEvent)
+    }, new Map(), { streamChat: true })
+    await w.open()
+    w.state.description = 'Fixture'
+    await w.sendChat()
+    assert.equal(w.state.chatPreview, null)
+    assert.deepEqual(w.state.messages.map(message => [message.role, message.status]), [['user', 'failed']])
+    assert.equal(w.state.conversationId, null)
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('late events from a cancelled request cannot change the active preview or its final reply', async () => {
+  const entries = [deferred(), deferred()]
+  const endings = [deferred(), deferred()]
+  let count = 0
+  const { workspace: w } = fixture({
+    chatStream: (_, options) => {
+      const index = count++
+      entries[index].resolve(options)
+      return endings[index].promise
+    }
+  }, new Map(), { streamChat: true })
+  await w.open()
+  w.state.description = 'Fixture'
+  const old = w.sendChat()
+  const oldStream = await entries[0].promise
+  w.cancelChat()
+  w.cancelChat()
+  assert.equal(oldStream.signal.aborted, true)
+  const next = w.sendChat({ retry: true })
+  const nextStream = await entries[1].promise
+  nextStream.onEvent({ type: 'delta', data: { text: '当前预览' } })
+  oldStream.onEvent({ type: 'delta', data: { text: '过期预览' } })
+  endings[0].resolve(chatReply([], { reply: '过期回答' }))
+  await old
+  assert.equal(w.state.chatPreview.text, '当前预览')
+  endings[1].resolve(chatReply([], { reply: '当前回答' }))
+  await next
+  assert.deepEqual(w.state.messages.map(message => message.text), ['Fixture', '当前回答'])
+  assert.equal(w.state.chatPreview, null)
+})
+
+test('disposing a workspace aborts the stream and clears the preview before late completion', async () => {
+  const entered = deferred()
+  const done = deferred()
+  const { workspace: w } = fixture({
+    chatStream: (_, options) => {
+      entered.resolve(options)
+      return done.promise
+    }
+  }, new Map(), { streamChat: true })
+  await w.open()
+  w.state.description = 'Fixture'
+  const pending = w.sendChat()
+  const stream = await entered.promise
+  stream.onEvent({ type: 'delta', data: { text: '卸载前预览' } })
+  w.dispose()
+  assert.equal(stream.signal.aborted, true)
+  assert.equal(w.state.chatPreview, null)
+  stream.onEvent({ type: 'delta', data: { text: '卸载后预览' } })
+  done.resolve(chatReply([pendingTool()]))
+  await pending
+  assert.deepEqual(w.state.messages.map(message => [message.role, message.status]), [['user', 'cancelled']])
+  assert.equal(w.state.busy, '')
+})

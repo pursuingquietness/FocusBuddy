@@ -1,0 +1,256 @@
+{
+  "version": "focusbuddy-schedule-v1",
+  "historySource": "src/test/resources/focusbuddy/eval/agent-baseline.json",
+  "historyReplay": "seven_schedule_selectors_reused",
+  "cases": [
+    {
+      "id": "ADAPTER-01",
+      "category": "qwen_adapter",
+      "selector": "agent.QwenScheduleModelTest#distinguishesDisabledAndMissingKeyWithoutCallingModel",
+      "input": "关闭 AI，或打开 AI 但缺有效 Key",
+      "assertion": "分别返回 AI_DISABLED 和 API_KEY_MISSING；模型零调用",
+      "metrics": [
+        "adapter"
+      ]
+    },
+    {
+      "id": "ADAPTER-02",
+      "category": "qwen_adapter",
+      "selector": "agent.QwenScheduleModelTest#logsAvailableMetadataWithoutRecordingPayloads",
+      "input": "固定 stop 响应及合成 Token",
+      "assertion": "仅调用一次；记录耗时、结束原因、长度及 Token，日志省略正文与 Prompt",
+      "metrics": [
+        "adapter"
+      ]
+    },
+    {
+      "id": "ADAPTER-03",
+      "category": "qwen_adapter",
+      "selector": "agent.QwenScheduleModelTest#separatesProviderFailureAndInvalidResponse",
+      "input": "模型抛供应商异常，再模拟 finish_reason=length",
+      "assertion": "分别分类请求失败和响应异常，各一次模型调用且不泄露异常载荷",
+      "metrics": [
+        "adapter"
+      ]
+    },
+    {
+      "id": "ADAPTER-04",
+      "category": "qwen_adapter",
+      "selector": "agent.QwenScheduleModelTest#distinguishesPoolRejectionFromTimeoutAndCancelsTheWait",
+      "input": "线程池占满，已有工作超过注入的等待预算",
+      "assertion": "新请求拒绝且不调用模型；原请求超时并尝试中断；合计一次模型调用",
+      "metrics": [
+        "adapter"
+      ]
+    },
+    {
+      "id": "ADAPTER-05",
+      "category": "qwen_adapter",
+      "selector": "agent.QwenScheduleModelTest#providerTransportTimeoutIsAlsoClassifiedAsTimeout",
+      "input": "模型抛包含 SocketTimeoutException 的异常",
+      "assertion": "分类超时且模型只调用一次",
+      "metrics": [
+        "adapter"
+      ]
+    },
+    {
+      "id": "ADAPTER-06",
+      "category": "qwen_adapter",
+      "selector": "agent.QwenScheduleModelTest#sharedTaskSuggestionWorkersRejectScheduleWithoutCallingChat",
+      "input": "两个任务拆解占用真实共享池，发起日程模型请求",
+      "assertion": "日程记录 MODEL_BUSY、模型未开始；两次拆解都能完成",
+      "metrics": [
+        "adapter",
+        "sharedPool"
+      ]
+    },
+    {
+      "id": "ADAPTER-07",
+      "category": "qwen_adapter",
+      "selector": "agent.QwenScheduleModelTest#classifiesEmptyResponseWithoutRetry",
+      "input": "模型返回零候选的响应",
+      "assertion": "分类 MODEL_RESPONSE_INVALID，无输出，无重试",
+      "metrics": [
+        "adapter"
+      ]
+    },
+    {
+      "id": "QWEN-01",
+      "category": "qwen_service",
+      "selector": "auth.AuthenticationPostgresTest#scheduleFollowsBothSavedOrdersValidatesModelAndKeepsConfirmedPlanUntilAccepted",
+      "input": "沿用 SCH-01；未知任务、合法草稿、两级自定义与随机顺序、DDL 变更",
+      "assertion": "未知任务降级，合法草稿仅在确认后成为正式日程；保存的顺序与变更得到应用",
+      "environment": "postgres",
+      "metrics": [
+        "hard",
+        "invalidRef",
+        "protected",
+        "order"
+      ]
+    },
+    {
+      "id": "QWEN-02",
+      "category": "qwen_service",
+      "selector": "auth.AuthenticationPostgresTest#scheduleReportsDistinctFallbackReasonsAndStillReturnsRuleDrafts",
+      "input": "沿用 SCH-03；超时、拒绝、坏 JSON、缺字段、覆盖不完整与未请求 AI",
+      "assertion": "各类独立记录；规则草稿覆盖两个步骤；正式日程未改变",
+      "environment": "postgres",
+      "metrics": [
+        "hard",
+        "protected"
+      ]
+    },
+    {
+      "id": "QWEN-03",
+      "category": "qwen_service",
+      "selector": "auth.AuthenticationPostgresTest#scheduleReportsTwoModelCallsBeforeOneVersionConflict",
+      "input": "沿用 SCH-04；同一版本两个并发请求进入模型",
+      "assertion": "各调用一次且均在事务外；只有一个保存；另一条 409 并有重复调用证据",
+      "environment": "postgres",
+      "metrics": [
+        "race"
+      ]
+    },
+    {
+      "id": "QWEN-04",
+      "category": "qwen_service",
+      "selector": "auth.AuthenticationPostgresTest#scheduleSkipsModelOutsideCandidateAndWindowGates",
+      "input": "零项、无窗口、40 项与 42 项",
+      "assertion": "仅 40 项调用模型一次；零项、无窗口和超限有各自日志；仍生成规则草稿",
+      "environment": "postgres"
+    },
+    {
+      "id": "QWEN-05",
+      "category": "qwen_service",
+      "selector": "auth.AuthenticationPostgresTest#scheduleRejectsHardModelViolationsAndKeepsConfirmedPlan",
+      "input": "已确认手动休息块；跳过/失败状态、错误字段类型、未知步骤、窗口外、重叠、逆序、重复、超时限、合法替代",
+      "assertion": "所有违规降级并保留规则块与已确认块；合法替代为未确认 QWEN 草稿；分类正确",
+      "environment": "postgres",
+      "metrics": [
+        "hard",
+        "overlap",
+        "order",
+        "protected",
+        "duplicate",
+        "invalidRef"
+      ]
+    },
+    {
+      "id": "RULES-01",
+      "category": "rules",
+      "selector": "schedule.SchedulePlannerTest#rejectsOverlapForeignReferencesDeadlineAndRepeatedExecution",
+      "input": "沿用 SCH-02；重叠、未知引用、过期、重复块",
+      "assertion": "逐条违反硬约束的输入均被拒绝",
+      "metrics": [
+        "hard",
+        "overlap",
+        "duplicate",
+        "invalidRef"
+      ]
+    },
+    {
+      "id": "RULES-02",
+      "category": "rules",
+      "selector": "schedule.SchedulePlannerTest#leavesAnImpossibleStepAndItsSuccessorUnplannedAndUsesRemainingTime",
+      "input": "当前步不可行、后续步骤尚未执行且其他任务仍可执行",
+      "assertion": "当前和后续均不安排，剩余时段仍可用",
+      "metrics": [
+        "hard",
+        "order",
+        "infeasible"
+      ]
+    },
+    {
+      "id": "RULES-03",
+      "category": "rules",
+      "selector": "schedule.SchedulePlannerTest#keepsFixedBlocksAndPlacesInTheSelectedSequence",
+      "input": "固定块和有序候选争用时段",
+      "assertion": "保留固定块，按顺序使用剩余时间",
+      "metrics": [
+        "hard",
+        "order",
+        "protected",
+        "overlap"
+      ]
+    },
+    {
+      "id": "RULES-04",
+      "category": "rules",
+      "selector": "auth.AuthenticationPostgresTest#scheduleHonorsTaskDeadlinesWithoutResortingStepsAndReportsUnplanned",
+      "input": "晚 DDL 任务先创建，紧急子步骤排在前置步骤之后，缺估时且容量不足；另有已完成和取消任务",
+      "assertion": "任务按 DDL，步骤按已知顺序；估时回退正确；未排项明确列出；终态任务不进入草稿",
+      "environment": "postgres",
+      "metrics": [
+        "hard",
+        "order",
+        "infeasible",
+        "overlap"
+      ]
+    },
+    {
+      "id": "RULES-05",
+      "category": "rules",
+      "selector": "auth.AuthenticationPostgresTest#scheduleCannotMoveOrDeleteABlockDuringItsFocusSession",
+      "input": "已有正式块正执行专注",
+      "assertion": "时间块不可移动或删除，且正式计划仍在",
+      "environment": "postgres",
+      "metrics": [
+        "hard",
+        "protected"
+      ]
+    },
+    {
+      "id": "RULES-06",
+      "category": "rules",
+      "selector": "auth.AuthenticationPostgresTest#scheduleRejectsOvernightConflictsAndStaleConcurrentEdits",
+      "input": "手动跨夜安排与相邻日或并发更新冲突",
+      "assertion": "防止跨日重叠、拒绝过期写入，拒绝更新保留原安排",
+      "environment": "postgres",
+      "metrics": [
+        "hard",
+        "overlap",
+        "protected"
+      ]
+    },
+    {
+      "id": "FEEDBACK-01",
+      "category": "feedback",
+      "selector": "auth.AuthenticationPostgresTest#scheduleFeedbackAddsOnlyTheLinkedStepAndKeepsExistingBlocks",
+      "input": "沿用 SCH-05；反馈关联有序步骤、原手动安排；拒绝、提醒失败、并发确认",
+      "assertion": "候选仅增加合法目标，拒绝不改正式块/提醒；提醒失败回滚；并发仅一次确认",
+      "environment": "postgres",
+      "metrics": [
+        "feedbackSafety",
+        "hard",
+        "order",
+        "protected",
+        "duplicate"
+      ]
+    },
+    {
+      "id": "FEEDBACK-02",
+      "category": "feedback",
+      "selector": "auth.AuthenticationPostgresTest#scheduleFeedbackRejectsMissingSpaceAndChangedEvidenceWithoutReplacingTheDraft",
+      "input": "沿用 SCH-06；跨用户、无效、变更反馈与无空档",
+      "assertion": "拒绝非法操作并保留原草稿；有效有空档时生成规则补排",
+      "environment": "postgres",
+      "metrics": [
+        "feedbackSafety",
+        "infeasible",
+        "invalidRef"
+      ]
+    },
+    {
+      "id": "FEEDBACK-03",
+      "category": "feedback",
+      "selector": "auth.AuthenticationPostgresTest#scheduleFeedbackCannotConfirmAfterTaskStepOrScheduleChanges",
+      "input": "沿用 SCH-07；旧反馈草稿的来源版本发生变化",
+      "assertion": "正式确认返回冲突，不替换正式日程",
+      "environment": "postgres",
+      "metrics": [
+        "feedbackSafety",
+        "protected"
+      ]
+    }
+  ]
+}

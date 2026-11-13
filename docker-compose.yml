@@ -1,0 +1,54 @@
+# 后端独立运行示例。
+# 变量从 .env 读取（模板见 .env.example）；不要把真实密码或 API Key 写进本文件或提交。
+# 该示例运行后端和 PostgreSQL；真实模型服务位于容器外。
+services:
+  db:
+    ports:
+      - "127.0.0.1:15432:5432"
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: sharkat
+      POSTGRES_USER: ${PGVECTOR_USERNAME:-sharkat}
+      POSTGRES_PASSWORD: ${PGVECTOR_PASSWORD:?请在 .env 中设置 PGVECTOR_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # 仅空卷首次初始化执行。已有卷按 LOCAL_DEVELOPMENT.md 逐项迁移。
+      - ./server/src/main/resources/db/focusbuddy/V001__create_core_tables.sql:/docker-entrypoint-initdb.d/10-V001.sql:ro
+      - ./server/src/main/resources/db/focusbuddy/V002__create_user_preference.sql:/docker-entrypoint-initdb.d/20-V002.sql:ro
+      - ./server/src/main/resources/db/focusbuddy/V003__password_authentication.sql:/docker-entrypoint-initdb.d/30-V003.sql:ro
+      - ./server/src/main/resources/db/focusbuddy/V004__wechat_authentication.sql:/docker-entrypoint-initdb.d/40-V004.sql:ro
+      - ./server/src/main/resources/db/focusbuddy/V005__task_deadlines.sql:/docker-entrypoint-initdb.d/50-V005.sql:ro
+      - ./server/src/main/resources/db/focusbuddy/V006__persistent_task_order.sql:/docker-entrypoint-initdb.d/60-V006.sql:ro
+      - ./server/src/main/resources/db/focusbuddy/V007__daily_schedule.sql:/docker-entrypoint-initdb.d/70-V007.sql:ro
+      - ./server/src/main/resources/db/focusbuddy/V008__schedule_reminders.sql:/docker-entrypoint-initdb.d/80-V008.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d sharkat"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      PGVECTOR_URL: jdbc:postgresql://db:5432/sharkat
+      PGVECTOR_USERNAME: ${PGVECTOR_USERNAME}
+      PGVECTOR_PASSWORD: ${PGVECTOR_PASSWORD}
+      # 不配 Key 也能启动；生成任务候选会失败，其余只读接口不受影响。
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-not-configured}
+      FOCUSBUDDY_SCHEDULE_QWEN_ENABLED: ${FOCUSBUDDY_SCHEDULE_QWEN_ENABLED:-false}
+      FOCUSBUDDY_WECHAT_ENABLED: ${FOCUSBUDDY_WECHAT_ENABLED:-false}
+      FOCUSBUDDY_WECHAT_APP_ID: ${FOCUSBUDDY_WECHAT_APP_ID:-}
+      FOCUSBUDDY_WECHAT_APP_SECRET: ${FOCUSBUDDY_WECHAT_APP_SECRET:-}
+      FOCUSBUDDY_WECHAT_ENVIRONMENT: ${FOCUSBUDDY_WECHAT_ENVIRONMENT:-release}
+    ports:
+      # 只绑定本机回环；不要直接暴露到公网。
+      - "127.0.0.1:8123:8123"
+
+volumes:
+  pgdata:

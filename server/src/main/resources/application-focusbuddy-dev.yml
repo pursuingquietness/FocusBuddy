@@ -1,0 +1,26 @@
+# Explicit opt-in: activate local,focusbuddy-dev together. This is not real login.
+spring:
+  config:
+    activate:
+      on-profile: '!prod'
+  session:
+    jdbc:
+      cleanup-cron: '-'
+server:
+  address: 127.0.0.1
+  forward-headers-strategy: none
+focusbuddy:
+  agent:
+    context:
+      # Process-local short-term window; business preferences/history are reread from SQL every request.
+      max-messages: 6
+      history-limit: 3
+      max-conversations: 64
+  dev:
+    user-id: ${FOCUSBUDDY_DEV_USER_ID}
+  expiry:
+    # Bounded background scan for naturally due RUNNING sessions; set enabled=false to rely on lazy expiry only.
+    enabled: ${FOCUSBUDDY_EXPIRY_ENABLED:true}
+    batch-size: ${FOCUSBUDDY_EXPIRY_BATCH_SIZE:50}
+    fixed-delay-ms: ${FOCUSBUDDY_EXPIRY_FIXED_DELAY_MS:60000}
+    initial-delay-ms: ${FOCUSBUDDY_EXPIRY_INITIAL_DELAY_MS:30000}

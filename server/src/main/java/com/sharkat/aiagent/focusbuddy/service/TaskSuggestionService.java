@@ -1,0 +1,78 @@
+package com.sharkat.aiagent.focusbuddy.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestion;
+import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionRequest;
+import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
+import com.sharkat.aiagent.focusbuddy.model.UserStatus;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.time.Duration;
+import java.util.UUID;
+import java.util.concurrent.*;
+
+import static com.sharkat.aiagent.focusbuddy.service.TaskSuggestionException.Reason.*;
+
+/** No transaction or persistence: generating a candidate never confirms a task. */
+public final class TaskSuggestionService {
+    private static final Logger LOG = LoggerFactory.getLogger(TaskSuggestionService.class);
+    private final CurrentUserProvider identity;
+    private final TaskSuggestionModel model;
+    private final ObjectMapper json;
+    private final ExecutorService workers;
+    private final Duration timeout;
+
+    public TaskSuggestionService(CurrentUserProvider identity, TaskSuggestionModel model, ObjectMapper json,
+                                 ExecutorService workers, Duration timeout) {
+        if (timeout.isNegative() || timeout.isZero()) throw new IllegalArgumentException("Positive timeout required");
+        this.identity = identity;
+        this.model = model;
+        this.json = json;
+        this.workers = workers;
+        this.timeout = timeout;
+    }
+
+    public TaskSuggestion suggest(String description) {
+        String input = new TaskSuggestionRequest(description).description();
+        var user = identity.currentUser();
+        if (user == null || user.status() != UserStatus.ACTIVE) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        String requestId = UUID.randomUUID().toString();
+        long start = System.nanoTime();
+        String outcome = "INTERNAL_ERROR";
+        Future<String> pending = null;
+        try {
+            pending = workers.submit(() -> model.generate(input));
+            var suggestion = TaskSuggestion.parse(pending.get(timeout.toMillis(), TimeUnit.MILLISECONDS), json);
+            outcome = "SUCCESS";
+            return suggestion;
+        } catch (RejectedExecutionException failure) {
+            outcome = MODEL_BUSY.name();
+            throw new TaskSuggestionException(MODEL_BUSY);
+        } catch (TimeoutException failure) {
+            pending.cancel(true);
+            outcome = MODEL_TIMEOUT.name();
+            throw new TaskSuggestionException(MODEL_TIMEOUT);
+        } catch (InterruptedException failure) {
+            if (pending != null) pending.cancel(true);
+            Thread.currentThread().interrupt();
+            outcome = MODEL_UNAVAILABLE.name();
+            throw new TaskSuggestionException(MODEL_UNAVAILABLE);
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof TaskSuggestionException modelFailure) {
+                outcome = modelFailure.reason().name();
+                throw modelFailure;
+            }
+            outcome = MODEL_UNAVAILABLE.name();
+            throw new TaskSuggestionException(MODEL_UNAVAILABLE);
+        } catch (TaskSuggestionException failure) {
+            outcome = failure.reason().name();
+            throw failure;
+        } finally {
+            LOG.info("Task suggestion request={}, outcome={}, elapsedMs={}", requestId, outcome,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+        }
+    }
+}

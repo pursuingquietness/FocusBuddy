@@ -1,0 +1,9 @@
+{
+  "version": "focusbuddy-agent-v2",
+  "baseVersion": "focusbuddy-agent-v1",
+  "assertions": [
+    {"id":"TOOL-02","statusComparable":true,"assertion":"返回 INVALID_ARGUMENT，任务及会话业务读取均为 0 次"},
+    {"id":"TOOL-03","statusComparable":true,"assertion":"数字字符串返回 INVALID_ARGUMENT，任务及会话业务读取均为 0 次"},
+    {"id":"TOOL-05","statusComparable":false,"assertion":"模型调用 3 轮、工具实际执行 2 次；末轮拒绝执行并返回 AGENT_LIMIT_REACHED"}
+  ]
+}

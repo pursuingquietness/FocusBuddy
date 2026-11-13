@@ -1,0 +1,8 @@
+{
+  "pages": ["pages/confirm/index"],
+  "window": {
+    "navigationBarTitleText": "FocusBuddy",
+    "navigationBarBackgroundColor": "#ffffff",
+    "navigationBarTextStyle": "black"
+  }
+}

@@ -1,0 +1,68 @@
+spring:
+  application:
+    name: sharkat-ai-agent
+  profiles:
+    active: local
+    group:
+      local: focusbuddy
+      prod: focusbuddy
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeEmbeddingAutoConfiguration
+  session:
+    timeout: 30m
+    jdbc:
+      initialize-schema: never
+      table-name: ${focusbuddy.database.schema:focusbuddy}.spring_session
+  datasource:
+    url: ${PGVECTOR_URL:jdbc:postgresql://127.0.0.1:5432/sharkat}
+    username: ${PGVECTOR_USERNAME:sharkat}
+    password: ${PGVECTOR_PASSWORD:}
+  ai:
+    retry:
+      max-attempts: 2
+      backoff:
+        initial-interval: 1s
+        max-interval: 3s
+    dashscope:
+      # 需要替换为你自己的 key
+      api-key: ${DASHSCOPE_API_KEY:not-configured}
+      chat:
+        options:
+          model: qwen3.8-flash
+          # 此模型需走多模态接口；切换纯文本模型时应设为 false。
+          multi-model: true
+          enable-thinking: false
+focusbuddy:
+  wechat:
+    enabled: ${FOCUSBUDDY_WECHAT_ENABLED:false}
+    app-id: ${FOCUSBUDDY_WECHAT_APP_ID:}
+    app-secret: ${FOCUSBUDDY_WECHAT_APP_SECRET:}
+    environment: ${FOCUSBUDDY_WECHAT_ENVIRONMENT:release}
+server:
+  port: 8123
+  servlet:
+    context-path: /api
+    session:
+      tracking-modes: cookie
+      cookie:
+        name: FOCUSBUDDY_SESSION
+        http-only: true
+        secure: true
+        same-site: lax
+        path: /api
+# 修改日志级别，查看 Spring AI 更多调用细节
+logging:
+  level:
+    org.springframework.ai: INFO
+---
+spring:
+  config:
+    activate:
+      on-profile: 'local & !prod'
+server:
+  servlet:
+    session:
+      cookie:
+        secure: false

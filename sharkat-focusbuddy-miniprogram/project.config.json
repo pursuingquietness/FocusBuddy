@@ -1,0 +1,6 @@
+{
+  "description": "FocusBuddy 微信扫码确认",
+  "compileType": "miniprogram",
+  "appid": "touristappid",
+  "setting": { "urlCheck": true, "es6": true }
+}

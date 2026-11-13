@@ -1,0 +1,73 @@
+### CUSTOM ###
+application-local.yml
+tmp
+
+HELP.md
+target/
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### STS ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+
+### IntelliJ IDEA ###
+.idea
+*.iws
+*.iml
+*.ipr
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+### VS Code ###
+.vscode/
+
+/server/config/application-local.yml
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+output/
+tmp_resume*.png
+
+.local/
+
+# Local configuration, keys, databases, archives and raw receipts
+application-local.yaml
+application-local.properties
+*.jar
+*.jar.original
+!/server/.mvn/wrapper/maven-wrapper.jar
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.jceks
+*.keystore
+*.ppk
+*.dump
+*.bak
+*.db
+*.sqlite*
+*.zip
+*.7z
+*.tar
+*.tgz
+*.tar.gz
+docs/acceptance/

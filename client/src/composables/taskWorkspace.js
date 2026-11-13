@@ -1,0 +1,630 @@
+import { reactive } from 'vue'
+import { isTrustedUser } from '../api/focusbuddy.js'
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const text = value => typeof value === 'string' ? value.trim() : ''
+const flowError = code => Object.assign(new Error(code), { code })
+const validText = (value, limit) => value.length > 0 && !value.includes('\0') && [...value].length <= limit
+const emptyDraft = () => ({ title: '', steps: ['', ''] })
+const taskId = value => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
+
+function normalizeDraft(draft) {
+  const title = text(draft?.title)
+  if (!validText(title, 200) || !Array.isArray(draft?.steps) || draft.steps.length < 2 || draft.steps.length > 5) throw flowError('INVALID_DRAFT')
+  const steps = draft.steps.map(text)
+  if (steps.some(step => !validText(step, 500))) throw flowError('INVALID_DRAFT')
+  const category = draft?.category == null ? undefined : text(draft.category)
+  if (category !== undefined && !validText(category, 64)) throw flowError('INVALID_DRAFT')
+  const deadlineAt = normalizeDeadline(draft.deadlineAt)
+  if (draft.stepDeadlines != null && (!Array.isArray(draft.stepDeadlines) || draft.stepDeadlines.length !== steps.length)) {
+    throw flowError('INVALID_DEADLINE')
+  }
+  const stepDeadlines = draft.stepDeadlines?.map(normalizeDeadline)
+  return { title, ...(category === undefined ? {} : { category }), steps,
+    ...(deadlineAt ? { deadlineAt } : {}), ...(stepDeadlines?.some(Boolean) ? { stepDeadlines } : {}) }
+}
+
+function normalizeDeadline(value) {
+  if (value == null) return null
+  if (typeof value !== 'string' || !Number.isFinite(Date.parse(value)) || !value.endsWith('Z')) {
+    throw flowError('INVALID_DEADLINE')
+  }
+  return new Date(value).toISOString()
+}
+
+const orderAllowed = value => ['asc', 'desc'].includes(value)
+const rankedMode = value => ['custom', 'random'].includes(value)
+const orderVersion = value => Number.isSafeInteger(value) && value >= 0
+
+const positiveNumber = value => Number.isSafeInteger(value) && value > 0
+const taskStatuses = ['TODO', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED']
+const sessionStatuses = ['RUNNING', 'PAUSED', 'ENDED', 'CANCELLED']
+const invalidChat = () => { throw flowError('INVALID_CHAT_RESPONSE') }
+const toolNames = { get_task_status: '任务状态查询', get_user_preferences: '偏好查询',
+  get_recent_task_records: '历史记录查询', create_micro_task: '任务候选' }
+
+// Project actual tool output, never render raw JSON, provider diagnostics or confirmation context.
+function chatTool(tool) {
+  const known = Object.hasOwn(toolNames, tool?.toolName)
+  const name = known ? toolNames[tool.toolName] : '未知工具'
+  const result = tool?.result
+  const failure = summary => ({ name, kind: 'error', summary })
+  if (!known) return failure('此工具不支持展示，未执行前端业务操作。')
+  if (result?.code === 'PENDING_CONFIRMATION' && tool.toolName === 'create_micro_task') {
+    const action = result.pendingAction
+    if (action?.type !== 'CREATE_MICRO_TASK' || !UUID.test(action.requestId)) return failure('候选格式无法识别，请手动填写任务。')
+    try { return { name, kind: 'candidate', summary: '等待你选择、编辑并确认保存，尚未创建任务。', candidate: normalizeDraft(action.candidate) } }
+    catch { return failure('候选格式无法识别，请手动填写任务。') }
+  }
+  if (tool.toolName === 'create_micro_task') return failure('聊天未确认保存任务，请以任务详情或下方确认保存结果为准。')
+  if (result?.code !== 'OK') {
+    return failure(({ NOT_FOUND: '未找到当前用户可访问的记录。', FORBIDDEN: '当前身份无法读取此记录。', INVALID_ARGUMENT: '查询参数不合要求，请调整后重试。' })[result?.code] || '工具读取失败，请稍后重试；手动任务操作仍可使用。')
+  }
+  if (tool.toolName === 'get_task_status') {
+    const t = result.task
+    if (!positiveNumber(t?.id) || !taskStatuses.includes(t.status) || !Number.isInteger(t.stepCount) || t.stepCount < 2 || t.stepCount > 5
+        || !Number.isInteger(t.completedStepCount) || t.completedStepCount < 0 || t.completedStepCount > t.stepCount) return failure('任务查询结果无法识别。')
+    const task = { id: t.id, status: t.status, stepCount: t.stepCount, completedStepCount: t.completedStepCount }
+    const s = result.session
+    if (s != null && (!positiveNumber(s.id) || !sessionStatuses.includes(s.status) || !Number.isInteger(s.remainingSeconds) || s.remainingSeconds < 0)) return failure('专注查询结果无法识别。')
+    return { name, kind: 'read', summary: '已读取当前用户的任务状态。', task,
+      session: s == null ? null : { id: s.id, status: s.status, remainingSeconds: s.remainingSeconds } }
+  }
+  if (tool.toolName === 'get_user_preferences') {
+    if (!Array.isArray(result.preferences)) return failure('偏好查询结果无法识别。')
+    const preferences = result.preferences.filter(p => p?.key === 'reply_style' && p.source === 'USER' && ['简短', '详细'].includes(p.value))
+      .map(p => ({ key: p.key, value: p.value }))
+    return { name, kind: 'read', summary: preferences.length ? '已读取明确保存的回复风格。' : '没有可展示的回复风格偏好。', preferences }
+  }
+  if (!Array.isArray(result.records) || result.records.length > 10) return failure('历史查询结果无法识别。')
+  return { name, kind: 'read', summary: '读取到 ' + result.records.length + ' 条候选历史记录；仅下方经服务端复验的引用可作为依据。' }
+}
+
+function chatResponse(response) {
+  if (!validText(text(response?.reply), 4000) || !UUID.test(response?.conversationId) || !Array.isArray(response.toolResults) || response.toolResults.length > 4
+      || !Array.isArray(response.evidence_record_ids) || !Array.isArray(response.evidence_records)) invalidChat()
+  const ids = response.evidence_record_ids
+  const records = response.evidence_records
+  if (ids.length > 10 || new Set(ids).size !== ids.length || ids.some(id => !taskId(id))) invalidChat()
+  if (response.evidence_status === 'GENERAL_ADVICE') {
+    if (ids.length || records.length) invalidChat()
+  } else if (response.evidence_status !== 'VERIFIED_REFERENCES' || !ids.length || ids.length !== records.length) invalidChat()
+  const evidence = records.map((record, index) => {
+    if (record?.event_id !== ids[index] || !positiveNumber(record.task_id) || !validText(text(record.task_title), 200)
+        || !taskStatuses.includes(record.current_task_status) || typeof record.reported_started !== 'boolean'
+        || record.event_type !== (record.reported_started ? 'USER_REPORTED_STARTED' : 'USER_REPORTED_NOT_STARTED')
+        || typeof record.event_time !== 'string' || !Number.isFinite(Date.parse(record.event_time))) invalidChat()
+    return { eventId: record.event_id, eventTime: record.event_time, taskId: record.task_id, title: record.task_title,
+      status: record.current_task_status, reportedStarted: record.reported_started }
+  })
+  return { role: 'assistant', text: response.reply, tools: response.toolResults.map(chatTool), evidence, conversationId: response.conversationId }
+}
+
+function identityId(user) {
+  if (!isTrustedUser(user)) throw flowError('FORBIDDEN')
+  return String(user.id)
+}
+
+function message(error) {
+  const code = error.response?.data?.code || error.code
+  const messages = {
+    INVALID_DRAFT: '请填写 1–200 字的标题，以及 2–5 个小步骤（每步最多 500 字）。',
+    INVALID_DEADLINE: '请选择有效的截止日期和时间。',
+    INVALID_DESCRIPTION: '请输入 1–2000 字的任务描述。',
+    INVALID_CHAT_RESPONSE: 'AI 未返回有效答复或引用，请手动重试；任务草稿已保留。',
+    STREAM_INTERRUPTED: '对话连接中断，未完成的回复已清除。可手动重试。',
+    INVALID_EVIDENCE: 'AI 回复中的引用未通过校验，请手动重试。',
+    EVIDENCE_UNAVAILABLE: '历史依据暂时无法复验，未展示相关引用，请稍后重试。',
+    ECONNABORTED: '对话等待超时，结果尚未确认；可手动重试，或继续编辑并确认任务。',
+    ETIMEDOUT: '对话等待超时，结果尚未确认；可手动重试。',
+    INVALID_REQUEST: '输入不合要求，请检查任务内容。',
+    INVALID_TASK_ID: '任务编号不正确，请从已保存的任务链接进入。',
+    INVALID_RESPONSE: '返回内容暂时无法识别，请保留当前页面后重试。',
+    FORBIDDEN: '当前本机开发身份不可用，请检查后端的开发配置。',
+    IDENTITY_CHANGED: '当前身份已变化，请刷新页面后继续；原待确认请求已保留。',
+    NOT_FOUND: '未找到当前用户可访问的任务。',
+    STORAGE_UNAVAILABLE: '服务暂时无法读取数据库，请稍后重试。',
+    MODEL_UNAVAILABLE: 'AI 暂时不可用，你仍可手动填写并保存任务。',
+    INVALID_MODEL_OUTPUT: 'AI 建议格式不合要求，你仍可手动填写并保存任务。',
+    MODEL_TIMEOUT: 'AI 等待超时，你仍可手动填写任务，或稍后再次生成。',
+    MODEL_BUSY: 'AI 正在处理其他请求，请稍后再试，也可以手动填写。',
+    CONFLICT: '保存请求发生冲突，已保留原请求，请核对后重试。',
+    OFFLINE: '当前网络已断开，内容已保留；恢复连接后请手动重试。',
+    LOCAL_STORAGE: '浏览器无法暂存本次保存请求，请检查浏览器存储设置后重试。',
+    BROKEN_PENDING: '浏览器中的待确认请求无法读取，已停止保存以免重复创建。'
+  }
+  if (messages[code]) return messages[code]
+  if (error.response?.status === 404) return messages.NOT_FOUND
+  if (error.response?.status === 403) return messages.FORBIDDEN
+  return '请求未能完成，请检查连接后重试；已有内容会保留。'
+}
+
+export function createTaskWorkspace(api, { storage, createRequestKey = () => crypto.randomUUID(), onSaved = () => {}, initiallyOnline = true, deadlineScope, streamChat = false } = {}) {
+  const state = reactive({ user: null, description: '', draft: emptyDraft(), suggestion: null, savedTask: null,
+    items: [], nextBeforeId: null, nextCursor: null, deadlineOrder: 'asc', orderMode: 'deadline',
+    taskOrderVersion: null, stepOrdering: null, listLoaded: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
+    pending: null, busy: '', error: '', notice: '', online: initiallyOnline, recoveryError: false })
+  let disposed = false
+  let sequence = 0
+  let controller
+  let chatIndex
+  const storageKey = id => `focusbuddy:pending-task:v1:${id}`
+  const current = operation => !disposed && operation.sequence === sequence
+  const start = busy => {
+    const next = ++sequence
+    controller?.abort()
+    controller = new AbortController()
+    state.busy = busy
+    state.error = ''
+    return { sequence: next, signal: controller.signal }
+  }
+  const finish = operation => { if (current(operation)) state.busy = '' }
+  const report = (operation, error) => { if (current(operation)) state.error = message(error) }
+  const mayAct = () => !disposed && !!state.user && !state.busy && !state.savedTask && !state.recoveryError
+  const requireOnline = () => { if (!state.online) throw flowError('OFFLINE') }
+  const freezePending = (id, key, payload) => Object.freeze({ userId: id, key,
+    payload: Object.freeze({ ...payload, steps: Object.freeze([...payload.steps]),
+      ...(payload.stepDeadlines ? { stepDeadlines: Object.freeze([...payload.stepDeadlines]) } : {}) }) })
+
+  async function readOrderSettings(options) {
+    const preferences = await api.listPreferences(options)
+    if (!Array.isArray(preferences)) throw flowError('INVALID_RESPONSE')
+    const deadline = preferences.find(row => row?.key === deadlineScope + '_deadline_order')?.value
+    const mode = preferences.find(row => row?.key === deadlineScope + '_order_mode')?.value
+    return { deadlineOrder: orderAllowed(deadline) ? deadline : 'asc', orderMode: rankedMode(mode) ? mode : 'deadline' }
+  }
+
+  function clearPending() {
+    try { storage.removeItem(storageKey(identityId(state.user))) } catch {
+      state.notice = '服务器结果已确认，但浏览器临时记录未能清除；请保留已保存的任务链接。'
+    }
+    state.pending = null
+  }
+
+  async function open(id) {
+    if (disposed) return
+    const operation = start('loading')
+    Object.assign(state, { user: null, description: '', savedTask: null, stepOrdering: null, draft: emptyDraft(), suggestion: null, pending: null, notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null })
+    try {
+      requireOnline()
+      const user = await api.getMe({ signal: operation.signal })
+      if (!current(operation)) return
+      const owner = identityId(user)
+      state.user = user
+      if (id !== undefined) {
+        if (!taskId(id)) throw flowError('INVALID_TASK_ID')
+        const saved = await api.getTask(id, { signal: operation.signal })
+        if (!current(operation)) return
+        if (!Number.isSafeInteger(saved?.id) || String(saved.id) !== id || !Array.isArray(saved.steps)) throw flowError('INVALID_RESPONSE')
+        state.savedTask = saved
+        if (deadlineScope === 'step') {
+          const options = { signal: operation.signal }
+          const [settings, ordering] = await Promise.allSettled([readOrderSettings(options), api.getStepOrder(id, options)])
+          if (current(operation)) {
+            Object.assign(state, settings.status === 'fulfilled' ? settings.value : { deadlineOrder: 'asc', orderMode: 'deadline' })
+            if (ordering.status === 'fulfilled') state.stepOrdering = validateStepOrdering(ordering.value, saved.steps)
+            if (settings.status === 'rejected' || ordering.status === 'rejected') {
+              state.notice = '暂时无法恢复微步骤排序设置，请刷新任务重试。'
+            }
+          }
+        }
+      } else {
+        try {
+          const raw = storage.getItem(storageKey(owner))
+          if (raw !== null) {
+            const restored = JSON.parse(raw)
+            if (restored.userId !== owner || !UUID.test(restored.key)) throw flowError('BROKEN_PENDING')
+            const payload = normalizeDraft(restored.payload)
+            state.pending = freezePending(owner, restored.key, payload)
+            state.draft = { ...payload, steps: [...payload.steps] }
+            state.notice = '上次保存的结果尚待确认。重试会核对同一次请求，不会新建一份重复任务。'
+          }
+        } catch {
+          state.recoveryError = true
+          throw flowError('BROKEN_PENDING')
+        }
+      }
+    } catch (error) { report(operation, error) } finally { finish(operation) }
+  }
+
+  async function generate() {
+    if (!mayAct() || state.pending) return
+    const operation = start('generating')
+    state.notice = ''
+    try {
+      requireOnline()
+      const description = text(state.description)
+      if (!validText(description, 2000)) throw flowError('INVALID_DESCRIPTION')
+      const latest = await api.getMe({ signal: operation.signal })
+      if (!current(operation)) return
+      if (identityId(latest) !== identityId(state.user)) {
+        clearAssistant()
+        state.user = null
+        throw flowError('IDENTITY_CHANGED')
+      }
+      const suggestion = await api.suggest(description, { signal: operation.signal })
+      if (!current(operation)) return
+      const draft = normalizeDraft(suggestion)
+      state.draft = draft
+      state.suggestion = suggestion
+      state.notice = '建议已生成。可以修改标题和步骤，再确认保存。'
+    } catch (error) { report(operation, error) } finally { finish(operation) }
+  }
+
+  async function sendChat({ retry = false } = {}) {
+    if (!mayAct() || state.pending) return
+    const previous = retry ? state.chatRetry : null
+    if (retry && !previous) return
+    const input = previous?.message || text(state.description)
+    const operation = start('chatting')
+    state.notice = ''
+    chatIndex = undefined
+    let index = previous?.index
+    try {
+      requireOnline()
+      if (!validText(input, 2000)) throw flowError('INVALID_DESCRIPTION')
+      if (!await checkIdentity(operation)) return
+      if (index === undefined) {
+        state.messages = state.messages.slice(-38)
+        index = state.messages.push({ role: 'user', text: input, status: 'pending' }) - 1
+      } else state.messages[index].status = 'pending'
+      chatIndex = index
+      state.chatRetry = { message: input, index }
+      const request = { message: input, ...(state.conversationId ? { conversationId: state.conversationId } : {}) }
+      const options = { signal: operation.signal }
+      if (streamChat) state.chatPreview = { text: '', tools: [] }
+      const response = streamChat
+        ? await api.chatStream(request, { ...options, onEvent: event => updateChatPreview(operation, event) })
+        : await api.chat(request, options)
+      if (!current(operation)) return
+      state.chatPreview = null
+      if (!await checkIdentity(operation)) return
+      const reply = chatResponse(response)
+      state.messages[index].status = 'sent'
+      state.messages.push(reply)
+      state.conversationId = reply.conversationId
+      state.chatRetry = null
+      if (text(state.description) === input) state.description = ''
+    } catch (error) {
+      if (current(operation)) {
+        if (index !== undefined && state.messages[index]?.role === 'user') state.messages[index].status = 'failed'
+        if (error.response?.status === 403 || error.code === 'FORBIDDEN') { clearAssistant(); state.user = null }
+        state.error = message(error)
+      }
+    } finally {
+      if (current(operation)) {
+        chatIndex = undefined
+        state.chatPreview = null
+        finish(operation)
+      }
+    }
+  }
+
+  function updateChatPreview(operation, { type, data }) {
+    if (!current(operation) || !state.chatPreview) return
+    const preview = state.chatPreview
+    if (type === 'delta') {
+      if (typeof data.text !== 'string' || preview.text.length + data.text.length > 8000) invalidChat()
+      preview.text += data.text
+    } else if (type === 'tool' && Object.hasOwn(toolNames, data.toolName)) {
+      const name = toolNames[data.toolName]
+      if (data.phase === 'running') {
+        if (preview.tools.length >= 4) invalidChat()
+        preview.text = ''
+        preview.tools.push({ name, phase: 'running' })
+      } else if (data.phase === 'finished') {
+        const tool = preview.tools.find(tool => tool.name === name && tool.phase === 'running')
+        if (tool) tool.phase = 'finished'
+      }
+    }
+  }
+
+  function cancelChat(offline = false) {
+    if (!streamChat || state.busy !== 'chatting') return
+    sequence++
+    controller?.abort()
+    if (state.messages[chatIndex]?.role === 'user') state.messages[chatIndex].status = offline ? 'failed' : 'cancelled'
+    chatIndex = undefined
+    state.chatPreview = null
+    state.busy = ''
+    state.notice = offline ? '' : '本次生成已取消。'
+    state.error = offline ? message(flowError('OFFLINE')) : ''
+  }
+
+  async function useChatCandidate(messageIndex, toolIndex) {
+    if (!mayAct() || state.pending) return
+    const tool = state.messages[messageIndex]?.tools?.[toolIndex]
+    if (tool?.kind !== 'candidate') return
+    const operation = start('reading')
+    try {
+      requireOnline()
+      if (!await checkIdentity(operation)) return
+      state.draft = normalizeDraft(tool.candidate)
+      state.suggestion = null
+      state.notice = '候选已放入编辑区，尚未保存。请核对后点击“确认保存任务”。'
+    } catch (error) { report(operation, error) } finally { finish(operation) }
+  }
+
+  function clearAssistant() {
+    Object.assign(state, { messages: [], conversationId: null, chatRetry: null, chatPreview: null, draft: emptyDraft(), suggestion: null, description: '' })
+  }
+
+  async function confirm() {
+    if (!mayAct()) return
+    const operation = start('saving')
+    let createdHere = false
+    let postStarted = false
+    try {
+      requireOnline()
+      const payload = state.pending?.payload || normalizeDraft(state.draft)
+      const latest = await api.getMe({ signal: operation.signal })
+      if (!current(operation)) return
+      const owner = identityId(state.user)
+      if (identityId(latest) !== owner) { clearAssistant(); state.user = null; throw flowError('IDENTITY_CHANGED') }
+      if (!state.pending) {
+        const key = createRequestKey()
+        if (!UUID.test(key)) throw flowError('LOCAL_STORAGE')
+        const pending = freezePending(owner, key, payload)
+        try { storage.setItem(storageKey(owner), JSON.stringify(pending)) } catch { throw flowError('LOCAL_STORAGE') }
+        state.pending = pending
+        createdHere = true
+      }
+      postStarted = true
+      const saved = await api.createTask(state.pending.payload, state.pending.key, { signal: operation.signal })
+      if (!current(operation)) return
+      if (!Number.isSafeInteger(saved?.id) || saved.id <= 0 || !Array.isArray(saved.steps)) throw flowError('INVALID_RESPONSE')
+      state.savedTask = saved
+      clearPending()
+      state.notice = '任务已保存。刷新此链接会重新从服务器读取。'
+      try { await onSaved(String(saved.id)) } catch { state.notice = '任务已保存，请保留下方任务链接；地址栏暂未更新。' }
+    } catch (error) {
+      // A rejected replay or identity check cannot disprove a previous unknown commit.
+      if (current(operation) && createdHere && postStarted && [400, 403].includes(error.response?.status) && state.pending) clearPending()
+      report(operation, error)
+    } finally { finish(operation) }
+  }
+
+  const positiveId = value => Number.isSafeInteger(value) && value > 0
+  const readableTask = (task, id) => {
+    if (!positiveId(task?.id) || String(task.id) !== String(id) || !Array.isArray(task.steps)) throw flowError('INVALID_RESPONSE')
+    return task
+  }
+  async function checkIdentity(operation) {
+    let latest
+    try { latest = await api.getMe({ signal: operation.signal }) }
+    catch (error) {
+      if (current(operation) && error.response?.status === 403) { clearAssistant(); state.user = null }
+      throw error
+    }
+    if (!current(operation)) return false
+    if (state.user && identityId(latest) !== identityId(state.user)) {
+      clearAssistant()
+      Object.assign(state, { user: null, savedTask: null, items: [], nextBeforeId: null, nextCursor: null,
+        taskOrderVersion: null, stepOrdering: null, listLoaded: false })
+      throw flowError('IDENTITY_CHANGED')
+    }
+    identityId(latest)
+    state.user = latest
+    return true
+  }
+
+  async function loadTasks({ more = false, order, mode } = {}) {
+    const deadlines = deadlineScope === 'task'
+    const cursor = deadlines ? state.nextCursor : state.nextBeforeId
+    if (disposed || state.busy || (more && (!state.listLoaded || cursor === null))) return
+    const operation = start('listing')
+    state.notice = ''
+    try {
+      requireOnline()
+      if (!await checkIdentity(operation)) return
+      const options = { signal: operation.signal }
+      let direction = state.deadlineOrder
+      let displayMode = state.orderMode
+      if (deadlines && !more) {
+        if (orderAllowed(order)) {
+          await api.setDeadlineOrder('task', order, options)
+          direction = order
+          if (displayMode !== 'deadline') await api.setOrderMode('task', 'deadline', options)
+          displayMode = 'deadline'
+        } else if (rankedMode(mode)) {
+          if (mode !== displayMode) await api.setOrderMode('task', mode, options)
+          displayMode = mode
+        } else {
+          const settings = await readOrderSettings(options)
+          direction = settings.deadlineOrder
+          displayMode = settings.orderMode
+        }
+        if (!current(operation)) return
+        if (direction !== state.deadlineOrder || displayMode !== state.orderMode) {
+          Object.assign(state, { deadlineOrder: direction, orderMode: displayMode, items: [], savedTask: null,
+            nextCursor: null, taskOrderVersion: null, listLoaded: false })
+        }
+      }
+      const query = deadlines
+        ? { ...(displayMode === 'deadline' ? { deadlineOrder: direction } : { sort: displayMode }), cursor: more ? cursor : undefined }
+        : { beforeId: more ? cursor : undefined }
+      const page = await api.listTasks(query, options)
+      if (!current(operation)) return
+      if (!Array.isArray(page?.items) || page.items.some(item => !positiveId(item?.id))) throw flowError('INVALID_RESPONSE')
+      if (deadlines ? page.nextCursor !== null && !/^[A-Za-z0-9_.-]{1,100}$/.test(page.nextCursor ?? '')
+        : page.nextBeforeId !== null && !positiveId(page.nextBeforeId)) throw flowError('INVALID_RESPONSE')
+      // Keep the server's order and cursor; the loaded row count is never a total.
+      const items = more ? [...state.items] : []
+      const ids = new Set(items.map(item => item.id))
+      for (const item of page.items) if (!ids.has(item.id)) { items.push(item); ids.add(item.id) }
+      state.items = items
+      if (deadlines) {
+        state.nextCursor = page.nextCursor
+        state.taskOrderVersion = orderVersion(page.orderVersion) ? page.orderVersion : null
+      }
+      else state.nextBeforeId = page.nextBeforeId
+      state.listLoaded = true
+      if (!more) state.savedTask = null
+    } catch (error) {
+      if (more && current(operation) && error.response?.status === 409) {
+        state.nextCursor = null
+        state.error = '任务顺序已更新，请刷新列表后继续翻页。'
+      } else report(operation, error)
+    } finally { finish(operation) }
+  }
+
+  async function setSort(value) {
+    const deadline = orderAllowed(value)
+    if ((!deadline && !rankedMode(value)) || disposed || state.busy || !deadlineScope) return
+    if (value === (state.orderMode === 'deadline' ? state.deadlineOrder : state.orderMode)) return
+    if (deadlineScope === 'task') return loadTasks(deadline ? { order: value } : { mode: value })
+    const operation = start('ordering')
+    try {
+      requireOnline()
+      if (!await checkIdentity(operation)) return
+      const options = { signal: operation.signal }
+      const mode = deadline ? 'deadline' : value
+      if (deadline) await api.setDeadlineOrder('step', value, options)
+      if (mode !== state.orderMode) await api.setOrderMode('step', mode, options)
+      if (current(operation)) {
+        state.orderMode = mode
+        if (deadline) state.deadlineOrder = value
+      }
+    } catch (error) { report(operation, error) } finally { finish(operation) }
+  }
+
+  function validateStepOrdering(ordering, steps) {
+    const ids = new Set(steps.map(step => step.id))
+    const matches = order => Array.isArray(order) && order.length === ids.size
+      && new Set(order).size === ids.size && order.every(id => ids.has(id))
+    if (!orderVersion(ordering?.version) || !Array.isArray(ordering.links)
+        || !matches(ordering.customIds) || !matches(ordering.randomIds)) throw flowError('INVALID_RESPONSE')
+    return ordering
+  }
+
+  async function reorder(change) {
+    if (disposed || state.busy || !state.user || !deadlineScope) return
+    const taskScope = deadlineScope === 'task'
+    const version = taskScope ? state.taskOrderVersion : state.stepOrdering?.version
+    const task = state.savedTask
+    if (!orderVersion(version) || (!taskScope && (!task || ['COMPLETED', 'CANCELLED'].includes(task.status)))) return
+    const operation = start('ordering')
+    let refresh = false
+    try {
+      requireOnline()
+      if (!await checkIdentity(operation)) return
+      const options = { signal: operation.signal }
+      const request = { ...change, version }
+      if (taskScope) {
+        await api.reorderTasks(request, options)
+        if (!current(operation)) return
+        Object.assign(state, { nextCursor: null, taskOrderVersion: null, listLoaded: false })
+        refresh = true
+      } else {
+        const result = await api.reorderSteps(task.id, request, options)
+        if (!current(operation)) return
+        state.stepOrdering = validateStepOrdering(result, task.steps)
+        if (change.action === 'SHUFFLE' && state.orderMode !== 'random') {
+          await api.setOrderMode('step', 'random', options)
+          if (current(operation)) state.orderMode = 'random'
+        }
+      }
+    } catch (error) {
+      if (current(operation) && error.response?.status === 409) {
+        state.error = '顺序已变化，或可重排的项目不足。请刷新后再操作。'
+      } else report(operation, error)
+    } finally { finish(operation) }
+    if (refresh) await loadTasks(change.action === 'SHUFFLE' ? { mode: 'random' } : {})
+  }
+
+  async function updateDeadline(stepId, deadlineAt) {
+    const task = state.savedTask
+    if (disposed || state.busy || !state.user || !task || ['COMPLETED', 'CANCELLED'].includes(task.status)) return
+    const operation = start('updating')
+    state.notice = ''
+    try {
+      requireOnline()
+      if (!await checkIdentity(operation)) return
+      const result = await api.setDeadline(String(task.id), stepId, normalizeDeadline(deadlineAt), { signal: operation.signal })
+      if (!current(operation)) return
+      state.savedTask = readableTask(result, task.id)
+      state.notice = deadlineAt ? '截止时间已保存。' : '截止时间已清除。'
+    } catch (error) {
+      if (current(operation) && error.response?.status === 409) {
+        state.error = '任务或截止时间已变化，请刷新后重试。'
+      } else report(operation, error)
+    } finally { finish(operation) }
+  }
+
+  async function selectTask(id) {
+    if (disposed || state.busy || !positiveId(id)) return
+    const operation = start('reading')
+    state.savedTask = null
+    state.notice = ''
+    try {
+      requireOnline()
+      if (!await checkIdentity(operation)) return
+      const task = await api.getTask(String(id), { signal: operation.signal })
+      if (current(operation)) state.savedTask = readableTask(task, id)
+    } catch (error) { report(operation, error) } finally { finish(operation) }
+  }
+
+  async function changeTask(action, stepId) {
+    const task = state.savedTask
+    if (disposed || state.busy || !state.user || !task || ['COMPLETED', 'CANCELLED'].includes(task.status)) return
+    if (action === 'completeStep' && !task.steps.some(step => step.id === stepId && step.status === 'TODO')) return
+    const operation = start('updating')
+    state.notice = ''
+    try {
+      requireOnline()
+      if (!await checkIdentity(operation)) return
+      const options = { signal: operation.signal }
+      const result = action === 'completeStep'
+        ? await api.completeStep(String(task.id), String(stepId), options)
+        : await api[action](String(task.id), options)
+      if (!current(operation)) return
+      state.savedTask = readableTask(result, task.id)
+      state.items = state.items.map(item => item.id === result.id
+        ? { ...item, status: result.status, version: result.version, updatedAt: result.updatedAt, completedAt: result.completedAt }
+        : item)
+      state.notice = action === 'completeStep' ? '微步骤已完成。父任务状态以服务器返回为准，需要单独确认完成。'
+        : action === 'completeTask' ? '任务已完成，未完成的微步骤保持原状。' : '任务已取消。'
+    } catch (error) {
+      if (current(operation) && error.response?.status === 409) {
+        state.error = action === 'cancelTask'
+          ? '暂时无法取消：任务状态可能已变化，或仍有未结束的专注会话。请先处理该会话，再重新读取任务。'
+          : '任务状态已变化，请重新读取后再操作。'
+      } else report(operation, error)
+    } finally { finish(operation) }
+  }
+
+  function setDraftStepDeadline(index, value) {
+    if (!mayAct() || state.pending) return
+    state.draft.stepDeadlines ??= state.draft.steps.map(() => null)
+    state.draft.stepDeadlines[index] = value
+  }
+  function addStep() {
+    if (!mayAct() || state.pending || state.draft.steps.length >= 5) return
+    state.draft.steps.push('')
+    state.draft.stepDeadlines?.push(null)
+  }
+  function removeStep(index) {
+    if (!mayAct() || state.pending || state.draft.steps.length <= 2) return
+    state.draft.steps.splice(index, 1)
+    state.draft.stepDeadlines?.splice(index, 1)
+  }
+  function setOnline(online) {
+    state.online = online
+    if (!online) cancelChat(true)
+  }
+  function dispose() {
+    disposed = true
+    sequence++
+    controller?.abort()
+    state.chatPreview = null
+    if (state.busy === 'chatting') {
+      if (state.messages[chatIndex]?.status === 'pending') state.messages[chatIndex].status = 'cancelled'
+      chatIndex = undefined
+      state.busy = ''
+    }
+  }
+  return { state, open, generate, sendChat, cancelChat, useChatCandidate, confirm, addStep, removeStep, setOnline, dispose, loadTasks, selectTask,
+    setDraftStepDeadline, setSort, setDeadlineOrder: setSort, reorder, updateDeadline,
+    completeStep: stepId => changeTask('completeStep', stepId),
+    completeTask: () => changeTask('completeTask'), cancelTask: () => changeTask('cancelTask') }
+}

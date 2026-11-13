@@ -1,0 +1,358 @@
+package com.sharkat.aiagent.focusbuddy.service;
+
+import com.sharkat.aiagent.focusbuddy.dto.*;
+import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
+import com.sharkat.aiagent.focusbuddy.model.*;
+import com.sharkat.aiagent.focusbuddy.repository.*;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.stream.IntStream;
+
+import static com.sharkat.aiagent.focusbuddy.service.BusinessDataException.Reason.*;
+
+/** Shared business boundary for future REST and tools; callers never supply an owner ID. */
+public final class BusinessDataService {
+    /** Upper bound for one task list page; also keeps a single request from scanning too many rows. */
+    public static final int MAX_PAGE_SIZE = 50;
+    /** Upper bound for one feedback read; feedback rows are append-only user statements. */
+    public static final int MAX_FEEDBACK_READ = 20;
+
+    /** Records the user's own statement; timer events and task transitions never call this. */
+    public TaskEvent reportFeedback(long taskId, FeedbackRequest request) {
+        if (taskId <= 0) throw new IllegalArgumentException("Invalid task ID");
+        return transactions.execute(status -> {
+            long userId = activeUser(true);
+            var task = tasks.findById(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            if (task.status() == TaskStatus.CANCELLED || task.status() == TaskStatus.COMPLETED) {
+                throw new BusinessDataException(CONFLICT);
+            }
+            Long sessionId = request.sessionId();
+            if (sessionId != null) {
+                var session = sessions.findById(userId, sessionId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+                if (session.taskId() != taskId) throw new BusinessDataException(NOT_FOUND);
+            }
+            return events.insertUserReported(userId, taskId, sessionId,
+                    new UserReportedPayload(1, taskId, sessionId, request.reportedStarted(), "USER"));
+        });
+    }
+
+    public List<TaskEvent> listFeedback(long taskId, int limit) {
+        if (taskId <= 0) throw new IllegalArgumentException("Invalid task ID");
+        if (limit < 1 || limit > MAX_FEEDBACK_READ) throw new IllegalArgumentException("Invalid feedback read size");
+        return transactions.execute(status -> {
+            long userId = activeUser(false);
+            tasks.findById(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            return events.findFeedback(userId, taskId, limit);
+        });
+    }
+
+    private final CurrentUserProvider identity;
+    private final AppUserRepository users;
+    private final TaskRepository tasks;
+    private final FocusSessionRepository sessions;
+    private final TaskEventRepository events;
+    private final TransactionTemplate transactions;
+
+    public BusinessDataService(CurrentUserProvider identity, AppUserRepository users, TaskRepository tasks,
+                               FocusSessionRepository sessions, TaskEventRepository events,
+                               PlatformTransactionManager transactionManager) {
+        this.identity = identity;
+        this.users = users;
+        this.tasks = tasks;
+        this.sessions = sessions;
+        this.events = events;
+        transactions = new TransactionTemplate(transactionManager);
+    }
+
+    public TaskDetails createTask(CreateTaskCommand command) {
+        if (command == null) throw new IllegalArgumentException("Task input is required");
+        return transactions.execute(status -> {
+            long userId = activeUser(true);
+            String fingerprint = command.fingerprint();
+            var inserted = tasks.insertIfAbsent(userId, command, fingerprint);
+            if (inserted.isEmpty()) {
+                var original = tasks.findByRequestId(userId, command.requestId())
+                        .orElseThrow(() -> new BusinessDataException(CONFLICT));
+                if (!fingerprint.equals(original.requestFingerprint())) throw new BusinessDataException(CONFLICT);
+                return new TaskDetails(original, tasks.findSteps(userId, original.id()));
+            }
+            var task = inserted.get();
+            var steps = new ArrayList<TaskStep>();
+            for (int index = 0; index < command.steps().size(); index++) {
+                steps.add(tasks.insertStep(userId, task.id(), index + 1, command.steps().get(index),
+                        command.stepDeadlines().get(index)));
+            }
+            events.insertTaskCreated(userId, new CreationEventPayload.TaskCreated(1, "TODO", "USER_CONFIRMATION",
+                    task.id(), steps.stream().map(TaskStep::id).toList()));
+            return new TaskDetails(task, steps);
+        });
+    }
+
+    public FocusSession createSession(CreateSessionCommand command) {
+        if (command == null) throw new IllegalArgumentException("Session input is required");
+        return transactions.execute(status -> {
+            long userId = activeUser(true);
+            var task = tasks.findByIdForShare(userId, command.taskId())
+                    .orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            if (task.status() == TaskStatus.CANCELLED) throw new BusinessDataException(CONFLICT);
+            if (command.stepId() != null && tasks.findStep(userId, command.taskId(), command.stepId()).isEmpty()) {
+                throw new BusinessDataException(NOT_FOUND);
+            }
+            var session = sessions.insertCreated(userId, command);
+            events.insertSessionCreated(userId, new CreationEventPayload.SessionCreated(1, "CREATED",
+                    task.id(), session.id(), command.stepId(), command.durationSeconds()));
+            return session;
+        });
+    }
+
+    public Optional<TaskDetails> getTask(long taskId) {
+        return transactions.execute(status -> {
+            long userId = activeUser(false);
+            return tasks.findById(userId, taskId).map(task -> new TaskDetails(task, tasks.findSteps(userId, taskId)));
+        });
+    }
+
+    public TaskPage listTasks(int limit, Long beforeId) {
+        if (limit < 1 || limit > MAX_PAGE_SIZE) throw new IllegalArgumentException("Invalid task page size");
+        if (beforeId != null && beforeId <= 0) throw new IllegalArgumentException("Invalid task page cursor");
+        return transactions.execute(status -> {
+            long userId = activeUser(false);
+            // Read one extra row to tell whether a further page exists without a count query.
+            var rows = tasks.findPage(userId, beforeId, limit + 1);
+            boolean more = rows.size() > limit;
+            var page = more ? rows.subList(0, limit) : rows;
+            return new TaskPage(page, more ? page.getLast().id() : null);
+        });
+    }
+
+    public Optional<TaskStep> getStep(long taskId, long stepId) {
+        return transactions.execute(status -> tasks.findStep(activeUser(false), taskId, stepId));
+    }
+
+    public TaskPage listTasksByDeadline(int limit, String order, String token) {
+        if (limit < 1 || limit > MAX_PAGE_SIZE || !("asc".equals(order) || "desc".equals(order))) {
+            throw new IllegalArgumentException("Invalid deadline page");
+        }
+        var cursor = DeadlineCursor.decode(token, order);
+        return transactions.execute(status -> {
+            long userId = activeUser(false);
+            long version = users.taskOrderVersion(userId);
+            var rows = tasks.findDeadlinePage(userId, cursor, "asc".equals(order), limit + 1);
+            if (rows.size() <= limit) return new TaskPage(rows, null, null, version);
+            var last = rows.get(limit - 1);
+            return new TaskPage(rows.subList(0, limit), null, new DeadlineCursor(last.deadlineAt(), last.id()).encode(order), version);
+        });
+    }
+
+    public TaskPage listRankedTasks(int limit, String mode, String token) {
+        if (limit < 1 || limit > MAX_PAGE_SIZE || !("custom".equals(mode) || "random".equals(mode))) {
+            throw new IllegalArgumentException("Invalid task order page");
+        }
+        var cursor = TaskOrderCursor.decode(token, mode);
+        return transactions.execute(status -> {
+            long userId = activeUser(true);
+            long version = users.taskOrderVersion(userId);
+            if (cursor != null && cursor.version() != version) throw new BusinessDataException(CONFLICT);
+            var rows = tasks.findRankedPage(userId, "random".equals(mode), cursor, limit + 1);
+            if (rows.size() <= limit) {
+                return new TaskPage(rows.stream().map(TaskRepository.RankedTask::task).toList(), null, null, version);
+            }
+            var last = rows.get(limit - 1);
+            var next = new TaskOrderCursor(version, last.terminal(), last.rank(), last.task().id()).encode(mode);
+            return new TaskPage(rows.subList(0, limit).stream().map(TaskRepository.RankedTask::task).toList(), null, next, version);
+        });
+    }
+
+    public long reorderTasks(OrderChange change) {
+        if (change.action() == OrderChange.Action.FLEXIBLE) throw new IllegalArgumentException("Invalid task order action");
+        return transactions.execute(status -> {
+            long userId = activeUser(false);
+            users.findActiveByIdForNoKeyUpdate(userId).orElseThrow(() -> new BusinessDataException(FORBIDDEN));
+            if (users.taskOrderVersion(userId) != change.version()) throw new BusinessDataException(CONFLICT);
+            boolean random = change.action() == OrderChange.Action.SHUFFLE;
+            var ranks = tasks.findActiveRanks(userId, random);
+            var ids = new ArrayList<>(ranks.stream().map(TaskRepository.Rank::id).toList());
+            if (random) {
+                if (ids.size() < 2) throw new BusinessDataException(CONFLICT);
+                StepOrderPolicy.shuffleDifferent(ids);
+            } else {
+                int index = ids.indexOf(change.id());
+                if (index < 0) throw new BusinessDataException(NOT_FOUND);
+                int next = index + change.direction();
+                if (next < 0 || next >= ids.size()) throw new BusinessDataException(CONFLICT);
+                java.util.Collections.swap(ids, index, next);
+            }
+            var updates = IntStream.range(0, ids.size()).filter(index -> ids.get(index) != ranks.get(index).id())
+                    .mapToObj(index -> new TaskRepository.Rank(ids.get(index), ranks.get(index).rank())).toList();
+            if (!tasks.saveRanks(userId, random, updates)) throw new BusinessDataException(CONFLICT);
+            return users.advanceTaskOrderVersion(userId);
+        });
+    }
+
+    public StepOrderResponse getStepOrdering(long taskId) {
+        return transactions.execute(status -> {
+            long userId = activeUser(false);
+            tasks.findByIdForShare(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            return stepOrderResponse(tasks.stepOrdering(userId, taskId), tasks.findSteps(userId, taskId));
+        });
+    }
+
+    public StepOrderResponse reorderSteps(long taskId, OrderChange change) {
+        return transactions.execute(status -> {
+            long userId = activeUser(true);
+            var task = tasks.findByIdForNoKeyUpdate(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            var stored = tasks.stepOrdering(userId, taskId);
+            if (stored.version() != change.version() || task.status() == TaskStatus.COMPLETED
+                    || task.status() == TaskStatus.CANCELLED) throw new BusinessDataException(CONFLICT);
+            var steps = tasks.findSteps(userId, taskId);
+            var current = stepOrderResponse(stored, steps);
+            var policy = new StepOrderPolicy(steps, stored.links());
+            var update = switch (change.action()) {
+                case MOVE -> new TaskRepository.StepOrdering(stored.version(), stored.links(),
+                        policy.move(current.customIds(), change.id(), change.direction()), stored.randomIds());
+                case SHUFFLE -> new TaskRepository.StepOrdering(stored.version(), stored.links(),
+                        stored.customIds(), policy.shuffle(current.randomIds()));
+                case FLEXIBLE -> {
+                    int allowed = (1 << Math.max(0, steps.size() - 1)) - 1;
+                    if ((change.links() & ~allowed) != 0) throw new IllegalArgumentException("Invalid step group");
+                    yield new TaskRepository.StepOrdering(stored.version(), change.links(), null, null);
+                }
+            };
+            if (change.action() == OrderChange.Action.FLEXIBLE && update.links() == stored.links()) return current;
+            if (!tasks.saveStepOrdering(userId, taskId, update)) throw new BusinessDataException(CONFLICT);
+            return stepOrderResponse(tasks.stepOrdering(userId, taskId), steps);
+        });
+    }
+
+    private static StepOrderResponse stepOrderResponse(TaskRepository.StepOrdering order, List<TaskStep> steps) {
+        var original = steps.stream().map(TaskStep::id).toList();
+        var links = IntStream.range(0, Math.max(0, steps.size() - 1)).filter(i -> (order.links() & (1 << i)) != 0)
+                .mapToObj(i -> i + 1).toList();
+        return new StepOrderResponse(order.version(), links,
+                order.customIds() == null ? original : order.customIds(),
+                order.randomIds() == null ? original : order.randomIds());
+    }
+
+    public TaskDetails updateDeadline(long taskId, Long stepId, OffsetDateTime deadlineAt) {
+        if (taskId <= 0 || (stepId != null && stepId <= 0)) throw new IllegalArgumentException("Invalid task or step ID");
+        return transactions.execute(status -> {
+            long userId = activeUser(true);
+            var task = (stepId == null ? tasks.findById(userId, taskId) : tasks.findByIdForShare(userId, taskId))
+                    .orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            if (task.status() == TaskStatus.COMPLETED || task.status() == TaskStatus.CANCELLED) {
+                throw new BusinessDataException(CONFLICT);
+            }
+            if (stepId == null && !Objects.equals(task.deadlineAt(), deadlineAt)) {
+                task = tasks.updateDeadline(userId, taskId, task.version(), deadlineAt)
+                        .orElseThrow(() -> new BusinessDataException(CONFLICT));
+            }
+            if (stepId != null) {
+                var step = tasks.findStep(userId, taskId, stepId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+                if (!Objects.equals(step.deadlineAt(), deadlineAt)
+                        && !tasks.updateStepDeadline(userId, taskId, stepId, step.deadlineAt(), deadlineAt)) {
+                    throw new BusinessDataException(CONFLICT);
+                }
+            }
+            return new TaskDetails(task, tasks.findSteps(userId, taskId));
+        });
+    }
+
+    /** Explicit user action for one micro-step; the parent task status is never changed here. */
+    public TaskDetails completeStep(long taskId, long stepId) {
+        if (taskId <= 0 || stepId <= 0) throw new IllegalArgumentException("Invalid step reference");
+        return transactions.execute(status -> {
+            long userId = activeUser(true);
+            var task = tasks.findByIdForShare(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            if (task.status() == TaskStatus.CANCELLED || task.status() == TaskStatus.COMPLETED) {
+                throw new BusinessDataException(CONFLICT);
+            }
+            var step = tasks.findStep(userId, taskId, stepId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            if (step.status() == StepStatus.COMPLETED) {
+                return new TaskDetails(task, tasks.findSteps(userId, taskId));
+            }
+            if (tasks.completeStep(userId, taskId, stepId).isEmpty()) {
+                // A concurrent request may have won the same transition; only that case is a replay.
+                var current = tasks.findStep(userId, taskId, stepId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+                if (current.status() != StepStatus.COMPLETED) throw new BusinessDataException(CONFLICT);
+                return new TaskDetails(task, tasks.findSteps(userId, taskId));
+            }
+            events.insertStepCompleted(userId, taskId, new StepCompletionPayload(1, taskId, stepId,
+                    "TODO", "COMPLETED", "USER"));
+            return new TaskDetails(task, tasks.findSteps(userId, taskId));
+        });
+    }
+
+    public Optional<FocusSession> getSession(long sessionId) {
+        return transactions.execute(status -> sessions.findById(activeUser(false), sessionId));
+    }
+
+    public Optional<TaskEvent> getEvent(long eventId) {
+        return transactions.execute(status -> events.findById(activeUser(false), eventId));
+    }
+
+    /** Explicit user confirmation only; timer expiry, step completion and model text never call this. */
+    public TaskDetails completeTask(long taskId) {
+        if (taskId <= 0) throw new IllegalArgumentException("Invalid task ID");
+        return transactions.execute(status -> {
+            long userId = activeUser(true);
+            var task = tasks.findById(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            if (task.status() == TaskStatus.COMPLETED) {
+                return new TaskDetails(task, tasks.findSteps(userId, taskId));
+            }
+            if (task.status() == TaskStatus.CANCELLED) throw new BusinessDataException(CONFLICT);
+            var completed = tasks.complete(userId, taskId, task.version());
+            if (completed.isEmpty()) {
+                // A concurrent confirmation may have won; only an already-completed task is a replay.
+                var current = tasks.findById(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+                if (current.status() != TaskStatus.COMPLETED) throw new BusinessDataException(CONFLICT);
+                return new TaskDetails(current, tasks.findSteps(userId, taskId));
+            }
+            events.insertTaskCompleted(userId, taskId, new TaskCompletionPayload(1, taskId,
+                    task.status().name(), "COMPLETED", "USER"));
+            return new TaskDetails(completed.get(), tasks.findSteps(userId, taskId));
+        });
+    }
+
+    /**
+     * Cancelling never touches a timer: an open RUNNING/PAUSED session on this task blocks the transition,
+     * and the caller must end or cancel it first.
+     */
+    public TaskDetails cancelTask(long taskId) {
+        if (taskId <= 0) throw new IllegalArgumentException("Invalid task ID");
+        return transactions.execute(status -> {
+            long userId = activeUser(true);
+            var task = tasks.findById(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            if (task.status() == TaskStatus.CANCELLED) {
+                return new TaskDetails(task, tasks.findSteps(userId, taskId));
+            }
+            if (task.status() == TaskStatus.COMPLETED) throw new BusinessDataException(CONFLICT);
+            if (sessions.findActive(userId).filter(open -> open.taskId() == taskId).isPresent()) {
+                throw new BusinessDataException(CONFLICT);
+            }
+            var cancelled = tasks.cancel(userId, taskId, task.version());
+            if (cancelled.isEmpty()) {
+                // A concurrent transition may have won; only an already-cancelled task is a replay.
+                var current = tasks.findById(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+                if (current.status() != TaskStatus.CANCELLED) throw new BusinessDataException(CONFLICT);
+                return new TaskDetails(current, tasks.findSteps(userId, taskId));
+            }
+            events.insertTaskCancelled(userId, taskId, new TaskCancellationPayload(1, taskId,
+                    task.status().name(), "CANCELLED", "USER"));
+            return new TaskDetails(cancelled.get(), tasks.findSteps(userId, taskId));
+        });
+    }
+
+    private long activeUser(boolean lockForWrite) {
+        var current = identity.currentUser();
+        if (current == null || current.status() != UserStatus.ACTIVE) throw new BusinessDataException(FORBIDDEN);
+        var stored = lockForWrite ? users.findActiveByIdForShare(current.id()) : users.findById(current.id());
+        return stored.filter(user -> user.status() == UserStatus.ACTIVE)
+                .orElseThrow(() -> new BusinessDataException(FORBIDDEN)).id();
+    }
+}
