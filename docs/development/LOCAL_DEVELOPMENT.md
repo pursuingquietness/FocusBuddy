@@ -60,7 +60,7 @@ npm run dev
 
 ## 固定评测
 
-在 Git 克隆目录内运行 `./scripts/verify.ps1 eval`，或加 `-EvalSuite schedule` 选择日程用例。默认使用固定输入和模型替身，结果写入被忽略的 `tmp/run/verify/`。用例来源是 [Agent 数据集](../../server/src/test/resources/focusbuddy/eval/agent-baseline.json)和[日程数据集](../../server/src/test/resources/focusbuddy/eval/schedule-specialty.json)。断言通过包含预期的安全拒绝，不等于真实模型语义质量通过。不要为普通本地检查设置正式基线或数据库开关。
+先安装前端依赖（`client/` 内 `npm ci`）并完成后端构建，让固定评测所需依赖进入 Maven 缓存；评测的 Java 阶段使用离线模式。然后在 Git 克隆目录内运行 `./scripts/verify.ps1 eval`，或加 `-EvalSuite schedule` 选择日程用例。默认使用固定输入和模型替身，结果写入被忽略的 `tmp/run/verify/`。用例来源是 [Agent 数据集](../../server/src/test/resources/focusbuddy/eval/agent-baseline.json)和[日程数据集](../../server/src/test/resources/focusbuddy/eval/schedule-specialty.json)。断言通过包含预期的安全拒绝，不等于真实模型语义质量通过。不要为普通本地检查设置正式基线或数据库开关。
 
 ## 发布前检查
 
@@ -80,5 +80,6 @@ npm run dev
 | 假模型 | 候选生成和 SSE 工具回复通过最终提交；未确认候选没有入库；3 次本机假模型 HTTP 请求，真实 Qwen 0 次。 |
 | 无模型容器 | 未配置真实模型的 `prod` 容器通过 HTTP 注册、会话 Cookie 属性、任务幂等重放与异参冲突、专注生命周期检查。HTTP 客户端检查 Cookie 属性不代表 HTTPS 浏览器验收。 |
 | 展示部署输入 | Compose 配置解析、初始化 shell 语法、快照 ZIP 导出通过；未启动展示版 HTTPS 编排。 |
+| 提交克隆 | 从 `8f30890` 本地克隆的副本核对 294 个受测交付文件（归一化文本换行）一致，公开文档链接有效，无私人应用配置，shell 保持 LF；固定 Agent 评测 24 PASS、0 FAIL/ERROR，6 个数据库用例因未选择而 SKIPPED。 |
 
 范围限制：本轮没有执行完整 PostgreSQL 测试白名单、真实 Qwen、真实微信、公网 HTTPS、云平台部署或备份恢复验收。上述结果只证明所列本地路径，不是正式发布或对所有环境的保证。
