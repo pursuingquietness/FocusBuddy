@@ -1,11 +1,29 @@
 ### CUSTOM ###
 application-local.yml
 tmp
-docs
-scripts
-licenses
-deploy
-LOCAL_DEVELOPMENT.md
+/docs/*
+!/docs/development/
+/docs/development/*
+!/docs/development/LOCAL_DEVELOPMENT.md
+/scripts/*
+!/scripts/CheckReleaseJar.java
+!/scripts/focusbuddy-demo.mjs
+!/scripts/verify.ps1
+!/scripts/test-verify.ps1
+!/scripts/agent-eval.ps1
+!/scripts/schedule-eval-metrics.ps1
+/licenses/*
+!/licenses/maven-wrapper-LICENSE.txt
+!/licenses/maven-wrapper-NOTICE.txt
+/deploy/*
+!/deploy/showcase/
+/deploy/showcase/*
+!/deploy/showcase/init-db.sh
+!/deploy/showcase/nginx.conf.template
+!/deploy/showcase/snapshot.py
+!/deploy/showcase/.env.example
+!/deploy/showcase/README.md
+/LOCAL_DEVELOPMENT.md
 
 HELP.md
 target/

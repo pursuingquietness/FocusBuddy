@@ -143,7 +143,7 @@ sequenceDiagram
 | 组件 | 建议版本 / 要求 | 说明 |
 | :--- | :--- | :--- |
 | JDK | 21 | Spring Boot 后端 |
-| Node.js | 22 或兼容当前 Vite 的更新版本 | 前端依赖安装与开发服务器 |
+| Node.js | 22.12 或兼容当前 Vite 的更新版本 | 前端依赖安装与开发服务器 |
 | Docker | Docker Engine + Compose v2 | 推荐用来启动隔离的 PostgreSQL 和验证容器 |
 | PostgreSQL | 16 | 可通过 Docker 启动，也可以使用独立测试实例 |
 | Qwen API Key | 使用百炼合法配置的专用密钥 | 仅运行真实 AI 功能时需要；需核对模型和地域 |
@@ -177,20 +177,24 @@ docker compose up -d db
 docker compose ps
 ```
 
-默认开发编排使用名为 `db` 的 PostgreSQL 服务。首次创建**空数据卷**时会按项目 SQL 初始化所需的业务结构；已有数据卷不会自动重新执行初始化脚本。不要把初始化 SQL 直接重复执行到已有业务数据库。
+默认开发编排使用名为 `db` 的 PostgreSQL 服务，并将容器内 5432 映射到宿主机 `127.0.0.1:15432`。首次创建**空数据卷**时会按项目 SQL 初始化所需的业务结构；已有数据卷不会自动重新执行初始化脚本。不要把初始化 SQL 直接重复执行到已有业务数据库。
 
-如果现有 5432 端口已经被其他 PostgreSQL 实例使用，请先确认冲突来源，改用独立测试环境，不要停止或清理未知业务数据。
+如果本机 15432 端口已经被其他进程使用，请先确认冲突来源，改用独立测试环境，不要停止或清理未知业务数据。
 
 ### 3. 启动后端
 
 新开一个 PowerShell 终端：
 
 ```powershell
+$env:PGVECTOR_URL = 'jdbc:postgresql://127.0.0.1:15432/sharkat'
+$env:PGVECTOR_USERNAME = 'sharkat' # 如已修改 .env，请填写相同用户名
+$env:PGVECTOR_PASSWORD = Read-Host '输入 .env 中设置的 PGVECTOR_PASSWORD'
+# 如需真实 AI，在本终端另行设置 DASHSCOPE_API_KEY；留空不会提供真实 AI 回答。
 cd server
-.\mvnw.cmd spring-boot:run
+.\mvnw.cmd spring-boot:run '-Dspring-boot.run.arguments=--server.address=127.0.0.1'
 ```
 
-后端需要能够读取步骤 1 中配置的数据库连接信息；在 Windows 上直接运行 Maven 时，请预先配置相应环境变量或外置 Spring 配置。默认 HTTP 服务端口为 **8123**，API 基础路径为 `/api`。
+直接从宿主机运行后端时，若使用上面的 Compose 数据库，须将 `PGVECTOR_URL` 设置为 `jdbc:postgresql://127.0.0.1:15432/sharkat`，并在该终端提供与 `.env` 一致的用户名和密码；应用默认的 5432 不指向该容器映射端口。后端需要能够读取步骤 1 中配置的数据库连接信息；在 Windows 上直接运行 Maven 时，请预先配置相应环境变量或外置 Spring 配置。默认 HTTP 服务端口为 **8123**，API 基础路径为 `/api`。
 
 启动后检查：
 
@@ -205,18 +209,19 @@ Invoke-WebRequest http://127.0.0.1:8123/api/health
 再打开一个 PowerShell 终端：
 
 ```powershell
+$env:VITE_FOCUSBUDDY_WECHAT_ENABLED = 'false'
 cd client
 npm ci
 npm run dev
 ```
 
-浏览器访问 `http://127.0.0.1:3000`（如果当前 Vite 配置使用不同端口，以终端实际地址为准）。开发环境通过 `/api` 代理到本机后端；要查看任务、日程及 AI 能力，请先登录并确认后端和数据库可用。
+浏览器访问 `http://127.0.0.1:3000/focusbuddy/login`，点击「注册新账户」创建自己的账户。开发环境通过 `/api` 代理到本机后端。未配置模型时，可手动创建任务并使用专注、历史及规则日程；AI 拆解和助手需要有效的百炼配置。上面的前端开关隐藏未配置的微信入口，与后端默认关闭微信保持一致。
 
 ### 常见问题
 
 | 现象 | 排查方法 |
 | :--- | :--- |
-| 后端连接 PostgreSQL 失败 | 检查 `docker compose ps`、数据库地址、用户名和密码；确认是否有其他实例占用 5432 |
+| 后端连接 PostgreSQL 失败 | 检查 `docker compose ps`、数据库地址、用户名和密码；宿主机连接用 15432，Compose 内部连接用 db:5432；Maven 不会自动加载根目录 .env |
 | 前端能打开但 API 失败 | 先检查 `/api/health`，再核对 Vite 中的 `/api` 代理目标及后端实际端口 |
 | 登录后提示 Cookie / CSRF 异常 | 检查当前 Profile、前端与 API 的 Origin、浏览器 Cookie，以及 HTTPS 反向代理的协议转发 |
 | AI 返回模型不可用 | 检查后端的百炼密钥、模型 ID、地域与模型接口地址；不要将真实密钥写入日志 |
@@ -250,9 +255,13 @@ FocusBuddy/
 │   ├── src/test/         # 后端测试
 │   ├── pom.xml
 │   └── mvnw.cmd
-├── scripts/              # 工程验证与部署辅助脚本（若公开）
-├── assets/readme/        # README 截图
+├── scripts/              # 工程验证与 JAR 检查脚本
+├── docs/development/     # 本地开发与验证说明
+├── deploy/showcase/      # Linux HTTPS 展示部署输入
+├── licenses/             # Maven Wrapper 许可材料
 ├── docker-compose.yml    # 本地容器编排
 ├── .env.example          # 不含真实密钥的配置模板
 └── README.md
 ```
+
+更多启动方式和自动化验证见[本地开发](docs/development/LOCAL_DEVELOPMENT.md)，Linux HTTPS 配置见[展示部署](deploy/showcase/README.md)。仓库仅公开必要的构建、部署、验证文件及许可材料；私人配置、数据库和原始验收回执不随源码分发。公网、真实微信与真实模型质量须在对应环境单独验收。

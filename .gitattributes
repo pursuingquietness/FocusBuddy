@@ -1,2 +1,4 @@
 /server/mvnw text eol=lf
 *.cmd text eol=crlf
+# Docker's Linux entrypoint sources these files directly, including on Windows hosts.
+*.sh text eol=lf
