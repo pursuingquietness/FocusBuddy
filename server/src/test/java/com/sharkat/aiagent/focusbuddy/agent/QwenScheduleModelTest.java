@@ -35,12 +35,14 @@ import static org.mockito.Mockito.*;
 @ExtendWith(OutputCaptureExtension.class)
 class QwenScheduleModelTest {
     private final ChatModel chat = mock(ChatModel.class);
+    private final QwenCallTransport transport = new QwenCallTransport(new ObjectMapper());
     private final ExecutorService workers = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
             new SynchronousQueue<>(), new ThreadPoolExecutor.AbortPolicy());
 
     @AfterEach
     void stopWorker() {
         workers.shutdownNow();
+        transport.close();
     }
 
     @Test
@@ -48,9 +50,9 @@ class QwenScheduleModelTest {
         var connection = new DashScopeConnectionProperties();
         connection.setApiKey("not-configured");
         var settings = new DashScopeChatProperties();
-        assertThat(new QwenScheduleModel(connection, settings, workers, false).generate("input", "disabled").status())
+        assertThat(new QwenScheduleModel(connection, settings, workers, false, transport).generate("input", "disabled").status())
                 .isEqualTo(AI_DISABLED);
-        assertThat(new QwenScheduleModel(connection, settings, workers, true).generate("input", "missing").status())
+        assertThat(new QwenScheduleModel(connection, settings, workers, true, transport).generate("input", "missing").status())
                 .isEqualTo(API_KEY_MISSING);
         verifyNoInteractions(chat);
     }

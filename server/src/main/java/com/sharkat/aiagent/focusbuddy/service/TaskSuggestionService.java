@@ -1,6 +1,7 @@
 package com.sharkat.aiagent.focusbuddy.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestion;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionRequest;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
@@ -41,21 +42,36 @@ public final class TaskSuggestionService {
         if (user == null || user.status() != UserStatus.ACTIVE) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         String requestId = UUID.randomUUID().toString();
         long start = System.nanoTime();
+        var call = ModelCallLog.start(ModelCallLog.EntryPoint.TASK_SUGGESTION, requestId, 1, ModelCallLog.Mode.SYNC);
         String outcome = "INTERNAL_ERROR";
+        boolean complete = false;
         Future<String> pending = null;
         try {
-            pending = workers.submit(() -> model.generate(input));
-            var suggestion = TaskSuggestion.parse(pending.get(timeout.toMillis(), TimeUnit.MILLISECONDS), json);
+            call.submitting();
+            pending = workers.submit(() -> {
+                if (!call.startWorker()) throw new CancellationException();
+                return model.generate(input, call);
+            });
+            long remaining = timeout.toNanos() - (System.nanoTime() - start);
+            if (remaining <= 0) throw new TimeoutException();
+            String output = pending.get(remaining, TimeUnit.NANOSECONDS);
+            complete = output != null;
+            var suggestion = TaskSuggestion.parse(output, json);
             outcome = "SUCCESS";
             return suggestion;
         } catch (RejectedExecutionException failure) {
+            call.failed(ModelCallLog.Failure.WORKER_REJECTED, failure);
             outcome = MODEL_BUSY.name();
             throw new TaskSuggestionException(MODEL_BUSY);
         } catch (TimeoutException failure) {
+            call.failed(ModelCallLog.Failure.BUSINESS_DEADLINE, failure);
+            call.abort();
             pending.cancel(true);
             outcome = MODEL_TIMEOUT.name();
             throw new TaskSuggestionException(MODEL_TIMEOUT);
         } catch (InterruptedException failure) {
+            call.failed(ModelCallLog.Failure.CANCELLED, failure);
+            call.abort();
             if (pending != null) pending.cancel(true);
             Thread.currentThread().interrupt();
             outcome = MODEL_UNAVAILABLE.name();
@@ -63,15 +79,22 @@ public final class TaskSuggestionService {
         } catch (ExecutionException failure) {
             if (failure.getCause() instanceof TaskSuggestionException modelFailure) {
                 outcome = modelFailure.reason().name();
+                if (modelFailure.reason() == INVALID_MODEL_OUTPUT)
+                    call.failedIfUnset(ModelCallLog.Failure.INVALID_RESPONSE, modelFailure);
+                if (modelFailure.reason() == MODEL_TIMEOUT)
+                    call.failedIfUnset(ModelCallLog.Failure.TRANSPORT_TIMEOUT, modelFailure);
                 throw modelFailure;
             }
+            call.failedIfUnset(ModelCallLog.classify(failure), failure.getCause());
             outcome = MODEL_UNAVAILABLE.name();
             throw new TaskSuggestionException(MODEL_UNAVAILABLE);
         } catch (TaskSuggestionException failure) {
             outcome = failure.reason().name();
+            if (failure.reason() == INVALID_MODEL_OUTPUT) call.failedIfUnset(ModelCallLog.Failure.INVALID_RESPONSE, failure);
             throw failure;
         } finally {
-            LOG.info("Task suggestion request={}, outcome={}, elapsedMs={}", requestId, outcome,
+            call.finish(LOG, outcome, complete);
+            LOG.info("event=focusbuddy_task_suggestion entryPoint=task_suggestion requestId={} status={} elapsedMs={}", requestId, outcome,
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
         }
     }

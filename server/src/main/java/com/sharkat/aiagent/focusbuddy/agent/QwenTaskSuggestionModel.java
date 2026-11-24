@@ -32,17 +32,27 @@ public final class QwenTaskSuggestionModel implements TaskSuggestionModel {
 
     @Override
     public String generate(String description) {
+        return generate(description, null);
+    }
+
+    @Override
+    public String generate(String description, ModelCallLog call) {
+        var prompt = new Prompt(List.of(new SystemMessage(SYSTEM_PROMPT), new UserMessage(description)));
         ChatResponse response;
+        if (call != null) {
+            var options = model.getDefaultOptions();
+            call.model(options == null ? null : options.getModel());
+        }
         try {
-            response = model.call(new Prompt(List.of(new SystemMessage(SYSTEM_PROMPT), new UserMessage(description))));
+            response = call == null ? model.call(prompt) : QwenCallTransport.callSynchronously(call, () -> model.call(prompt));
         } catch (RuntimeException failure) {
-            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-                if (cause instanceof java.net.http.HttpTimeoutException || cause instanceof java.net.SocketTimeoutException) {
-                    throw new TaskSuggestionException(TaskSuggestionException.Reason.MODEL_TIMEOUT);
-                }
+            if (call != null) call.failedIfUnset(ModelCallLog.classify(failure), failure);
+            if (ModelCallLog.isTimeout(failure)) {
+                throw new TaskSuggestionException(TaskSuggestionException.Reason.MODEL_TIMEOUT);
             }
             throw failure;
         }
+        if (call != null) call.observe(response);
         if (response == null || response.getResults().size() != 1 || response.getResult().getOutput() == null
                 || response.getResult().getOutput().hasToolCalls()
                 || !"stop".equalsIgnoreCase(response.getResult().getMetadata().getFinishReason())

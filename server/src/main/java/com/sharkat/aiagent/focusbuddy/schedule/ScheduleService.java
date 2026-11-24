@@ -148,10 +148,11 @@ public class ScheduleService {
             LOG.info("event=focusbuddy_schedule_generation entryPoint=schedule_generate requestId={} generationKey={} "
                             + "status={} phase={} modelStatus={} validation={} elapsedMs={} modelCallStarted={} "
                             + "sameGenerationModelCalls={} conflictAfterModel={} versionConflictAfterModel={} "
-                            + "duplicateModelCallBeforeConflict={} businessError={}",
+                            + "duplicateModelCallBeforeConflict={} businessError={} scheduleKind={}",
                     trace.requestId, trace.generationKey, trace.outcome, trace.phase, trace.modelStatus, trace.validation,
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - trace.start), trace.modelStarted, calls,
-                    conflictAfterModel, versionConflictAfterModel, versionConflictAfterModel && calls > 1, trace.businessError);
+                    conflictAfterModel, versionConflictAfterModel, versionConflictAfterModel && calls > 1, trace.businessError,
+                    feedbackId == null ? "STANDARD" : "FEEDBACK");
             if (trace.concurrent != null) {
                 inFlight.computeIfPresent(trace.generationKey, (key, group) -> --group.requests == 0 ? null : group);
             }

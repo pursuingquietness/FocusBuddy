@@ -40,11 +40,12 @@ public class QwenScheduleModel {
     @Autowired
     public QwenScheduleModel(DashScopeConnectionProperties connection, DashScopeChatProperties chat,
                              @Qualifier("taskSuggestionWorkers") ExecutorService workers,
-                             @Value("${focusbuddy.schedule.qwen-enabled:${FOCUSBUDDY_SCHEDULE_QWEN_ENABLED:false}}") boolean enabled) {
+                             @Value("${focusbuddy.schedule.qwen-enabled:${FOCUSBUDDY_SCHEDULE_QWEN_ENABLED:false}}") boolean enabled,
+                             QwenCallTransport transport) {
         String key = StringUtils.hasText(chat.getApiKey()) ? chat.getApiKey() : connection.getApiKey();
         boolean hasKey = StringUtils.hasText(key) && !"not-configured".equals(key);
         skipReason = !enabled ? Status.AI_DISABLED : hasKey ? null : Status.API_KEY_MISSING;
-        model = skipReason == null ? FocusBuddyAgentConfiguration.createModel(connection, chat) : null;
+        model = skipReason == null ? FocusBuddyAgentConfiguration.createModel(connection, chat, transport) : null;
         this.workers = workers;
         timeout = Duration.ofSeconds(25);
     }
@@ -58,17 +59,24 @@ public class QwenScheduleModel {
 
     public Result generate(String context, String requestId) {
         if (skipReason != null) return new Result(null, skipReason, false);
-        var call = new ModelCallLog();
+        long startedAt = System.nanoTime();
+        var call = ModelCallLog.start(ModelCallLog.EntryPoint.SCHEDULE_GENERATE, requestId, 1, ModelCallLog.Mode.SYNC);
+        var options = model.getDefaultOptions();
+        call.model(options == null ? null : options.getModel());
         Future<ChatResponse> request = null;
         Status status = Status.MODEL_REQUEST_FAILED;
         String output = null;
         boolean complete = false;
         try {
+            call.submitting();
             request = workers.submit(() -> {
-                call.started = true;
-                return model.call(new Prompt(List.of(new SystemMessage(INSTRUCTIONS), new UserMessage(context))));
+                if (!call.startWorker()) throw new CancellationException();
+                return QwenCallTransport.callSynchronously(call, () ->
+                        model.call(new Prompt(List.of(new SystemMessage(INSTRUCTIONS), new UserMessage(context)))));
             });
-            var response = request.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            long remaining = timeout.toNanos() - (System.nanoTime() - startedAt);
+            if (remaining <= 0) throw new TimeoutException();
+            var response = request.get(remaining, TimeUnit.NANOSECONDS);
             complete = response != null;
             call.observe(response);
             status = Status.MODEL_RESPONSE_INVALID;
@@ -78,25 +86,26 @@ public class QwenScheduleModel {
                 output = response.getResult().getOutput().getText();
                 if (output != null && !output.isBlank()) status = Status.RESPONSE_RECEIVED;
             }
+            if (status == Status.MODEL_RESPONSE_INVALID) call.failed(ModelCallLog.Failure.INVALID_RESPONSE, null);
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             status = Status.MODEL_INTERRUPTED;
-            call.exceptionType = failure.getClass().getSimpleName();
+            call.failed(ModelCallLog.Failure.CANCELLED, failure);
         } catch (RejectedExecutionException failure) {
             status = Status.MODEL_BUSY;
-            call.exceptionType = failure.getClass().getSimpleName();
+            call.failed(ModelCallLog.Failure.WORKER_REJECTED, failure);
         } catch (TimeoutException failure) {
             status = Status.MODEL_TIMEOUT;
-            call.exceptionType = failure.getClass().getSimpleName();
+            call.failed(ModelCallLog.Failure.BUSINESS_DEADLINE, failure);
         } catch (ExecutionException failure) {
             status = ModelCallLog.isTimeout(failure) ? Status.MODEL_TIMEOUT : Status.MODEL_REQUEST_FAILED;
-            call.exceptionType = failure.getCause().getClass().getSimpleName();
+            call.failed(ModelCallLog.classify(failure), failure.getCause());
         } finally {
+            call.abort();
             if (request != null && !request.isDone()) request.cancel(true);
-            var options = model.getDefaultOptions();
-            call.log(LOG, "schedule_generate", requestId, 1, options == null ? null : options.getModel(), status.name(), complete);
+            call.finish(LOG, status.name(), complete);
         }
-        return new Result(status == Status.RESPONSE_RECEIVED ? output : null, status, call.started);
+        return new Result(status == Status.RESPONSE_RECEIVED ? output : null, status, call.started());
     }
 
     public enum Status {

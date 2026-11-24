@@ -68,6 +68,8 @@ server:
 logging:
   level:
     org.springframework.ai: INFO
+    # Provider decoder exceptions can contain original response text. Use the allowlisted call logs.
+    org.springframework.ai.chat.model.MessageAggregator: "OFF"
 ---
 spring:
   config:

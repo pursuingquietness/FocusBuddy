@@ -19,7 +19,9 @@ import com.sharkat.aiagent.focusbuddy.service.BusinessDataConfiguration;
 import com.sharkat.aiagent.focusbuddy.service.TaskEventService;
 import com.sharkat.aiagent.focusbuddy.service.TaskHistoryService;
 import com.sharkat.aiagent.focusbuddy.service.UserPreferenceService;
+import com.sharkat.aiagent.focusbuddy.support.FakeScheduleProvider;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -93,6 +95,7 @@ class AuthenticationPostgresTest {
     @Autowired CurrentUserProvider currentUser;
     @Autowired QwenScheduleModel scheduleModel;
     @Autowired FixtureClock clock;
+    private FakeScheduleProvider feedbackProvider;
 
     @DynamicPropertySource
     static void isolatedSchema(DynamicPropertyRegistry properties) throws Exception {
@@ -119,6 +122,11 @@ class AuthenticationPostgresTest {
         clock.now = null;
         reset(scheduleModel);
         jdbc.update("DELETE FROM " + SCHEMA + ".auth_rate_limit");
+    }
+
+    @AfterEach
+    void closeFeedbackProvider() {
+        if (feedbackProvider != null) feedbackProvider.close();
     }
 
     @Test
@@ -677,7 +685,48 @@ class AuthenticationPostgresTest {
     }
 
     @Test
-    void scheduleFeedbackAddsOnlyTheLinkedStepAndKeepsExistingBlocks() throws Exception {
+    void standardScheduleUsesActualProviderAndFallsBackOn429(CapturedOutput logs) throws Exception {
+        var owner = new Browser();
+        assertThat(owner.write("POST", AUTH + "/register", credentials("schedule_http_fixture", PASSWORD)).statusCode()).isEqualTo(204);
+        createDeadlineTask(owner, """
+                {"title":"private-schedule-http-title","steps":["Prepare","Review"]}
+                """);
+        String path = "/schedule/2035-08-03";
+        clock.now = Instant.parse("2035-08-03T08:00:00Z");
+        var ready = scheduleResponse(scheduleWrite(owner, path, schedule(owner, path), "WINDOWS", "windows", json.readTree("""
+                [{"startsAt":"2035-08-03T09:00:00Z","endsAt":"2035-08-03T11:00:00Z"}]
+                """)));
+        var rule = scheduleResponse(scheduleWrite(owner, path, ready, "GENERATE", "ai", json.getNodeFactory().booleanNode(false)));
+        var completion = json.createObjectNode();
+        var blocks = completion.putArray("blocks");
+        for (var block : rule.path("draft").path("blocks")) {
+            var mapped = blocks.addObject();
+            mapped.set("taskId", block.path("ref").path("taskId"));
+            mapped.set("stepId", block.path("ref").path("stepId"));
+            mapped.set("startsAt", block.path("startsAt"));
+            mapped.set("endsAt", block.path("endsAt"));
+        }
+        try (var provider = new FakeScheduleProvider(json, completion.toString())) {
+            when(scheduleModel.generate(anyString(), anyString())).thenAnswer(call -> {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                return provider.generate(call.getArgument(0), call.getArgument(1));
+            });
+            var ai = json.getNodeFactory().booleanNode(true);
+            var generated = scheduleResponse(scheduleWrite(owner, path, rule, "GENERATE", "ai", ai));
+            assertThat(generated.path("draft").path("source").asText()).isEqualTo("QWEN");
+            provider.status(429);
+            var fallback = scheduleResponse(scheduleWrite(owner, path, generated, "GENERATE", "ai", ai));
+            assertThat(fallback.path("draft").path("source").asText()).isEqualTo("RULES");
+            assertThat(provider.requests()).isEqualTo(2);
+        }
+        assertThat(logs.getAll()).contains("scheduleKind=STANDARD", "sendStage=SENT providerOutcome=response_observed httpStatus=429",
+                "failureCategory=HTTP_RATE_LIMITED", "status=RULES_FALLBACK")
+                .containsPattern("entryPoint=schedule_generate .*status=RESPONSE_RECEIVED .*totalTokens=26 .*sentRequests=1")
+                .doesNotContain("private-schedule-http-title", "fake-schedule-key");
+    }
+
+    @Test
+    void scheduleFeedbackAddsOnlyTheLinkedStepAndKeepsExistingBlocks(CapturedOutput logs) throws Exception {
         var owner = new Browser();
         assertThat(owner.write("POST", AUTH + "/register", credentials("schedule_feedback", PASSWORD)).statusCode()).isEqualTo(204);
         var other = createDeadlineTask(owner, """
@@ -708,20 +757,24 @@ class AuthenticationPostgresTest {
         long event = feedback(owner, taskId, "{\"sessionId\":" + sessionId + ",\"reportedStarted\":false}");
         clock.now = Instant.parse("2035-02-01T09:05:00Z");
 
+        var before = schedule(owner, path);
+        assertThat(before.path("draft").isNull()).isTrue();
+        assertThat(before.path("locked").get(0)).isEqualTo(existing.get(0));
+        feedbackProvider = new FakeScheduleProvider(json, """
+                {"blocks":[{"taskId":%d,"stepId":%d,"startsAt":"2035-02-01T09:20:00Z","endsAt":"2035-02-01T09:30:00Z"}]}
+                """.formatted(taskId, second));
         when(scheduleModel.generate(anyString(), anyString())).thenAnswer(call -> {
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             var input = json.readTree(call.getArgument(0, String.class));
             assertThat(input.path("order").size()).isEqualTo(1);
             assertThat(input.path("order").get(0).path("ref").path("stepId").asLong()).isEqualTo(second);
             assertThat(input.has("feedback")).isFalse();
-            return modelResponse("""
-                    {"blocks":[{"taskId":%d,"stepId":%d,"startsAt":"2035-02-01T09:20:00Z","endsAt":"2035-02-01T09:30:00Z"}]}
-                    """.formatted(taskId, second));
+            return feedbackProvider.generate(call.getArgument(0), call.getArgument(1));
         });
-        var before = schedule(owner, path);
-        assertThat(before.path("draft").isNull()).isTrue();
-        assertThat(before.path("locked").get(0)).isEqualTo(existing.get(0));
         var result = scheduleResponse(generateFromFeedback(owner, path, before, event, true));
+        assertThat(feedbackProvider.requests()).isEqualTo(1);
+        assertThat(logs.getAll()).contains("scheduleKind=FEEDBACK")
+                .containsPattern("entryPoint=schedule_generate .*status=RESPONSE_RECEIVED .*totalTokens=26 .*sentRequests=1");
         var draft = result.path("draft");
         var blocks = draft.path("blocks");
         assertThat(draft.path("source").asText()).isEqualTo("QWEN");
@@ -756,6 +809,7 @@ class AuthenticationPostgresTest {
         assertThat(jdbc.queryForList(reminderRows, String.class, ownerId)).isEqualTo(initialReminders);
         var regenerated = scheduleResponse(generateFromFeedback(owner, path, rejected, event, true));
         assertThat(regenerated.path("draft").path("blocks")).isEqualTo(blocks);
+        assertThat(feedbackProvider.requests()).isEqualTo(2);
 
         String reminderTable = SCHEMA + ".schedule_reminder";
         jdbc.execute("ALTER TABLE " + reminderTable + " ADD CONSTRAINT fixture_fail_feedback_reminder"

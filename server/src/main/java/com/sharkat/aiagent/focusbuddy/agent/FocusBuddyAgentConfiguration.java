@@ -17,15 +17,9 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
-import org.springframework.http.client.JdkClientHttpRequestFactory;
-import org.springframework.http.client.reactive.JdkClientHttpConnector;
 import org.springframework.retry.support.RetryTemplate;
 import org.springframework.util.StringUtils;
-import org.springframework.web.client.RestClient;
-import org.springframework.web.reactive.function.client.WebClient;
-import reactor.core.publisher.Mono;
 
-import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.concurrent.*;
 
@@ -46,27 +40,27 @@ public class FocusBuddyAgentConfiguration {
                 Thread.ofPlatform().daemon(true).name("focusbuddy-agent-", 0).factory(), new ThreadPoolExecutor.AbortPolicy());
     }
 
+    @Bean(destroyMethod = "close")
+    QwenCallTransport focusBuddyQwenTransport(ObjectMapper json) {
+        return new QwenCallTransport(json);
+    }
+
     @Bean
     FocusBuddyAgent focusBuddyAgent(DashScopeConnectionProperties connection, DashScopeChatProperties chat,
             @Qualifier("focusBuddyTools") ToolCallback[] tools, CurrentUserProvider identity, ObjectMapper json,
-            @Qualifier("focusBuddyAgentWorkers") ExecutorService workers, FocusBuddyPromptContext context, EvidenceValidationService evidence) {
-        return new FocusBuddyAgent(createModel(connection, chat), tools, identity, json, workers, Duration.ofSeconds(25), 3, 4, context, evidence);
+            @Qualifier("focusBuddyAgentWorkers") ExecutorService workers, FocusBuddyPromptContext context,
+            EvidenceValidationService evidence, QwenCallTransport transport) {
+        return new FocusBuddyAgent(createModel(connection, chat, transport), tools, identity, json, workers,
+                Duration.ofSeconds(25), 3, 4, context, evidence);
     }
 
     // Keep this model private to the agent: no additional global ChatModel bean or mutation of shared defaults.
-    static ChatModel createModel(DashScopeConnectionProperties connection, DashScopeChatProperties chat) {
-        var http = newHttpClient();
-        var factory = new JdkClientHttpRequestFactory(http);
-        factory.setReadTimeout(Duration.ofSeconds(20));
-        var connector = connector(http);
+    public static ChatModel createModel(DashScopeConnectionProperties connection, DashScopeChatProperties chat,
+                                        QwenCallTransport transport) {
         var api = DashScopeApi.builder().apiKey(prefer(chat.getApiKey(), connection.getApiKey()))
-                .restClientBuilder(RestClient.builder().requestFactory(factory))
-                .webClientBuilder(WebClient.builder().clientConnector((method, uri, request) ->
-                        Mono.deferContextual(context -> {
-                            var active = context.hasKey(FocusBuddyAgent.STREAM_TRANSPORT)
-                                    ? connector(context.get(FocusBuddyAgent.STREAM_TRANSPORT)) : connector;
-                            return active.connect(method, uri, request);
-                        })));
+                .restClientBuilder(transport.restClient())
+                .webClientBuilder(transport.webClient())
+                .responseErrorHandler(QwenCallTransport.sanitizedHttpErrors());
         String baseUrl = prefer(chat.getBaseUrl(), connection.getBaseUrl());
         if (StringUtils.hasText(baseUrl)) api.baseUrl(baseUrl);
         String workspace = prefer(chat.getWorkspaceId(), connection.getWorkspaceId());
@@ -80,16 +74,6 @@ public class FocusBuddyAgentConfiguration {
                 .withEnableSearch(false).withInternalToolExecutionEnabled(false).build();
         return DashScopeChatModel.builder().dashScopeApi(api.build()).defaultOptions(options)
                 .retryTemplate(RetryTemplate.builder().maxAttempts(1).build()).build();
-    }
-
-    static HttpClient newHttpClient() {
-        return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
-    }
-
-    private static JdkClientHttpConnector connector(HttpClient client) {
-        var connector = new JdkClientHttpConnector(client);
-        connector.setReadTimeout(Duration.ofSeconds(20));
-        return connector;
     }
 
     private static String prefer(String specific, String common) {

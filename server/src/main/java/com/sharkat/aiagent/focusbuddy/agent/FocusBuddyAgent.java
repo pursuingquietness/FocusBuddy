@@ -35,6 +35,7 @@ import org.springframework.ai.tool.execution.DefaultToolExecutionExceptionProces
 import org.springframework.ai.tool.metadata.ToolMetadata;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
+import reactor.core.Exceptions;
 
 import java.nio.charset.StandardCharsets;
 import java.io.UncheckedIOException;
@@ -47,7 +48,6 @@ import static com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgentException.Reas
 
 /** Bounded native tools and isolated short-term memory, without shared logging advisors. */
 public final class FocusBuddyAgent {
-    static final Object STREAM_TRANSPORT = new Object();
     private static final Logger LOG = LoggerFactory.getLogger(FocusBuddyAgent.class);
     private static final Set<String> ALLOWED_TOOLS = Set.of("get_task_status", "create_micro_task", "get_user_preferences", "get_recent_task_records");
     private static final Set<String> TOOL_RESULT_CODES = Set.of("OK", "SAVED", "PENDING_CONFIRMATION",
@@ -185,7 +185,7 @@ public final class FocusBuddyAgent {
             for (int round = 0; round < maxModelCalls; round++) {
                 boolean finalRound = round + 1 == maxModelCalls;
                 var prompt = finalRound ? finalPrompt(messages, options) : new Prompt(messages, options);
-                var response = callRound(prompt, start, events, trace, entryPoint, round + 1);
+                var response = callRound(prompt, start, events, trace, round + 1);
                 var answer = response.getResult().getOutput();
                 if (!answer.hasToolCalls()) {
                     trace.phase = "JSON_PARSE";
@@ -326,9 +326,10 @@ public final class FocusBuddyAgent {
         return new Prompt(finalMessages, finalOptions);
     }
 
-    private ChatResponse callRound(Prompt prompt, long start, StreamEvents events, RequestTrace trace,
-                                   String entryPoint, int round) {
-        var call = new ModelCallLog();
+    private ChatResponse callRound(Prompt prompt, long start, StreamEvents events, RequestTrace trace, int round) {
+        var call = ModelCallLog.start(events == null ? ModelCallLog.EntryPoint.CHAT : ModelCallLog.EntryPoint.CHAT_STREAM,
+                trace.requestId, round, events == null ? ModelCallLog.Mode.SYNC : ModelCallLog.Mode.STREAM);
+        call.model(modelName);
         String status = "FAILED";
         boolean complete = false;
         trace.phase = "MODEL_REQUEST";
@@ -351,17 +352,22 @@ public final class FocusBuddyAgent {
             status = "SUCCESS";
             return response;
         } catch (FocusBuddyAgentException failure) {
-            if (failure.reason() == INVALID_MODEL_OUTPUT) trace.phase = "MODEL_RESPONSE";
+            if (failure.reason() == INVALID_MODEL_OUTPUT) {
+                trace.phase = "MODEL_RESPONSE";
+                call.failedIfUnset(ModelCallLog.Failure.INVALID_RESPONSE, null);
+            }
+            if (failure.reason() == MODEL_TIMEOUT) call.failedIfUnset(ModelCallLog.Failure.BUSINESS_DEADLINE, null);
             if (failure.reason() == AGENT_LIMIT_REACHED) trace.phase = "TOOL_BUDGET";
             status = failure.reason().name();
-            trace.exceptionType = call.exceptionType;
+            trace.exceptionType = call.exceptionType();
             throw failure;
         } catch (UncheckedIOException failure) {
             status = "CLIENT_DISCONNECTED";
+            call.failed(ModelCallLog.Failure.CANCELLED, failure);
             throw failure;
         } finally {
-            if (call.started) trace.modelRounds++;
-            call.log(LOG, entryPoint, trace.requestId, round, modelName, status, complete);
+            if (call.started()) trace.modelRounds++;
+            call.finish(LOG, status, complete);
         }
     }
 
@@ -480,44 +486,57 @@ public final class FocusBuddyAgent {
     private ChatResponse callModel(Prompt prompt, long start, ModelCallLog call) {
         Future<ChatResponse> pending = null;
         try {
-            long wait = remaining(start);
+            remaining(start);
+            call.submitting();
             pending = workers.submit(() -> {
-                call.started = true;
-                return client.prompt().messages(prompt.getInstructions()).options(prompt.getOptions()).call().chatResponse();
+                if (!call.startWorker()) throw new CancellationException();
+                return QwenCallTransport.callSynchronously(call, () -> client.prompt().messages(prompt.getInstructions())
+                        .options(prompt.getOptions()).call().chatResponse());
             });
-            return pending.get(wait, TimeUnit.NANOSECONDS);
+            return pending.get(remaining(start), TimeUnit.NANOSECONDS);
+        } catch (FocusBuddyAgentException failure) {
+            call.abort();
+            if (pending != null) pending.cancel(true);
+            throw failure;
         } catch (RejectedExecutionException failure) {
-            call.exceptionType = failure.getClass().getSimpleName();
+            call.failed(ModelCallLog.Failure.WORKER_REJECTED, failure);
             throw new FocusBuddyAgentException(MODEL_BUSY);
         } catch (TimeoutException failure) {
-            call.exceptionType = failure.getClass().getSimpleName();
+            call.failed(ModelCallLog.Failure.BUSINESS_DEADLINE, failure);
+            call.abort();
             if (pending != null) pending.cancel(true);
             throw new FocusBuddyAgentException(MODEL_TIMEOUT);
         } catch (InterruptedException failure) {
-            call.exceptionType = failure.getClass().getSimpleName();
+            call.failed(ModelCallLog.Failure.CANCELLED, failure);
+            call.abort();
             if (pending != null) pending.cancel(true);
             Thread.currentThread().interrupt();
             throw new FocusBuddyAgentException(MODEL_UNAVAILABLE);
         } catch (ExecutionException failure) {
-            call.exceptionType = failure.getCause().getClass().getSimpleName();
+            call.failed(ModelCallLog.classify(failure), failure.getCause());
             throw modelFailure(failure);
         }
     }
 
     private ChatResponse callStreamingModel(Prompt prompt, long start, StreamEvents events, ModelCallLog call) {
         var queue = new ArrayBlockingQueue<ChatResponse>(8);
-        var transport = FocusBuddyAgentConfiguration.newHttpClient();
         Future<?> pending = null;
         var round = new StreamedAgentRound();
         try {
             remaining(start);
+            call.submitting();
             pending = workers.submit(() -> {
-                call.started = true;
+                if (!call.startWorker()) throw new CancellationException();
                 try (var chunks = client.prompt().messages(prompt.getInstructions()).options(prompt.getOptions())
-                        .stream().chatResponse().contextWrite(context -> context.put(STREAM_TRANSPORT, transport))
-                        .toStream(1)) {
+                        .stream().chatResponse().contextWrite(context -> context.put(ModelCallLog.class, call))
+                        .materialize().toStream(1)) {
+                    // Keep a terminal error behind any already received previews in the blocking iterator.
                     var iterator = chunks.iterator();
-                    while (iterator.hasNext()) queue.put(iterator.next());
+                    while (iterator.hasNext()) {
+                        var signal = iterator.next();
+                        if (signal.isOnError()) throw Exceptions.propagate(signal.getThrowable());
+                        if (signal.isOnNext()) queue.put(signal.get());
+                    }
                     return null;
                 }
             });
@@ -525,7 +544,10 @@ public final class FocusBuddyAgent {
                 var chunk = queue.poll(Math.min(remaining(start), TimeUnit.SECONDS.toNanos(1)), TimeUnit.NANOSECONDS);
                 if (chunk != null) {
                     call.observe(chunk);
-                    round.accept(chunk, maxToolCalls, events::delta);
+                    round.accept(chunk, maxToolCalls, text -> {
+                        events.delta(text);
+                        call.visibleToken();
+                    });
                 }
                 else if (!pending.isDone()) events.heartbeat();
                 if (pending.isDone() && queue.isEmpty()) {
@@ -534,20 +556,19 @@ public final class FocusBuddyAgent {
                 }
             }
         } catch (RejectedExecutionException failure) {
-            call.exceptionType = failure.getClass().getSimpleName();
+            call.failed(ModelCallLog.Failure.WORKER_REJECTED, failure);
             throw new FocusBuddyAgentException(MODEL_BUSY);
         } catch (InterruptedException failure) {
-            call.exceptionType = failure.getClass().getSimpleName();
+            call.failed(ModelCallLog.Failure.CANCELLED, failure);
             Thread.currentThread().interrupt();
             throw new FocusBuddyAgentException(MODEL_UNAVAILABLE);
         } catch (ExecutionException failure) {
-            call.exceptionType = failure.getCause().getClass().getSimpleName();
+            call.failed(ModelCallLog.classify(failure), failure.getCause());
             throw modelFailure(failure);
         } finally {
+            // A stream has its own channel even when the SDK's outer subscription outlives cancellation.
+            call.abort();
             if (pending != null && !pending.isDone()) pending.cancel(true);
-            // The SDK can leave a stalled response open after cancelling its outer subscription.
-            // This round owns its transport, so shutting it down cannot interrupt other chats.
-            transport.shutdownNow();
         }
     }
 

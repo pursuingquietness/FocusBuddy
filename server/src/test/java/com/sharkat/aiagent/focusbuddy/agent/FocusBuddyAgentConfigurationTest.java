@@ -18,15 +18,21 @@ import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatRequest;
 import com.sharkat.aiagent.focusbuddy.model.UserPreference;
 import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.definition.ToolDefinition;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.prompt.Prompt;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
@@ -35,31 +41,45 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.*;
+import java.util.stream.Collectors;
+import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+@ExtendWith(OutputCaptureExtension.class)
 class FocusBuddyAgentConfigurationTest {
     private final ObjectMapper json = new ObjectMapper();
+    private final QwenCallTransport transport = new QwenCallTransport(json);
     private final List<JsonNode> requests = new CopyOnWriteArrayList<>();
     private final List<String> paths = new CopyOnWriteArrayList<>();
     private final CurrentUserProvider identity = () -> new AppUser(7, "private user", UserStatus.ACTIVE);
     private final ExecutorService workers = Executors.newFixedThreadPool(2);
+    private final ExecutorService providerWorkers = Executors.newFixedThreadPool(2);
     private HttpServer server;
     private volatile int status = 200;
     private volatile String requestedTool = "get_task_status";
     private volatile boolean stallStream;
+    private volatile HttpHandler providerReply;
     private final CountDownLatch providerDisconnected = new CountDownLatch(1);
 
     @BeforeEach
     void startOwnedFakeProvider() throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(providerWorkers);
         server.createContext("/", exchange -> {
             paths.add(exchange.getRequestURI().getPath());
             requests.add(json.readTree(exchange.getRequestBody()));
+            var reply = providerReply;
+            if (reply != null) {
+                reply.handle(exchange);
+                return;
+            }
             if (stallStream) {
                 stalledResponse(exchange);
                 return;
@@ -87,7 +107,9 @@ class FocusBuddyAgentConfigurationTest {
     @AfterEach
     void stopOnlyOwnedFixtures() {
         server.stop(0);
+        providerWorkers.shutdownNow();
         workers.shutdownNow();
+        transport.close();
     }
 
     private DashScopeConnectionProperties connection() {
@@ -98,16 +120,264 @@ class FocusBuddyAgentConfigurationTest {
     }
 
     @Test
-    void stoppingAnAgentRoundClosesTheProviderConnectionBeforeTheProviderFinishes() throws Exception {
+    void stoppingAnAgentRoundClosesTheProviderConnectionBeforeTheProviderFinishes(CapturedOutput logs) throws Exception {
         stallStream = true;
         var events = mock(FocusBuddyAgent.StreamEvents.class);
         doThrow(new UncheckedIOException(new IOException("disconnected"))).when(events).delta("preview");
-        var agent = new FocusBuddyAgent(FocusBuddyAgentConfiguration.createModel(connection(), chat(true)), tools(),
+        var agent = new FocusBuddyAgent(FocusBuddyAgentConfiguration.createModel(connection(), chat(true), transport), tools(),
                 identity, json, workers, Duration.ofSeconds(4), 3, 4,
                 AgentContextFixtures.empty(json), AgentContextFixtures.validator());
         assertThatThrownBy(() -> agent.chatStream(new FocusBuddyChatRequest("cancel"), events))
                 .isInstanceOf(UncheckedIOException.class);
         assertThat(providerDisconnected.await(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(requests).hasSize(1);
+        assertThat(logs.getAll()).contains("sendStage=SENT providerOutcome=unknown httpStatus=200",
+                "failureCategory=CANCELLED");
+        assertThat(logs.getAll().lines().filter(line -> line.contains("event=focusbuddy_model_call"))).hasSize(1);
+    }
+
+    @Test
+    void observesTailUsageAndBothFirstFrameTimesAcrossAStreamLongerThanItsIdleLimit(CapturedOutput logs) {
+        String privateReply = "private-stream-output";
+        String reply = """
+                {"reply":"%s","evidence_record_ids":[],"evidence_claims":[]}
+                """.formatted(privateReply).strip();
+        providerReply = exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (var body = exchange.getResponseBody()) {
+                int split = reply.length() / 3;
+                writeEvent(body, streamChunk(reply.substring(0, split), "null"));
+                pause(210);
+                writeEvent(body, streamChunk(reply.substring(split, 2 * split), "null"));
+                pause(210);
+                writeEvent(body, streamChunk(reply.substring(2 * split), "stop"));
+                pause(210);
+                writeEvent(body, json.writeValueAsString(Map.of("request_id", "fake", "output", Map.of("choices", List.of()),
+                        "usage", Map.of("input_tokens", 23, "output_tokens", 9, "total_tokens", 32))));
+                writeEvent(body, "[DONE]");
+            }
+        };
+        try (var fast = new QwenCallTransport(json, Duration.ofSeconds(1), Duration.ofMillis(500))) {
+            var result = observedAgent(fast, Duration.ofSeconds(5)).chatStream(
+                    new FocusBuddyChatRequest("private-stream-input"), mock(FocusBuddyAgent.StreamEvents.class));
+            assertThat(result.reply()).isEqualTo(privateReply);
+        }
+        assertThat(requests).hasSize(1);
+        assertThat(logs.getAll()).containsPattern("entryPoint=chat_stream .*status=SUCCESS .*promptTokens=23 completionTokens=9 totalTokens=32")
+                .containsPattern("firstProviderFrameMs=\\d+ ttftMs=\\d+ usageStatus=reported")
+                .doesNotContain("private-stream-input", privateReply, "fake-not-a-real-key", "Authorization");
+    }
+
+    @Test
+    void distinguishesReadIdleTimeoutFromBusinessDeadlineAfterSending(CapturedOutput logs) {
+        assertThat(ModelCallLog.classify(new ExecutionException(new io.netty.channel.ConnectTimeoutException())))
+                .isEqualTo(ModelCallLog.Failure.CONNECT_TIMEOUT);
+        assertThat(ModelCallLog.classify(new ExecutionException(new TimeoutException())))
+                .isEqualTo(ModelCallLog.Failure.TRANSPORT_TIMEOUT);
+        providerReply = exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (var body = exchange.getResponseBody()) {
+                writeEvent(body, streamChunk("{\"reply\":\"waiting", "null"));
+                pause(1100);
+            }
+        };
+        try (var fast = new QwenCallTransport(json, Duration.ofSeconds(1), Duration.ofMillis(300))) {
+            assertThatThrownBy(() -> observedAgent(fast, Duration.ofSeconds(4)).chatStream(
+                    new FocusBuddyChatRequest("idle"), mock(FocusBuddyAgent.StreamEvents.class)))
+                    .isInstanceOfSatisfying(FocusBuddyAgentException.class, failure ->
+                            assertThat(failure.reason()).isEqualTo(FocusBuddyAgentException.Reason.MODEL_TIMEOUT));
+        }
+        assertThat(logs.getAll()).contains("failureCategory=READ_IDLE_TIMEOUT")
+                .contains("sendStage=SENT providerOutcome=unknown httpStatus=200");
+
+        providerReply = exchange -> {
+            try { pause(1200); } finally { exchange.close(); }
+        };
+        assertThatThrownBy(() -> observedAgent(transport, Duration.ofMillis(450)).chat("total-deadline"))
+                .isInstanceOfSatisfying(FocusBuddyAgentException.class, failure ->
+                        assertThat(failure.reason()).isEqualTo(FocusBuddyAgentException.Reason.MODEL_TIMEOUT));
+        assertThat(logs.getAll()).contains("failureCategory=BUSINESS_DEADLINE");
+        assertThat(requests).hasSize(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aConnectionClosedAfterReceivingTheRequestIsNeverSilentlyResent(boolean stream, CapturedOutput logs) {
+        providerReply = HttpExchange::close;
+        var agent = observedAgent(transport, Duration.ofSeconds(4));
+        assertThatThrownBy(() -> {
+            if (stream) agent.chatStream(new FocusBuddyChatRequest("private-drop-input"), mock(FocusBuddyAgent.StreamEvents.class));
+            else agent.chat("private-drop-input");
+        }).isInstanceOfSatisfying(FocusBuddyAgentException.class, failure ->
+                assertThat(failure.reason()).isEqualTo(FocusBuddyAgentException.Reason.MODEL_UNAVAILABLE));
+        assertThat(requests).hasSize(1);
+        assertThat(logs.getAll()).contains("logicalAttempts=1 httpAttempts=1 sentRequests=1 sendStage=SENT providerOutcome=unknown",
+                "failureCategory=UPSTREAM_DISCONNECT", "usageStatus=unknown")
+                .doesNotContain("private-drop-input", "fake-not-a-real-key");
+    }
+
+    @Test
+    void truncatedSseNeverLooksLikeACompleteProviderResponse(CapturedOutput logs) {
+        providerReply = exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 4096);
+            try {
+                writeEvent(exchange.getResponseBody(), streamChunk("{\"reply\":\"partial", "null"));
+            } finally {
+                exchange.close();
+            }
+        };
+        assertThatThrownBy(() -> observedAgent(transport, Duration.ofSeconds(4)).chatStream(
+                new FocusBuddyChatRequest("truncated"), mock(FocusBuddyAgent.StreamEvents.class)))
+                .isInstanceOf(FocusBuddyAgentException.class);
+        assertThat(requests).hasSize(1);
+        assertThat(logs.getAll()).contains("sendStage=SENT providerOutcome=unknown httpStatus=200",
+                "responseComplete=false", "failureCategory=UPSTREAM_DISCONNECT");
+        assertThat(logs.getAll().lines().filter(line -> line.contains("event=focusbuddy_model_call"))).hasSize(1);
+    }
+
+    @Test
+    void connectRefusalAndWorkerCancellationBeforeSendLeaveNoProviderAttempt(CapturedOutput logs) throws Exception {
+        var agent = observedAgent(transport, Duration.ofSeconds(3));
+        server.stop(0);
+        assertThatThrownBy(() -> agent.chat("connection-refused")).isInstanceOf(FocusBuddyAgentException.class);
+        assertThat(logs.getAll()).contains("logicalAttempts=1 httpAttempts=0 sentRequests=0 sendStage=NOT_SENT providerOutcome=not_sent",
+                "failureCategory=CONNECT_FAILED");
+
+        var occupied = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        try {
+            for (int i = 0; i < 2; i++) workers.submit(() -> {
+                occupied.countDown();
+                release.await();
+                return null;
+            });
+            assertThat(occupied.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> observedAgent(transport, Duration.ofMillis(100)).chat("queued-timeout"))
+                    .isInstanceOf(FocusBuddyAgentException.class);
+            assertThat(logs.getAll()).containsPattern("status=MODEL_TIMEOUT .*modelCallStarted=false .*logicalAttempts=0 "
+                    + "httpAttempts=0 sentRequests=0 sendStage=NOT_SENT providerOutcome=not_sent");
+        } finally {
+            release.countDown();
+        }
+        assertThat(requests).isEmpty();
+    }
+
+    @Test
+    void explicitLogicalRetryHasOneTransportAttemptPerExchangeAndNoSecrets(CapturedOutput logs) throws Exception {
+        var call = ModelCallLog.start(ModelCallLog.EntryPoint.CHAT, UUID.randomUUID().toString(), 1, ModelCallLog.Mode.SYNC);
+        var model = FocusBuddyAgentConfiguration.createModel(connection(), chat(false), transport);
+        providerReply = exchange -> jsonReply(exchange, requests.size() == 1 ? 429 : 200, "private-retry-output", 10);
+        call.submitting();
+        assertThat(call.startWorker()).isTrue();
+        QwenCallTransport.callSynchronously(call, () -> {
+            assertThatThrownBy(() -> model.call(new Prompt("private-retry-input"))).isInstanceOf(RuntimeException.class);
+            return model.call(new Prompt("private-retry-input"));
+        });
+        call.finish(LoggerFactory.getLogger(getClass()), "SUCCESS", true);
+        assertThat(requests).hasSize(2);
+        assertThat(logs.getAll()).contains("logicalAttempt=1 httpAttempt=1 transportAttempt=1 sendStage=SENT providerOutcome=response_observed httpStatus=429",
+                "logicalAttempt=2 httpAttempt=2 transportAttempt=1 sendStage=SENT providerOutcome=response_observed httpStatus=200",
+                "logicalAttempts=2 httpAttempts=2 sentRequests=2")
+                .doesNotContain("private-retry-input", "private-retry-output", "fake-not-a-real-key", "Authorization");
+    }
+
+    @Test
+    void concurrentRequestsKeepTheirTraceAndUsageOnTheCorrectIoCallbacks(CapturedOutput logs) throws Exception {
+        var bothReceived = new CountDownLatch(2);
+        providerReply = exchange -> {
+            bothReceived.countDown();
+            try {
+                if (!bothReceived.await(3, TimeUnit.SECONDS)) throw new IOException("Fixture did not receive both requests");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException(interrupted);
+            }
+            // Derive different usage from the known fake request path.
+            boolean multimodal = exchange.getRequestURI().getPath().contains("multimodal");
+            jsonReply(exchange, 200, multimodal ? "private-beta-output" : "private-alpha-output", multimodal ? 71 : 31);
+        };
+        var alpha = observedAgent(transport, Duration.ofSeconds(6));
+        var betaSettings = chat(true);
+        betaSettings.getOptions().setModel("configured-beta");
+        var beta = new FocusBuddyAgent(FocusBuddyAgentConfiguration.createModel(connection(), betaSettings, transport),
+                tools(), identity, json, workers, Duration.ofSeconds(6), 3, 4,
+                AgentContextFixtures.empty(json), AgentContextFixtures.validator());
+        try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = callers.submit(() -> alpha.chat("private-alpha-input"));
+            var second = callers.submit(() -> beta.chat("private-beta-input"));
+            assertThat(first.get(7, TimeUnit.SECONDS).reply()).isEqualTo("private-alpha-output");
+            assertThat(second.get(7, TimeUnit.SECONDS).reply()).isEqualTo("private-beta-output");
+        }
+        assertThat(requests).hasSize(2);
+        var modelLogs = logs.getAll().lines().filter(line -> line.contains("event=focusbuddy_model_call")).toList();
+        assertThat(modelLogs).hasSize(2).allSatisfy(line ->
+                assertThat(line).contains("logicalAttempts=1 httpAttempts=1 sentRequests=1"));
+        var tracePattern = Pattern.compile("requestId=([a-f0-9-]{36})");
+        var traceIds = modelLogs.stream().map(line -> tracePattern.matcher(line).results().findFirst().orElseThrow().group(1)).toList();
+        assertThat(traceIds).doesNotHaveDuplicates();
+        for (String trace : traceIds) {
+            assertThat(logs.getAll().lines().filter(line -> line.contains(trace) && line.contains("event=focusbuddy_qwen_http_attempt")))
+                    .hasSize(1);
+        }
+        assertThat(logs.getAll()).containsPattern("model=configured-model .*promptTokens=31")
+                .containsPattern("model=configured-beta .*promptTokens=71")
+                .doesNotContain("private-alpha-input", "private-beta-input", "private-alpha-output", "private-beta-output");
+    }
+
+    @Test
+    void closingTheOwnedTransportTerminatesItsEventLoopThreads() {
+        var existing = ioThreads();
+        providerReply = exchange -> jsonReply(exchange, 200, "close-fixture", 6);
+        java.util.Set<Long> started;
+        try (var owned = new QwenCallTransport(json)) {
+            assertThat(observedAgent(owned, Duration.ofSeconds(4)).chat("close-check").reply()).isEqualTo("close-fixture");
+            started = ioThreads();
+            started.removeAll(existing);
+            assertThat(started).isNotEmpty();
+        }
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(ioThreads()).doesNotContainAnyElementsOf(started));
+    }
+
+    private static java.util.Set<Long> ioThreads() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().startsWith("focusbuddy-qwen-io"))
+                .map(Thread::threadId).collect(Collectors.toSet());
+    }
+
+    private FocusBuddyAgent observedAgent(QwenCallTransport client, Duration budget) {
+        return new FocusBuddyAgent(FocusBuddyAgentConfiguration.createModel(connection(), chat(false), client),
+                tools(), identity, json, workers, budget, 3, 4,
+                AgentContextFixtures.empty(json), AgentContextFixtures.validator());
+    }
+
+    private void jsonReply(HttpExchange exchange, int status, String text, int inputTokens) throws IOException {
+        var body = json.writeValueAsBytes(Map.of("request_id", "fake", "output", Map.of("choices", List.of(Map.of(
+                "finish_reason", "stop", "message", Map.of("role", "assistant", "content", AgentContextFixtures.output(text))))),
+                "usage", Map.of("input_tokens", inputTokens, "output_tokens", 3, "total_tokens", inputTokens + 3)));
+        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, body.length);
+        try (var output = exchange.getResponseBody()) { output.write(body); }
+    }
+
+    private String streamChunk(String text, String finish) throws IOException {
+        return json.writeValueAsString(Map.of("request_id", "fake", "output", Map.of("choices", List.of(Map.of(
+                "finish_reason", finish, "message", Map.of("role", "assistant", "content", text))))));
+    }
+
+    private static void writeEvent(java.io.OutputStream body, String event) throws IOException {
+        body.write(("data: " + event + "\n\n").getBytes(StandardCharsets.UTF_8));
+        body.flush();
+    }
+
+    private static void pause(long millis) throws IOException {
+        try { Thread.sleep(millis); }
+        catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new IOException(failure);
+        }
     }
 
     private void stalledResponse(HttpExchange exchange) throws IOException {
@@ -167,7 +437,7 @@ class FocusBuddyAgentConfigurationTest {
     @ValueSource(booleans = {true, false})
     void preservesConfiguredInterfaceAndUsesNativeToolsWithoutMutatingSharedOptions(boolean multimodal) {
         var chat = chat(multimodal);
-        var model = FocusBuddyAgentConfiguration.createModel(connection(), chat);
+        var model = FocusBuddyAgentConfiguration.createModel(connection(), chat, transport);
         var options = (DashScopeChatOptions) model.getDefaultOptions();
         assertThat(options.getInternalToolExecutionEnabled()).isFalse();
         var agent = new FocusBuddyAgent(model, tools(), identity, json, workers, Duration.ofSeconds(3), 3, 4, AgentContextFixtures.empty(json), AgentContextFixtures.validator());
@@ -195,7 +465,7 @@ class FocusBuddyAgentConfigurationTest {
     @Test
     void nativeProviderCanRequestTheNoArgumentPreferenceToolAndReceiveItsStructuredResult() {
         requestedTool = "get_user_preferences";
-        var model = FocusBuddyAgentConfiguration.createModel(connection(), chat(false));
+        var model = FocusBuddyAgentConfiguration.createModel(connection(), chat(false), transport);
         var agent = new FocusBuddyAgent(model, tools(), identity, json, workers, Duration.ofSeconds(3), 3, 4, AgentContextFixtures.empty(json), AgentContextFixtures.validator());
         var result = agent.chat("读取我的明确偏好").toolResults().getFirst();
         assertThat(result.toolName()).isEqualTo("get_user_preferences");
@@ -216,7 +486,7 @@ class FocusBuddyAgentConfigurationTest {
     @ValueSource(booleans = {true, false})
     void nativeProviderReceivesBoundedHistoryToolAndOriginalEventReferences(boolean multimodal) {
         requestedTool = "get_recent_task_records";
-        var model = FocusBuddyAgentConfiguration.createModel(connection(), chat(multimodal));
+        var model = FocusBuddyAgentConfiguration.createModel(connection(), chat(multimodal), transport);
         var agent = new FocusBuddyAgent(model, tools(), identity, json, workers, Duration.ofSeconds(3), 3, 4, AgentContextFixtures.empty(json), AgentContextFixtures.validator());
         var result = agent.chat("参考我学习任务的真实反馈").toolResults().getFirst();
         assertThat(result.toolName()).isEqualTo("get_recent_task_records");
@@ -245,7 +515,7 @@ class FocusBuddyAgentConfigurationTest {
         when(history.findRecent("study", 3)).thenReturn(List.of(new TaskHistoryEntry(81, OffsetDateTime.now(),
                 "USER_REPORTED_NOT_STARTED", 41, "study", "Read notes", TaskStatus.TODO, false, null, null)));
         var context = new FocusBuddyPromptContext(preferences, history, json, 6, 3, 64);
-        var agent = new FocusBuddyAgent(FocusBuddyAgentConfiguration.createModel(connection(), chat(false)), tools(), identity,
+        var agent = new FocusBuddyAgent(FocusBuddyAgentConfiguration.createModel(connection(), chat(false), transport), tools(), identity,
                 json, workers, Duration.ofSeconds(3), 3, 4, context, AgentContextFixtures.validator());
         agent.chat(new FocusBuddyChatRequest("帮我开始学习", null, "study"));
         var messages = requests.getFirst().path("input").path("messages");
@@ -257,7 +527,7 @@ class FocusBuddyAgentConfigurationTest {
     @Test
     void failedProviderIsNotAutomaticallyRetried() {
         status = 500;
-        var model = FocusBuddyAgentConfiguration.createModel(connection(), chat(false));
+        var model = FocusBuddyAgentConfiguration.createModel(connection(), chat(false), transport);
         var agent = new FocusBuddyAgent(model, tools(), identity, json, workers, Duration.ofSeconds(3), 3, 4, AgentContextFixtures.empty(json), AgentContextFixtures.validator());
         assertThatThrownBy(() -> agent.chat("Task")).isInstanceOfSatisfying(FocusBuddyAgentException.class,
                 failure -> assertThat(failure.reason()).isEqualTo(FocusBuddyAgentException.Reason.MODEL_UNAVAILABLE));

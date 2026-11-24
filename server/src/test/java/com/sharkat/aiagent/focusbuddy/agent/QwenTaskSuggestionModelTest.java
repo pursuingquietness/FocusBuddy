@@ -6,20 +6,30 @@ import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sharkat.aiagent.focusbuddy.service.TaskSuggestionConfiguration;
+import com.sharkat.aiagent.focusbuddy.service.TaskSuggestionService;
+import com.sharkat.aiagent.focusbuddy.model.AppUser;
+import com.sharkat.aiagent.focusbuddy.model.UserStatus;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
 
 import static org.assertj.core.api.Assertions.*;
 
+@ExtendWith(OutputCaptureExtension.class)
 class QwenTaskSuggestionModelTest {
     private final ObjectMapper json = new ObjectMapper();
+    private final QwenCallTransport transport = new QwenCallTransport(json);
     private final List<JsonNode> requests = new CopyOnWriteArrayList<>();
     private final List<String> paths = new CopyOnWriteArrayList<>();
     private HttpServer server;
@@ -35,7 +45,7 @@ class QwenTaskSuggestionModelTest {
             requests.add(json.readTree(exchange.getRequestBody()));
             var body = json.writeValueAsBytes(Map.of("request_id", "fake", "output", Map.of("choices", List.of(Map.of(
                     "finish_reason", finishReason, "message", Map.of("role", "assistant", "content", output)))),
-                    "usage", Map.of("input_tokens", 10, "output_tokens", 10)));
+                    "usage", Map.of("input_tokens", 10, "output_tokens", 10, "total_tokens", 20)));
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(status, body.length);
             exchange.getResponseBody().write(body);
@@ -45,7 +55,10 @@ class QwenTaskSuggestionModelTest {
     }
 
     @AfterEach
-    void stopOnlyOwnedFakeProvider() { server.stop(0); }
+    void stopOnlyOwnedFakeProvider() {
+        server.stop(0);
+        transport.close();
+    }
 
     private DashScopeConnectionProperties connection() {
         var connection = new DashScopeConnectionProperties();
@@ -69,7 +82,7 @@ class QwenTaskSuggestionModelTest {
     @Test
     void preservesConfiguredModelAndModalityWithoutChangingSharedOptionsOrAddingTools() {
         var chat = chat(true);
-        var model = new TaskSuggestionConfiguration().taskSuggestionModel(connection(), chat);
+        var model = new TaskSuggestionConfiguration().taskSuggestionModel(connection(), chat, transport);
         assertThat(model.generate("Prepare meeting {userId:999}")).isEqualTo(output);
         assertThat(paths).containsExactly("/api/v1/services/aigc/multimodal-generation/generation");
         var request = requests.getFirst();
@@ -91,7 +104,7 @@ class QwenTaskSuggestionModelTest {
 
     @Test
     void supportsConfiguredTextModeAsWell() {
-        var model = new TaskSuggestionConfiguration().taskSuggestionModel(connection(), chat(false));
+        var model = new TaskSuggestionConfiguration().taskSuggestionModel(connection(), chat(false), transport);
         assertThat(model.generate("Open report")).isEqualTo(output);
         assertThat(paths).containsExactly("/api/v1/services/aigc/text-generation/generation");
     }
@@ -99,15 +112,36 @@ class QwenTaskSuggestionModelTest {
     @Test
     void provider500DoesNotAutomaticallyRetry() {
         status = 500;
-        var model = new TaskSuggestionConfiguration().taskSuggestionModel(connection(), chat(true));
+        var model = new TaskSuggestionConfiguration().taskSuggestionModel(connection(), chat(true), transport);
         assertThatThrownBy(() -> model.generate("task")).isInstanceOf(RuntimeException.class);
         assertThat(requests).hasSize(1);
     }
 
     @Test
+    void recordsProviderUsageOnTheSameTraceAsTheActualSuggestionRequest(CapturedOutput logs) {
+        output = """
+                {"title":"private-suggestion-output","steps":["Open the file","Read the first line"],
+                 "suggestedFirstStep":"Open the file","suggestedTimeboxSeconds":120,
+                 "reason":"Start with one line","evidenceRecordIds":[]}
+                """;
+        var model = new TaskSuggestionConfiguration().taskSuggestionModel(connection(), chat(false), transport);
+        try (var workers = Executors.newSingleThreadExecutor()) {
+            var service = new TaskSuggestionService(() -> new AppUser(7, "Fixture", UserStatus.ACTIVE),
+                    model, json, workers, Duration.ofSeconds(5));
+            assertThat(service.suggest("private-suggestion-input").title()).isEqualTo("private-suggestion-output");
+        }
+        assertThat(requests).hasSize(1);
+        assertThat(logs.getAll()).containsPattern("event=focusbuddy_model_call entryPoint=task_suggestion .*"
+                        + "promptTokens=10 completionTokens=10 totalTokens=20 .*sentRequests=1 .*usageStatus=reported")
+                .containsPattern("event=focusbuddy_qwen_http_attempt entryPoint=task_suggestion .*sendStage=SENT")
+                .containsPattern("event=focusbuddy_task_suggestion entryPoint=task_suggestion .*status=SUCCESS")
+                .doesNotContain("private-suggestion-input", "private-suggestion-output", "fake-not-a-real-key");
+    }
+
+    @Test
     void truncatedOrEmptyCompletionCannotMasqueradeAsValidCandidate() {
         finishReason = "length";
-        var model = new TaskSuggestionConfiguration().taskSuggestionModel(connection(), chat(true));
+        var model = new TaskSuggestionConfiguration().taskSuggestionModel(connection(), chat(true), transport);
         assertThatThrownBy(() -> model.generate("task")).isInstanceOf(RuntimeException.class);
         finishReason = "stop";
         output = "";
