@@ -106,6 +106,7 @@ class TaskSuggestionJobPostgresIT {
                 INSERT INTO focusbuddy.app_user (display_name) VALUES ('Preexisting user') RETURNING id
                 """, Long.class);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V009__ai_suggestion_jobs.sql")).execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V010__ai_job_execution_fencing.sql")).execute(dataSource);
         assertThat(jdbc.queryForObject("SELECT display_name FROM focusbuddy.app_user WHERE id = ?", String.class, oldUser))
                 .isEqualTo("Preexisting user");
 
@@ -522,7 +523,7 @@ class TaskSuggestionJobPostgresIT {
         void respond(HttpExchange exchange) throws IOException, InterruptedException;
     }
 
-    private static final class Browser {
+    static final class Browser {
         private final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(3)).build();
         private final String base;
@@ -531,7 +532,10 @@ class TaskSuggestionJobPostgresIT {
         private long id;
 
         Browser(ConfigurableApplicationContext app) {
-            int port = ((ServletWebServerApplicationContext) app).getWebServer().getPort();
+            this(((ServletWebServerApplicationContext) app).getWebServer().getPort());
+        }
+
+        Browser(int port) {
             base = "http://127.0.0.1:" + port + "/api/focusbuddy";
         }
 
@@ -542,13 +546,21 @@ class TaskSuggestionJobPostgresIT {
         }
 
         static Browser signIn(ConfigurableApplicationContext app, String username) throws Exception {
-            var browser = new Browser(app);
+            return signIn(((ServletWebServerApplicationContext) app).getWebServer().getPort(), username);
+        }
+
+        static Browser signIn(int port, String username) throws Exception {
+            var browser = new Browser(port);
             browser.refreshCsrf();
             assertThat(browser.send("POST", "/auth/login", credentials(username), browser.csrf).statusCode()).isEqualTo(204);
             browser.refreshCsrf();
             browser.id = json(browser.send("GET", "/me", null, null)).path("id").asLong();
             assertThat(browser.id).isPositive();
             return browser;
+        }
+
+        long userId() {
+            return id;
         }
 
         private static String credentials(String username) {
@@ -561,7 +573,11 @@ class TaskSuggestionJobPostgresIT {
         }
 
         HttpResponse<String> submit(String description, String... keys) throws Exception {
-            return send("POST", PATH, JSON.createObjectNode().put("description", description).toString(), csrf, keys);
+            return submitJson(JSON.createObjectNode().put("description", description).toString(), keys);
+        }
+
+        HttpResponse<String> submitJson(String body, String... keys) throws Exception {
+            return send("POST", PATH, body, csrf, keys);
         }
 
         CompletableFuture<HttpResponse<String>> submitAsync(String description, UUID request) {

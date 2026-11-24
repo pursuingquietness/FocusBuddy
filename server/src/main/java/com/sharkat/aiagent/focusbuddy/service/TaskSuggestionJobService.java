@@ -2,16 +2,20 @@ package com.sharkat.aiagent.focusbuddy.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog.ProviderOutcome;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestion;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.ErrorCode;
-import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionRequest;
+import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobRequest;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
 import com.sharkat.aiagent.focusbuddy.model.UserStatus;
 import com.sharkat.aiagent.focusbuddy.repository.AppUserRepository;
 import com.sharkat.aiagent.focusbuddy.repository.TaskSuggestionJobRepository;
 import com.sharkat.aiagent.focusbuddy.repository.TaskSuggestionJobRepository.Job;
+import com.sharkat.aiagent.focusbuddy.repository.TaskSuggestionJobRepository.Execution;
+import com.sharkat.aiagent.focusbuddy.redis.TaskSuggestionInflightStore;
+import com.sharkat.aiagent.focusbuddy.redis.TaskSuggestionInflightStore.Marker;
 import org.springframework.dao.DataAccessException;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -20,85 +24,137 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.Status.*;
 import static com.sharkat.aiagent.focusbuddy.service.TaskSuggestionJobService.RequestFailure.Reason.*;
 
 public final class TaskSuggestionJobService {
     private static final long PENDING_GENERATION = 0;
+    private static final int REQUEST_DIGEST_VERSION = 2;
+    private static final long SEND_MARGIN_MILLIS = 500;
     private final CurrentUserProvider identity;
     private final AppUserRepository users;
     private final TaskSuggestionJobRepository jobs;
     private final TransactionTemplate transactions;
     private final TaskSuggestionAdmission admission;
     private final TaskSuggestionService suggestions;
+    private final TaskSuggestionInflightStore inflight;
+    private final ArrayNode provider;
     private final ObjectMapper json;
 
     TaskSuggestionJobService(CurrentUserProvider identity, AppUserRepository users, TaskSuggestionJobRepository jobs,
             TransactionTemplate transactions, TaskSuggestionAdmission admission, TaskSuggestionService suggestions,
-            ObjectMapper json) {
+            TaskSuggestionInflightStore inflight, ArrayNode provider, ObjectMapper json) {
         this.identity = identity;
         this.users = users;
         this.jobs = jobs;
         this.transactions = transactions;
         this.admission = admission;
         this.suggestions = suggestions;
+        this.inflight = inflight;
+        this.provider = provider;
         this.json = json;
     }
 
-    public TaskSuggestionJobResponse submit(UUID requestId, TaskSuggestionRequest request) {
+    public TaskSuggestionJobResponse submit(UUID requestId, TaskSuggestionJobRequest request) {
         long userId = activeUser();
-        byte[] digest = digest(request);
-        var registration = transactions.execute(tx -> {
-            if (users.findActiveByIdForNoKeyUpdate(userId).isEmpty()) throw new RequestFailure(FORBIDDEN);
-            var previous = jobs.find(userId, requestId);
-            if (previous.isPresent()) {
-                var job = previous.get();
-                if (!MessageDigest.isEqual(digest, job.digest())) throw new RequestFailure(CONFLICT);
-                return new Registration(job.id(), false);
-            }
-            UUID jobId = UUID.randomUUID();
-            jobs.insert(userId, requestId, jobId, digest);
-            return new Registration(jobId, true);
-        });
-        if (registration.created()) execute(userId, requestId, registration.jobId(), request.description());
-        return findOwned(userId, requestId);
+        byte[] inputDigest = sha256(json.createArrayNode().add("task-suggestion-input:v1").add(userId)
+                .add("TASK_SUGGESTION").add(request.description()).add(provider).toString());
+        byte[] requestDigest = sha256(json.createArrayNode().add("task-suggestion-request:v2")
+                .add(request.description()).add(request.forceNew()).toString());
+        UUID hint = inflight.findHint(userId, requestId, inputDigest, !request.forceNew());
+        var registration = transactions.execute(tx -> register(userId, requestId, request, requestDigest, inputDigest, hint));
+        if (registration.start() == Start.REPLAY) return findOwned(userId, requestId);
+        return execute(userId, requestId, request, inputDigest, registration);
     }
 
     public TaskSuggestionJobResponse find(UUID requestId) {
         return findOwned(activeUser(), requestId);
     }
 
-    private void execute(long userId, UUID requestId, UUID jobId, String description) {
-        // Only the request that committed the registration can reach admission or start a worker.
-        ErrorCode denied = deniedReason(userId, jobId);
-        if (denied != null) {
-            reject(userId, jobId, denied);
-            return;
+    private Registration register(long userId, UUID requestId, TaskSuggestionJobRequest request, byte[] requestDigest,
+                                  byte[] inputDigest, UUID hint) {
+        if (users.findActiveByIdForNoKeyUpdate(userId).isEmpty()) throw new RequestFailure(FORBIDDEN);
+        var previous = jobs.find(userId, requestId);
+        if (previous.isPresent()) {
+            var stored = previous.get();
+            byte[] digest = stored.digestVersion() == 1
+                    ? sha256("TASK_SUGGESTION:v1\n" + request.description()) : requestDigest;
+            if ((stored.digestVersion() == 1 && request.forceNew()) || !MessageDigest.isEqual(digest, stored.digest())) {
+                throw new RequestFailure(CONFLICT);
+            }
+            return resumeIfSafe(userId, stored.execution(), inputDigest);
         }
+        if (!request.forceNew()) {
+            var active = jobs.findActive(userId, inputDigest, hint);
+            if (active.isPresent()) {
+                var job = active.get();
+                jobs.attach(userId, requestId, job.id(), REQUEST_DIGEST_VERSION, requestDigest);
+                return resumeIfSafe(userId, job, inputDigest);
+            }
+        }
+        UUID jobId = UUID.randomUUID();
+        jobs.insert(userId, jobId, inputDigest, !request.forceNew());
+        jobs.attach(userId, requestId, jobId, REQUEST_DIGEST_VERSION, requestDigest);
+        return new Registration(jobId, 1, Start.NEW);
+    }
+
+    private Registration resumeIfSafe(long userId, Execution job, byte[] inputDigest) {
+        if (job.canTakeOver() && MessageDigest.isEqual(inputDigest, job.inputDigest())
+                && jobs.takeOver(userId, job.id(), job.generation(), inputDigest)) {
+            return new Registration(job.id(), job.generation() + 1, Start.TAKEOVER);
+        }
+        return new Registration(job.id(), job.generation(), Start.REPLAY);
+    }
+
+    private TaskSuggestionJobResponse execute(long userId, UUID requestId, TaskSuggestionJobRequest request,
+                                              byte[] inputDigest, Registration registration) {
+        UUID jobId = registration.jobId();
+        long generation = registration.generation();
+        if (registration.start() == Start.NEW) {
+            ErrorCode denied = deniedReason(userId, jobId);
+            if (denied != null) {
+                reject(userId, jobId, denied);
+                return findOwned(userId, requestId);
+            }
+        }
+        var marker = inflight.marker(userId, requestId, inputDigest, !request.forceNew(), jobId, generation);
+        var markerAttempted = new AtomicBoolean();
         try {
-            TaskSuggestion result = suggestions.suggest(description, jobId, () -> claim(userId, jobId));
+            TaskSuggestion result = suggestions.suggest(request.description(), jobId,
+                    () -> prepare(userId, registration, marker, markerAttempted));
             String resultJson = encode(result);
-            transactions.executeWithoutResult(tx -> jobs.succeed(userId, jobId, PENDING_GENERATION + 1, resultJson));
+            if (!Boolean.TRUE.equals(transactions.execute(tx -> jobs.succeed(userId, jobId, generation, resultJson)))) {
+                throw new NotClaimed();
+            }
         } catch (NotClaimed ignored) {
-            // Read the already-settled row, or settle the expired PENDING row, without calling the model.
+            // Read current state without asking the model or restoring ownership to this execution.
         } catch (TaskSuggestionException failure) {
             if (failure.reason() == TaskSuggestionException.Reason.MODEL_BUSY) {
-                reject(userId, jobId, ErrorCode.MODEL_BUSY);
-                return;
-            }
-            ErrorCode code = modelFailure(failure);
-            transactions.executeWithoutResult(tx -> {
-                // A cancelled handoff can race the worker's claim.
-                if (!jobs.reject(userId, jobId, ErrorCode.ADMISSION_UNAVAILABLE)) {
-                    jobs.fail(userId, jobId, PENDING_GENERATION + 1, code);
+                if (registration.start() == Start.NEW) {
+                    reject(userId, jobId, ErrorCode.MODEL_BUSY);
+                } else {
+                    transactions.execute(tx -> jobs.failUnsent(userId, jobId, generation, ErrorCode.MODEL_BUSY));
                 }
-            });
+            } else {
+                ErrorCode code = modelFailure(failure);
+                transactions.executeWithoutResult(tx -> {
+                    // A cancelled handoff can race the worker's initial claim.
+                    if (registration.start() == Start.NEW && jobs.reject(userId, jobId, ErrorCode.ADMISSION_UNAVAILABLE)) return;
+                    if (code == ErrorCode.MODEL_NOT_SENT && jobs.failUnsent(userId, jobId, generation, code)) return;
+                    jobs.fail(userId, jobId, generation, code);
+                });
+            }
         } catch (DataAccessException | TransactionException failure) {
             // A lost commit acknowledgement can still leave a durable result. Never dispatch again here.
             var stored = jobs.find(userId, requestId);
-            if (stored.isEmpty() || stored.get().status() != SUCCEEDED) throw failure;
+            if (stored.isEmpty() || stored.get().execution().status() != SUCCEEDED) throw failure;
         }
+        var current = findOwned(userId, requestId);
+        if (markerAttempted.get() && current.status() != PENDING && current.status() != RUNNING) inflight.release(marker);
+        return current;
     }
 
     private ErrorCode deniedReason(long userId, UUID jobId) {
@@ -121,19 +177,42 @@ public final class TaskSuggestionJobService {
         if (!claimed) throw new NotClaimed();
     }
 
+    private TaskSuggestionService.DispatchPermit prepare(long userId, Registration registration,
+                                                          Marker marker, AtomicBoolean markerAttempted) {
+        UUID jobId = registration.jobId();
+        long generation = registration.generation();
+        if (registration.start() == Start.NEW) claim(userId, jobId);
+        markerAttempted.set(true);
+        inflight.tryMark(marker);
+        // Anchor before even entering the transaction to discount its round-trip and commit latency.
+        long startedNanos = System.nanoTime();
+        var lease = transactions.execute(tx -> {
+            if (users.findActiveByIdForShare(userId).isEmpty()) {
+                jobs.failUnsent(userId, jobId, generation, ErrorCode.MODEL_NOT_SENT);
+                return java.util.Optional.<Long>empty();
+            }
+            return jobs.recordSendIntentAndRenew(userId, jobId, generation);
+        });
+        if (lease.isEmpty()) throw new NotClaimed();
+        long sendBefore = startedNanos + TimeUnit.MILLISECONDS.toNanos(lease.get() - SEND_MARGIN_MILLIS);
+        inflight.renew(marker);
+        return new TaskSuggestionService.DispatchPermit(sendBefore);
+    }
+
     private void reject(long userId, UUID jobId, ErrorCode error) {
         transactions.executeWithoutResult(tx -> jobs.reject(userId, jobId, error));
     }
 
     private TaskSuggestionJobResponse findOwned(long userId, UUID requestId) {
         var job = load(userId, requestId);
-        if (job.abandoned()) {
-            Job abandoned = job;
+        if (job.abandoned() && !job.execution().canTakeOver()) {
+            var abandoned = job.execution();
             transactions.executeWithoutResult(tx -> jobs.settleAbandoned(userId, abandoned));
             job = load(userId, requestId);
         }
         if (job.expired()) throw new RequestFailure(EXPIRED);
-        return new TaskSuggestionJobResponse(requestId, job.id(), job.status(), decode(job.resultJson()), job.error());
+        return new TaskSuggestionJobResponse(requestId, job.execution().id(), job.execution().status(),
+                decode(job.resultJson()), job.error());
     }
 
     private Job load(long userId, UUID requestId) {
@@ -171,16 +250,16 @@ public final class TaskSuggestionJobService {
                 ? ErrorCode.MODEL_TIMEOUT : ErrorCode.MODEL_UNAVAILABLE;
     }
 
-    private static byte[] digest(TaskSuggestionRequest request) {
+    private static byte[] sha256(String value) {
         try {
-            return MessageDigest.getInstance("SHA-256").digest(
-                    ("TASK_SUGGESTION:v1\n" + request.description()).getBytes(StandardCharsets.UTF_8));
+            return MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
         } catch (NoSuchAlgorithmException failure) {
             throw new IllegalStateException("SHA-256 unavailable", failure);
         }
     }
 
-    private record Registration(UUID jobId, boolean created) {}
+    private enum Start { NEW, TAKEOVER, REPLAY }
+    private record Registration(UUID jobId, long generation, Start start) {}
     private static final class NotClaimed extends RuntimeException {}
 
     public static final class RequestFailure extends RuntimeException {

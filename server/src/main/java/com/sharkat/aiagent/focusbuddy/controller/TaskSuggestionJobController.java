@@ -3,6 +3,7 @@ package com.sharkat.aiagent.focusbuddy.controller;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.sharkat.aiagent.focusbuddy.controller.TaskSuggestionExceptionHandler.ApiError;
+import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobRequest;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.ErrorCode;
 import com.sharkat.aiagent.focusbuddy.service.TaskSuggestionJobConfiguration;
@@ -46,7 +47,7 @@ public class TaskSuggestionJobController {
         var keys = Collections.list(request.getHeaders("Idempotency-Key"));
         if (keys.size() != 1) throw new IllegalArgumentException("Exactly one idempotency key required");
         UUID requestId = uuid(keys.getFirst());
-        var job = jobs.submit(requestId, TaskSuggestionController.readRequest(request, json));
+        var job = jobs.submit(requestId, TaskSuggestionJobRequest.from(TaskSuggestionController.readJson(request, json)));
         return switch (job.status()) {
             case PENDING, RUNNING -> ResponseEntity.accepted()
                     .location(URI.create(request.getContextPath() + PATH + "/" + requestId))

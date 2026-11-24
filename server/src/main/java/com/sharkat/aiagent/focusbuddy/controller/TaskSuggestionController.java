@@ -1,6 +1,7 @@
 package com.sharkat.aiagent.focusbuddy.controller;
 
 import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
@@ -31,7 +32,8 @@ public class TaskSuggestionController {
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<TaskSuggestion> suggest(HttpServletRequest request) throws IOException {
         LocalRequestGuard.requireLocalHostAndOrigin(request);
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.suggest(readRequest(request, json).description()));
+        var input = TaskSuggestionRequest.from(readJson(request, json));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.suggest(input.description()));
     }
 
     static ObjectReader strictJson(ObjectMapper mapper) {
@@ -39,9 +41,9 @@ public class TaskSuggestionController {
                 .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     }
 
-    static TaskSuggestionRequest readRequest(HttpServletRequest request, ObjectReader json) throws IOException {
+    static JsonNode readJson(HttpServletRequest request, ObjectReader json) throws IOException {
         byte[] body = request.getInputStream().readNBytes(16385);
         if (body.length > 16384) throw new IllegalArgumentException("Suggestion request is too large");
-        return TaskSuggestionRequest.from(json.readTree(body));
+        return json.readTree(body);
     }
 }

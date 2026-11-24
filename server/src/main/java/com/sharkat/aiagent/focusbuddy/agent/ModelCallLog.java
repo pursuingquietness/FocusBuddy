@@ -36,6 +36,7 @@ public final class ModelCallLog {
     private int logicalAttempts;
     private boolean sealed;
     private boolean finished;
+    private Long sendBeforeNanos;
     private Connection streamConnection;
     private String finishReason = UNAVAILABLE;
     private Integer promptTokens;
@@ -96,6 +97,12 @@ public final class ModelCallLog {
     public synchronized boolean startWorker() {
         if (sealed) return false;
         workerStarted = System.nanoTime();
+        return true;
+    }
+
+    public synchronized boolean limitSendingUntil(long deadlineNanos) {
+        if (sealed || System.nanoTime() - deadlineNanos >= 0) return false;
+        sendBeforeNanos = deadlineNanos;
         return true;
     }
 
@@ -292,8 +299,9 @@ public final class ModelCallLog {
 
         boolean startWriting() {
             synchronized (ModelCallLog.this) {
-                if (sealed) return false;
-                writing = System.nanoTime();
+                long now = System.nanoTime();
+                if (sealed || (sendBeforeNanos != null && now - sendBeforeNanos >= 0)) return false;
+                writing = now;
                 return true;
             }
         }

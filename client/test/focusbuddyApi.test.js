@@ -18,6 +18,9 @@ test('isolated suggestions send the caller request key and keep the 202 status f
       { signal, timeout: 30000, headers: { 'Idempotency-Key': 'same-key' } }],
     ['/focusbuddy/task-suggestions/jobs/same-key', { signal, timeout: 3000 }]
   ])
+  await api.submitSuggestionJob('description', 'new-key', { signal, forceNew: true })
+  assert.deepEqual(calls[2], ['/focusbuddy/task-suggestions/jobs', { description: 'description', forceNew: true },
+    { signal, timeout: 30000, headers: { 'Idempotency-Key': 'new-key' } }])
 })
 
 test('streaming uses the configured Axios URL, CSRF and fetch while leaving the JSON API available', async () => {

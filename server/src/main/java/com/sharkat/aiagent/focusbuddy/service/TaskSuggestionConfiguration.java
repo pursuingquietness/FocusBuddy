@@ -19,7 +19,7 @@ import java.util.concurrent.*;
 @Profile("focusbuddy | (focusbuddy-dev & !prod)")
 public class TaskSuggestionConfiguration {
     @Bean
-    public TaskSuggestionModel taskSuggestionModel(DashScopeConnectionProperties connection, DashScopeChatProperties chat,
+    public QwenTaskSuggestionModel taskSuggestionModel(DashScopeConnectionProperties connection, DashScopeChatProperties chat,
                                                    QwenCallTransport transport) {
         return new QwenTaskSuggestionModel(FocusBuddyAgentConfiguration.createModel(connection, chat, transport));
     }

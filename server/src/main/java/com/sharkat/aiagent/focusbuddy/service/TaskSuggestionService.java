@@ -14,6 +14,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.*;
+import java.util.function.Supplier;
 
 import static com.sharkat.aiagent.focusbuddy.service.TaskSuggestionException.Reason.*;
 
@@ -40,25 +41,26 @@ public final class TaskSuggestionService {
         String input = new TaskSuggestionRequest(description).description();
         var user = identity.currentUser();
         if (user == null || user.status() != UserStatus.ACTIVE) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-        return run(input, UUID.randomUUID(), () -> {});
+        return run(input, UUID.randomUUID(), () -> null);
     }
 
     /** The worker must own the job before the model is allowed to start. */
-    TaskSuggestion suggest(String description, UUID jobId, Runnable claim) {
-        return run(new TaskSuggestionRequest(description).description(), jobId, claim);
+    TaskSuggestion suggest(String description, UUID jobId, Supplier<DispatchPermit> prepare) {
+        return run(new TaskSuggestionRequest(description).description(), jobId, prepare);
     }
 
-    private TaskSuggestion run(String input, UUID id, Runnable claim) {
+    private TaskSuggestion run(String input, UUID id, Supplier<DispatchPermit> prepare) {
         var call = ModelCallLog.start(ModelCallLog.EntryPoint.TASK_SUGGESTION, id.toString(), 1, ModelCallLog.Mode.SYNC);
         try {
-            return runWorker(input, id, claim, call);
+            return runWorker(input, id, prepare, call);
         } catch (TaskSuggestionException failure) {
             throw new TaskSuggestionException(failure.reason(), call.providerOutcome());
         }
     }
 
-    private TaskSuggestion runWorker(String input, UUID requestId, Runnable claim, ModelCallLog call) {
+    private TaskSuggestion runWorker(String input, UUID requestId, Supplier<DispatchPermit> prepare, ModelCallLog call) {
         long start = System.nanoTime();
+        long businessDeadline = start + timeout.toNanos();
         String outcome = "INTERNAL_ERROR";
         boolean complete = false;
         Future<String> pending = null;
@@ -66,15 +68,21 @@ public final class TaskSuggestionService {
             call.submitting();
             pending = workers.submit(() -> {
                 if (!call.startWorker()) throw new CancellationException();
+                DispatchPermit permit;
                 try {
-                    claim.run();
+                    permit = prepare.get();
                 } catch (RuntimeException failure) {
                     throw new ClaimFailed(failure);
                 }
                 if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+                if (permit != null) {
+                    long deadline = permit.sendBeforeNanos();
+                    if (deadline - businessDeadline > 0) deadline = businessDeadline;
+                    if (!call.limitSendingUntil(deadline)) throw new CancellationException();
+                }
                 return model.generate(input, call);
             });
-            long remaining = timeout.toNanos() - (System.nanoTime() - start);
+            long remaining = businessDeadline - System.nanoTime();
             if (remaining <= 0) throw new TimeoutException();
             String output = pending.get(remaining, TimeUnit.NANOSECONDS);
             complete = output != null;
@@ -125,4 +133,6 @@ public final class TaskSuggestionService {
     private static final class ClaimFailed extends RuntimeException {
         ClaimFailed(RuntimeException cause) { super(cause); }
     }
+
+    record DispatchPermit(long sendBeforeNanos) {}
 }

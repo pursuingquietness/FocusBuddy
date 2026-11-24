@@ -170,7 +170,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   const state = reactive({ user: null, description: '', draft: emptyDraft(), suggestion: null, savedTask: null,
     items: [], nextBeforeId: null, nextCursor: null, deadlineOrder: 'asc', orderMode: 'deadline',
     taskOrderVersion: null, stepOrdering: null, listLoaded: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
-    pending: null, suggestionRequest: null, busy: '', error: '', notice: '', online: initiallyOnline, recoveryError: false })
+    pending: null, suggestionRequest: null, suggestionSettled: false, busy: '', error: '', notice: '', online: initiallyOnline, recoveryError: false })
   let disposed = false
   let sequence = 0
   let controller
@@ -195,6 +195,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   const stopWatchingDescription = suggestionJobs ? watch(() => state.description, () => {
     if (state.suggestionRequest && state.busy === 'generating') controller?.abort()
     state.suggestionRequest = null
+    state.suggestionSettled = false
   }, { flush: 'sync' }) : null
 
   async function readOrderSettings(options) {
@@ -215,7 +216,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   async function open(id) {
     if (disposed) return
     const operation = start('loading')
-    Object.assign(state, { user: null, description: '', savedTask: null, stepOrdering: null, draft: emptyDraft(), suggestion: null, pending: null, suggestionRequest: null, notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null })
+    Object.assign(state, { user: null, description: '', savedTask: null, stepOrdering: null, draft: emptyDraft(), suggestion: null, pending: null, suggestionRequest: null, suggestionSettled: false, notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null })
     try {
       requireOnline()
       const user = await api.getMe({ signal: operation.signal })
@@ -258,9 +259,9 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     } catch (error) { report(operation, error) } finally { finish(operation) }
   }
 
-  async function generate({ retry = false } = {}) {
+  async function generate({ retry = false, forceNew = false } = {}) {
     if (!mayAct() || state.pending) return
-    if (retry && (!suggestionJobs || state.suggestionRequest === null)) return
+    if (retry && (!suggestionJobs || (!state.suggestionRequest && !state.suggestionSettled))) return
     const operation = start('generating')
     state.notice = ''
     try {
@@ -276,7 +277,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         throw flowError('IDENTITY_CHANGED')
       }
       if (suggestionJobs && state.description !== originalDescription) return
-      const suggestion = suggestionJobs ? await generateJob(description, retry, operation) :
+      const suggestion = suggestionJobs ? await generateJob(description, { retry, forceNew }, operation) :
         await api.suggest(description, { signal: operation.signal })
       if (!current(operation) || operation.signal.aborted || suggestion === undefined) return
       const draft = normalizeDraft(suggestion)
@@ -288,18 +289,23 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     } finally { finish(operation) }
   }
 
-  async function generateJob(description, retry, operation) {
-    const previous = state.suggestionRequest
-    const snapshot = retry ? previous : Object.freeze({ id: createRequestKey(), description })
-    if (!snapshot || snapshot.description !== description || operation.signal.aborted) return
+  async function generateJob(description, { retry, forceNew }, operation) {
+    const previous = retry ? state.suggestionRequest : null
+    const snapshot = previous ?? Object.freeze({ id: createRequestKey(), description, forceNew: forceNew || state.suggestionSettled })
+    if (snapshot.description !== description || operation.signal.aborted) return
     if (!UUID.test(snapshot.id)) throw flowError('INVALID_REQUEST')
     state.suggestionRequest = snapshot
+    state.suggestionSettled = false
     const options = { signal: operation.signal }
+    const settle = () => {
+      state.suggestionRequest = null
+      state.suggestionSettled = true
+    }
     try {
-      const { status, data } = await api.submitSuggestionJob(snapshot.description, snapshot.id, options)
+      const { status, data } = await api.submitSuggestionJob(snapshot.description, snapshot.id, { ...options, forceNew: snapshot.forceNew })
       operation.signal.throwIfAborted()
       if (status === 200) {
-        state.suggestionRequest = null
+        settle()
         return data
       }
       if (status !== 202 || data?.requestId !== snapshot.id || !UUID.test(data.jobId) || !activeSuggestionJob(data.status)) {
@@ -312,19 +318,22 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         if (job?.requestId !== snapshot.id || job.jobId !== data.jobId) throw flowError('INVALID_RESPONSE')
         if (activeSuggestionJob(job.status)) continue
         if (job.status === 'SUCCEEDED') {
-          state.suggestionRequest = null
+          settle()
           return job.result
         }
         if (job.status === 'FAILED' || job.status === 'REJECTED') {
-          state.suggestionRequest = null
+          settle()
           throw flowError(job.errorCode || 'INVALID_RESPONSE')
         }
         throw flowError('INVALID_RESPONSE')
       }
       state.notice = '生成仍在处理中，可以稍后重试这次生成。'
     } catch (error) {
-      if (current(operation) && !operation.signal.aborted && terminalSuggestionErrors.has(error.response?.data?.code)) {
-        state.suggestionRequest = null
+      const status = error.response?.status
+      const knownHttpFailure = status >= 400 && status < 500 && status !== 408
+      if (current(operation) && !operation.signal.aborted &&
+          (knownHttpFailure || terminalSuggestionErrors.has(error.response?.data?.code))) {
+        settle()
       }
       throw error
     }
@@ -425,7 +434,8 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   }
 
   function clearAssistant() {
-    Object.assign(state, { messages: [], conversationId: null, chatRetry: null, chatPreview: null, draft: emptyDraft(), suggestion: null, suggestionRequest: null, description: '' })
+    Object.assign(state, { messages: [], conversationId: null, chatRetry: null, chatPreview: null, draft: emptyDraft(), suggestion: null,
+      suggestionRequest: null, suggestionSettled: false, description: '' })
   }
 
   async function confirm() {

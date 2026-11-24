@@ -30,8 +30,8 @@ test('suggestion retry holds its request snapshot and editing or regenerating ro
   const requests = []
   const ids = [key, '35235885-162c-4cdd-9a1a-e5d3867f3591', '35235885-162c-4cdd-9a1a-e5d3867f3592']
   const { workspace: w } = fixture({
-    submitSuggestionJob: async (input, id) => {
-      requests.push([input, id])
+    submitSuggestionJob: async (input, id, { forceNew }) => {
+      requests.push([input, id, forceNew])
       throw new Error('network interrupted')
     }
   }, new Map(), { suggestionJobs: true, createRequestKey: () => ids.shift() })
@@ -45,13 +45,63 @@ test('suggestion retry holds its request snapshot and editing or regenerating ro
   await w.generate({ retry: true })
   await w.generate()
   const editedKey = w.state.suggestionRequest.id
-  await w.generate()
+  await w.generate({ forceNew: true })
   assert.deepEqual(requests, [
-    ['Original input', key], ['Original input', key], ['Edited input', editedKey],
-    ['Edited input', w.state.suggestionRequest.id]
+    ['Original input', key, false], ['Original input', key, false], ['Edited input', editedKey, false],
+    ['Edited input', w.state.suggestionRequest.id, true]
   ])
   assert.equal(new Set(requests.map(([, id]) => id)).size, 3)
   w.dispose()
+})
+
+test('unknown transport and storage failures retain the forced request snapshot', async () => {
+  const requests = []
+  const errors = [new Error('network interrupted'), Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }),
+    failed(503, 'STORAGE_UNAVAILABLE'), failed(502, undefined)]
+  const { workspace: w } = fixture({
+    submitSuggestionJob: async (input, id, { forceNew }) => {
+      requests.push([input, id, forceNew])
+      if (errors.length) throw errors.shift()
+      return { status: 200, data: candidate }
+    }
+  }, new Map(), { suggestionJobs: true })
+  await w.open()
+  w.state.description = 'Immutable input'
+  await w.generate({ forceNew: true })
+  for (let attempt = 0; attempt < 4; attempt++) await w.generate({ retry: true })
+  assert.deepEqual(requests, Array.from({ length: 5 }, () => ['Immutable input', key, true]))
+  assert.equal(w.state.suggestion.title, candidate.title)
+  w.dispose()
+})
+
+test('a confirmed failure or an expired result requires a new forced request', async () => {
+  const jobId = 'f07a7698-b485-4cc2-a259-9e1f23aa2bd3'
+  for (const terminal of ['FAILED', 'REJECTED', 'PROVIDER_OUTCOME_UNKNOWN', 'GONE']) {
+    const requests = []
+    const ids = [key, '35235885-162c-4cdd-9a1a-e5d3867f3591', '35235885-162c-4cdd-9a1a-e5d3867f3592']
+    const { workspace: w } = fixture({
+      submitSuggestionJob: async (_, requestId, { forceNew }) => {
+        requests.push([requestId, forceNew])
+        if (requests.length > 1) return { status: 200, data: candidate }
+        if (terminal === 'PROVIDER_OUTCOME_UNKNOWN') throw failed(502, terminal)
+        return { status: 202, data: { requestId, jobId, status: 'RUNNING' } }
+      },
+      getSuggestionJob: async requestId => {
+        if (terminal === 'GONE') throw failed(410, undefined)
+        return { requestId, jobId, status: terminal, errorCode: 'MODEL_BUSY' }
+      }
+    }, new Map(), { suggestionJobs: true, suggestionPollInterval: 0, createRequestKey: () => ids.shift() })
+    await w.open()
+    w.state.description = 'Retry a settled failure'
+    await w.generate()
+    assert.equal(w.state.suggestionRequest, null)
+    assert.equal(w.state.suggestionSettled, true)
+    await w.generate({ retry: true })
+    await w.generate({ forceNew: true })
+    assert.equal(new Set(requests.map(([id]) => id)).size, 3)
+    assert.deepEqual(requests.map(([, forceNew]) => forceNew), [false, true, true])
+    w.dispose()
+  }
 })
 
 test('suggestion polling stops on a terminal response and keeps a key only at its upper bound', async () => {

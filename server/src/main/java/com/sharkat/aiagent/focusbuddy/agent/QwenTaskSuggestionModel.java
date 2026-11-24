@@ -1,5 +1,8 @@
 package com.sharkat.aiagent.focusbuddy.agent;
 
+import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.sharkat.aiagent.focusbuddy.service.TaskSuggestionException;
 import com.sharkat.aiagent.focusbuddy.service.TaskSuggestionModel;
 import org.springframework.ai.chat.messages.SystemMessage;
@@ -29,6 +32,15 @@ public final class QwenTaskSuggestionModel implements TaskSuggestionModel {
     private final ChatModel model;
 
     public QwenTaskSuggestionModel(ChatModel model) { this.model = model; }
+
+    /** Fixed-order input identity using the options on the model that will actually execute. */
+    public ArrayNode inputConfiguration(ObjectMapper json) {
+        var options = (DashScopeChatOptions) model.getDefaultOptions();
+        return json.createArrayNode().add(SYSTEM_PROMPT).add(options.getModel()).add(options.getMultiModel())
+                .add(options.getEnableThinking()).add(options.getTemperature()).add(options.getTopP())
+                .add(options.getTopK()).add(options.getSeed()).add(options.getRepetitionPenalty())
+                .add(options.getMaxTokens()).add(options.getEnableSearch()).add(options.getInternalToolExecutionEnabled());
+    }
 
     @Override
     public String generate(String description) {

@@ -14,6 +14,7 @@ const workspace = useTaskWorkspace({
   onSaved: taskId => router.replace({ name: 'focusbuddy-task', params: { taskId } })
 })
 const state = workspace.state
+const canRegenerateSuggestion = computed(() => !!state.suggestionRequest || state.suggestionSettled)
 if (typeof route.query.description === 'string') state.description = route.query.description
 const locked = computed(() => !state.user || !!state.busy || !!state.pending || state.recoveryError)
 const maySave = computed(() => !!state.user && !state.busy && state.online && !state.recoveryError)
@@ -78,8 +79,8 @@ watch([() => state.messages.length, () => state.chatPreview?.text, () => state.c
           <div class="fp-actions fp-separated">
             <button class="fb-button fb-button-primary" :disabled="locked || !state.online || !state.description.trim()" type="submit">{{ state.busy === 'chatting' ? '正在生成…' : '发送消息' }}<WorkspaceIcon name="arrow" /></button>
             <button v-if="state.busy === 'chatting'" class="fb-button fb-button-secondary" type="button" @click="workspace.cancelChat()">取消生成</button>
-            <button class="fb-button fb-button-secondary" :disabled="locked || !state.online || !state.description.trim()" type="button" @click="workspace.generate()">{{ state.suggestionRequest ? '重新生成候选步骤' : '仅生成候选步骤' }}</button>
-            <button v-if="state.suggestionRequest && !state.busy" class="fb-button fb-button-secondary" :disabled="locked || !state.online" type="button" @click="workspace.generate({ retry: true })">重试这次生成</button>
+            <button class="fb-button fb-button-secondary" :disabled="locked || !state.online || !state.description.trim()" type="button" @click="workspace.generate({ forceNew: canRegenerateSuggestion })">{{ canRegenerateSuggestion ? '重新生成候选步骤' : '仅生成候选步骤' }}</button>
+            <button v-if="state.suggestionRequest && !state.busy" class="fb-button fb-button-secondary" :disabled="locked || !state.online" type="button" @click="workspace.generate({ retry: true })">查询或重试这次生成</button>
             <button v-if="state.chatRetry && !state.busy" class="fb-button fb-button-secondary" :disabled="locked || !state.online" type="button" @click="workspace.sendChat({ retry: true })">重试上条消息</button>
           </div>
           <p v-if="state.chatRetry && !state.busy" class="fp-live-help">可手动重试上条消息，候选任务仍需确认保存。</p>
