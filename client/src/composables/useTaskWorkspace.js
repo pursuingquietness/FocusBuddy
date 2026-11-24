@@ -11,7 +11,8 @@ export function useTaskWorkspace({ taskId = () => undefined, onSaved = () => {},
       removeItem: key => window.sessionStorage.removeItem(key)
     },
     initiallyOnline: navigator.onLine,
-    onSaved, deadlineScope, streamChat
+    onSaved, deadlineScope, streamChat,
+    suggestionJobs: import.meta.env?.DEV && import.meta.env.VITE_FOCUSBUDDY_TASK_SUGGESTION_JOBS_ENABLED === 'true'
   })
   const networkChanged = () => workspace.setOnline(navigator.onLine)
   window.addEventListener('online', networkChanged)

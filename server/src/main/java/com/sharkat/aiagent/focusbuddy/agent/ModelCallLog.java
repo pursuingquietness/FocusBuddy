@@ -58,6 +58,13 @@ public final class ModelCallLog {
     }
 
     public enum Mode { SYNC, STREAM }
+    public enum ProviderOutcome {
+        NOT_SENT("not_sent"), UNKNOWN("unknown"), RESPONSE_OBSERVED("response_observed");
+
+        private final String label;
+
+        ProviderOutcome(String label) { this.label = label; }
+    }
 
     public enum Failure {
         NONE, WORKER_REJECTED, BUSINESS_DEADLINE, CANCELLED, CONNECT_TIMEOUT, CONNECT_FAILED,
@@ -171,6 +178,14 @@ public final class ModelCallLog {
         if (output.getToolCalls() != null) toolCalls = (toolCalls == null ? 0L : toolCalls) + output.getToolCalls().size();
     }
 
+    public synchronized ProviderOutcome providerOutcome() {
+        if (attempts.stream().anyMatch(attempt -> attempt.outcome() == ProviderOutcome.UNKNOWN)) {
+            return ProviderOutcome.UNKNOWN;
+        }
+        return attempts.stream().anyMatch(attempt -> attempt.outcome() == ProviderOutcome.RESPONSE_OBSERVED)
+                ? ProviderOutcome.RESPONSE_OBSERVED : ProviderOutcome.NOT_SENT;
+    }
+
     public synchronized void finish(Logger logger, String status, boolean complete) {
         if (finished) return;
         finished = true;
@@ -190,7 +205,7 @@ public final class ModelCallLog {
             logger.info("event=focusbuddy_qwen_http_attempt entryPoint={} requestId={} round={} mode={} logicalAttempt={} "
                             + "httpAttempt={} transportAttempt={} sendStage={} providerOutcome={} httpStatus={} elapsedMs={}",
                     entryPoint.label, traceId, round, mode, attempt.logical, attempt.number, attempt.transport,
-                    attempt.stage(), attempt.outcome(), available(attempt.httpStatus),
+                    attempt.stage(), attempt.outcome().label, available(attempt.httpStatus),
                     since(attempt.prepared, attempt.ended == null ? System.nanoTime() : attempt.ended));
         }
         logger.info("event=focusbuddy_model_call entryPoint={} requestId={} round={} model={} status={} elapsedMs={} "
@@ -202,7 +217,7 @@ public final class ModelCallLog {
                 available(outputChars), available(toolCalls), available(promptTokens), available(completionTokens),
                 available(totalTokens), started(), complete, exceptionType, mode, since(start, submitted),
                 since(submitted, workerStarted), logicalAttempts, attempts.size(), sent,
-                last == null ? "NOT_SENT" : last.stage(), last == null ? "not_sent" : last.outcome(),
+                last == null ? "NOT_SENT" : last.stage(), last == null ? ProviderOutcome.NOT_SENT.label : last.outcome().label,
                 available(last == null ? null : last.httpStatus), finalFailure, since(firstWrite, firstProviderFrame),
                 since(firstWrite, firstVisibleToken),
                 usageStatus());
@@ -314,9 +329,9 @@ public final class ModelCallLog {
             return sent ? "SENT" : writing == null ? "NOT_SENT" : "WRITE_STARTED";
         }
 
-        private String outcome() {
-            if (responseFinished || (httpStatus != null && httpStatus >= 400)) return "response_observed";
-            return writing != null || sent ? "unknown" : "not_sent";
+        private ProviderOutcome outcome() {
+            if (responseFinished || (httpStatus != null && httpStatus >= 400)) return ProviderOutcome.RESPONSE_OBSERVED;
+            return writing != null || sent ? ProviderOutcome.UNKNOWN : ProviderOutcome.NOT_SENT;
         }
     }
 }

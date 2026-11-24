@@ -112,6 +112,13 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
       }
     },
     suggest: async (description, options = {}) => (await request.post('/focusbuddy/task-suggestions', { description }, { ...options, timeout: 30000 })).data,
+    submitSuggestionJob: async (description, requestId, options = {}) => {
+      const { status, data } = await request.post('/focusbuddy/task-suggestions/jobs', { description },
+        { ...options, timeout: 30000, headers: { ...options.headers, 'Idempotency-Key': requestId } })
+      return { status, data }
+    },
+    getSuggestionJob: async (requestId, options = {}) => (await request.get(
+      '/focusbuddy/task-suggestions/jobs/' + encodeURIComponent(requestId), { ...options, timeout: 3000 })).data,
     createTask: async (payload, key, options = {}) => (await request.post('/focusbuddy/tasks', payload, { ...options, headers: { 'Idempotency-Key': key } })).data,
     listTasks: async ({ beforeId, deadlineOrder, sort, cursor } = {}, options = {}) =>
       (await request.get('/focusbuddy/tasks', { ...options, params: {

@@ -26,6 +26,89 @@ function fixture(overrides = {}, storage = new Map(), options = {}) {
   return { workspace, calls, storage, saved, api }
 }
 
+test('suggestion retry holds its request snapshot and editing or regenerating rotates the key', async () => {
+  const requests = []
+  const ids = [key, '35235885-162c-4cdd-9a1a-e5d3867f3591', '35235885-162c-4cdd-9a1a-e5d3867f3592']
+  const { workspace: w } = fixture({
+    submitSuggestionJob: async (input, id) => {
+      requests.push([input, id])
+      throw new Error('network interrupted')
+    }
+  }, new Map(), { suggestionJobs: true, createRequestKey: () => ids.shift() })
+  await w.open()
+  w.state.description = 'Original input'
+  await w.generate()
+  await w.generate({ retry: true })
+  assert.equal(w.state.suggestionRequest.id, key)
+  w.state.description = 'Edited input'
+  assert.equal(w.state.suggestionRequest, null)
+  await w.generate({ retry: true })
+  await w.generate()
+  const editedKey = w.state.suggestionRequest.id
+  await w.generate()
+  assert.deepEqual(requests, [
+    ['Original input', key], ['Original input', key], ['Edited input', editedKey],
+    ['Edited input', w.state.suggestionRequest.id]
+  ])
+  assert.equal(new Set(requests.map(([, id]) => id)).size, 3)
+  w.dispose()
+})
+
+test('suggestion polling stops on a terminal response and keeps a key only at its upper bound', async () => {
+  const jobId = 'f07a7698-b485-4cc2-a259-9e1f23aa2bd3'
+  for (const status of ['SUCCEEDED', 'FAILED', 'REJECTED', 'RUNNING']) {
+    let queries = 0
+    const { workspace: w } = fixture({
+      submitSuggestionJob: async (_, requestId) => ({ status: 202, data: { requestId, jobId, status: 'PENDING' } }),
+      getSuggestionJob: async requestId => ({
+        requestId, jobId, status: ++queries === 1 ? 'RUNNING' : status,
+        result: status === 'SUCCEEDED' ? candidate : null, errorCode: 'MODEL_BUSY'
+      })
+    }, new Map(), { suggestionJobs: true, suggestionPollInterval: 0, suggestionPollLimit: 3 })
+    await w.open()
+    w.state.description = 'Poll for the result'
+    await w.generate()
+    assert.equal(queries, status === 'RUNNING' ? 3 : 2)
+    assert.equal(w.state.suggestionRequest?.id, status === 'RUNNING' ? key : undefined)
+    assert.equal(w.state.suggestion?.title, status === 'SUCCEEDED' ? candidate.title : undefined)
+    assert.equal(w.state.busy, '')
+    w.dispose()
+  }
+})
+
+test('unmount clears a pending poll timer and aborts an in-flight poll', async () => {
+  const jobId = 'f07a7698-b485-4cc2-a259-9e1f23aa2bd3'
+  for (const duringRequest of [false, true]) {
+    const entered = deferred()
+    let queries = 0
+    let pollSignal
+    const { workspace: w } = fixture({
+      submitSuggestionJob: async (_, requestId) => {
+        if (!duringRequest) entered.resolve()
+        return { status: 202, data: { requestId, jobId, status: 'RUNNING' } }
+      },
+      getSuggestionJob: async (_, { signal }) => {
+        queries++
+        pollSignal = signal
+        entered.resolve()
+        return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+      }
+    }, new Map(), { suggestionJobs: true, suggestionPollInterval: duringRequest ? 0 : 60_000 })
+    await w.open()
+    w.state.description = 'Unmount while waiting'
+    const generating = w.generate()
+    await entered.promise
+    await Promise.resolve()
+    await Promise.resolve()
+    w.dispose()
+    await generating
+    assert.equal(queries, duringRequest ? 1 : 0)
+    if (duringRequest) assert.equal(pollSignal.aborted, true)
+    assert.equal(w.state.suggestion, null)
+    assert.equal(w.state.busy, '')
+  }
+})
+
 test('deadline list follows the server cursor and saves a new direction before restarting the list', async () => {
   const pages = []
   const saved = []

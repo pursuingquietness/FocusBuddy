@@ -1,4 +1,4 @@
-import { reactive } from 'vue'
+import { reactive, watch } from 'vue'
 import { isTrustedUser } from '../api/focusbuddy.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -7,6 +7,25 @@ const flowError = code => Object.assign(new Error(code), { code })
 const validText = (value, limit) => value.length > 0 && !value.includes('\0') && [...value].length <= limit
 const emptyDraft = () => ({ title: '', steps: ['', ''] })
 const taskId = value => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
+const activeSuggestionJob = status => status === 'PENDING' || status === 'RUNNING'
+const terminalSuggestionErrors = new Set(['ADMISSION_DENIED', 'ADMISSION_UNAVAILABLE', 'ADMISSION_EXPIRED',
+  'MODEL_BUSY', 'MODEL_NOT_SENT', 'PROVIDER_OUTCOME_UNKNOWN', 'MODEL_TIMEOUT', 'MODEL_UNAVAILABLE', 'INVALID_MODEL_OUTPUT',
+  'RESULT_EXPIRED', 'IDEMPOTENCY_KEY_REUSED'])
+
+function waitForSuggestionPoll(milliseconds, signal) {
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort)
+      resolve()
+    }, milliseconds)
+    signal.addEventListener('abort', abort, { once: true })
+  })
+}
 
 function normalizeDraft(draft) {
   const title = text(draft?.title)
@@ -128,6 +147,13 @@ function message(error) {
     INVALID_MODEL_OUTPUT: 'AI 建议格式不合要求，你仍可手动填写并保存任务。',
     MODEL_TIMEOUT: 'AI 等待超时，你仍可手动填写任务，或稍后再次生成。',
     MODEL_BUSY: 'AI 正在处理其他请求，请稍后再试，也可以手动填写。',
+    ADMISSION_DENIED: '这次生成未获准执行，可以手动填写任务。',
+    ADMISSION_UNAVAILABLE: '暂时无法受理生成，可以稍后重新生成。',
+    ADMISSION_EXPIRED: '这次生成已过期，可以重新生成。',
+    MODEL_NOT_SENT: '这次请求未能发给 AI，可以重新生成。',
+    PROVIDER_OUTCOME_UNKNOWN: 'AI 调用结果暂时无法确认，可以手动填写或主动重新生成。',
+    RESULT_EXPIRED: '生成结果已过期，可以重新生成。',
+    IDEMPOTENCY_KEY_REUSED: '生成请求与原输入不一致，请重新生成。',
     CONFLICT: '保存请求发生冲突，已保留原请求，请核对后重试。',
     OFFLINE: '当前网络已断开，内容已保留；恢复连接后请手动重试。',
     LOCAL_STORAGE: '浏览器无法暂存本次保存请求，请检查浏览器存储设置后重试。',
@@ -139,11 +165,12 @@ function message(error) {
   return '请求未能完成，请检查连接后重试；已有内容会保留。'
 }
 
-export function createTaskWorkspace(api, { storage, createRequestKey = () => crypto.randomUUID(), onSaved = () => {}, initiallyOnline = true, deadlineScope, streamChat = false } = {}) {
+export function createTaskWorkspace(api, { storage, createRequestKey = () => crypto.randomUUID(), onSaved = () => {}, initiallyOnline = true,
+  deadlineScope, streamChat = false, suggestionJobs = false, suggestionPollInterval = 2000, suggestionPollLimit = 15 } = {}) {
   const state = reactive({ user: null, description: '', draft: emptyDraft(), suggestion: null, savedTask: null,
     items: [], nextBeforeId: null, nextCursor: null, deadlineOrder: 'asc', orderMode: 'deadline',
     taskOrderVersion: null, stepOrdering: null, listLoaded: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
-    pending: null, busy: '', error: '', notice: '', online: initiallyOnline, recoveryError: false })
+    pending: null, suggestionRequest: null, busy: '', error: '', notice: '', online: initiallyOnline, recoveryError: false })
   let disposed = false
   let sequence = 0
   let controller
@@ -165,6 +192,10 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   const freezePending = (id, key, payload) => Object.freeze({ userId: id, key,
     payload: Object.freeze({ ...payload, steps: Object.freeze([...payload.steps]),
       ...(payload.stepDeadlines ? { stepDeadlines: Object.freeze([...payload.stepDeadlines]) } : {}) }) })
+  const stopWatchingDescription = suggestionJobs ? watch(() => state.description, () => {
+    if (state.suggestionRequest && state.busy === 'generating') controller?.abort()
+    state.suggestionRequest = null
+  }, { flush: 'sync' }) : null
 
   async function readOrderSettings(options) {
     const preferences = await api.listPreferences(options)
@@ -184,7 +215,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   async function open(id) {
     if (disposed) return
     const operation = start('loading')
-    Object.assign(state, { user: null, description: '', savedTask: null, stepOrdering: null, draft: emptyDraft(), suggestion: null, pending: null, notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null })
+    Object.assign(state, { user: null, description: '', savedTask: null, stepOrdering: null, draft: emptyDraft(), suggestion: null, pending: null, suggestionRequest: null, notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null })
     try {
       requireOnline()
       const user = await api.getMe({ signal: operation.signal })
@@ -227,13 +258,15 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     } catch (error) { report(operation, error) } finally { finish(operation) }
   }
 
-  async function generate() {
+  async function generate({ retry = false } = {}) {
     if (!mayAct() || state.pending) return
+    if (retry && (!suggestionJobs || state.suggestionRequest === null)) return
     const operation = start('generating')
     state.notice = ''
     try {
       requireOnline()
-      const description = text(state.description)
+      const originalDescription = state.description
+      const description = text(originalDescription)
       if (!validText(description, 2000)) throw flowError('INVALID_DESCRIPTION')
       const latest = await api.getMe({ signal: operation.signal })
       if (!current(operation)) return
@@ -242,13 +275,59 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         state.user = null
         throw flowError('IDENTITY_CHANGED')
       }
-      const suggestion = await api.suggest(description, { signal: operation.signal })
-      if (!current(operation)) return
+      if (suggestionJobs && state.description !== originalDescription) return
+      const suggestion = suggestionJobs ? await generateJob(description, retry, operation) :
+        await api.suggest(description, { signal: operation.signal })
+      if (!current(operation) || operation.signal.aborted || suggestion === undefined) return
       const draft = normalizeDraft(suggestion)
       state.draft = draft
       state.suggestion = suggestion
       state.notice = '建议已生成。可以修改标题和步骤，再确认保存。'
-    } catch (error) { report(operation, error) } finally { finish(operation) }
+    } catch (error) {
+      if (!operation.signal.aborted) report(operation, error)
+    } finally { finish(operation) }
+  }
+
+  async function generateJob(description, retry, operation) {
+    const previous = state.suggestionRequest
+    const snapshot = retry ? previous : Object.freeze({ id: createRequestKey(), description })
+    if (!snapshot || snapshot.description !== description || operation.signal.aborted) return
+    if (!UUID.test(snapshot.id)) throw flowError('INVALID_REQUEST')
+    state.suggestionRequest = snapshot
+    const options = { signal: operation.signal }
+    try {
+      const { status, data } = await api.submitSuggestionJob(snapshot.description, snapshot.id, options)
+      operation.signal.throwIfAborted()
+      if (status === 200) {
+        state.suggestionRequest = null
+        return data
+      }
+      if (status !== 202 || data?.requestId !== snapshot.id || !UUID.test(data.jobId) || !activeSuggestionJob(data.status)) {
+        throw flowError('INVALID_RESPONSE')
+      }
+      for (let attempt = 0; attempt < suggestionPollLimit; attempt++) {
+        await waitForSuggestionPoll(suggestionPollInterval, operation.signal)
+        const job = await api.getSuggestionJob(snapshot.id, options)
+        operation.signal.throwIfAborted()
+        if (job?.requestId !== snapshot.id || job.jobId !== data.jobId) throw flowError('INVALID_RESPONSE')
+        if (activeSuggestionJob(job.status)) continue
+        if (job.status === 'SUCCEEDED') {
+          state.suggestionRequest = null
+          return job.result
+        }
+        if (job.status === 'FAILED' || job.status === 'REJECTED') {
+          state.suggestionRequest = null
+          throw flowError(job.errorCode || 'INVALID_RESPONSE')
+        }
+        throw flowError('INVALID_RESPONSE')
+      }
+      state.notice = '生成仍在处理中，可以稍后重试这次生成。'
+    } catch (error) {
+      if (current(operation) && !operation.signal.aborted && terminalSuggestionErrors.has(error.response?.data?.code)) {
+        state.suggestionRequest = null
+      }
+      throw error
+    }
   }
 
   async function sendChat({ retry = false } = {}) {
@@ -346,7 +425,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   }
 
   function clearAssistant() {
-    Object.assign(state, { messages: [], conversationId: null, chatRetry: null, chatPreview: null, draft: emptyDraft(), suggestion: null, description: '' })
+    Object.assign(state, { messages: [], conversationId: null, chatRetry: null, chatPreview: null, draft: emptyDraft(), suggestion: null, suggestionRequest: null, description: '' })
   }
 
   async function confirm() {
@@ -615,7 +694,9 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   function dispose() {
     disposed = true
     sequence++
+    stopWatchingDescription?.()
     controller?.abort()
+    if (state.busy === 'generating') state.busy = ''
     state.chatPreview = null
     if (state.busy === 'chatting') {
       if (state.messages[chatIndex]?.status === 'pending') state.messages[chatIndex].status = 'cancelled'

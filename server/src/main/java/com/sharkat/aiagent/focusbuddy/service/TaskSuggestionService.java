@@ -40,9 +40,25 @@ public final class TaskSuggestionService {
         String input = new TaskSuggestionRequest(description).description();
         var user = identity.currentUser();
         if (user == null || user.status() != UserStatus.ACTIVE) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-        String requestId = UUID.randomUUID().toString();
+        return run(input, UUID.randomUUID(), () -> {});
+    }
+
+    /** The worker must own the job before the model is allowed to start. */
+    TaskSuggestion suggest(String description, UUID jobId, Runnable claim) {
+        return run(new TaskSuggestionRequest(description).description(), jobId, claim);
+    }
+
+    private TaskSuggestion run(String input, UUID id, Runnable claim) {
+        var call = ModelCallLog.start(ModelCallLog.EntryPoint.TASK_SUGGESTION, id.toString(), 1, ModelCallLog.Mode.SYNC);
+        try {
+            return runWorker(input, id, claim, call);
+        } catch (TaskSuggestionException failure) {
+            throw new TaskSuggestionException(failure.reason(), call.providerOutcome());
+        }
+    }
+
+    private TaskSuggestion runWorker(String input, UUID requestId, Runnable claim, ModelCallLog call) {
         long start = System.nanoTime();
-        var call = ModelCallLog.start(ModelCallLog.EntryPoint.TASK_SUGGESTION, requestId, 1, ModelCallLog.Mode.SYNC);
         String outcome = "INTERNAL_ERROR";
         boolean complete = false;
         Future<String> pending = null;
@@ -50,6 +66,12 @@ public final class TaskSuggestionService {
             call.submitting();
             pending = workers.submit(() -> {
                 if (!call.startWorker()) throw new CancellationException();
+                try {
+                    claim.run();
+                } catch (RuntimeException failure) {
+                    throw new ClaimFailed(failure);
+                }
+                if (Thread.currentThread().isInterrupted()) throw new CancellationException();
                 return model.generate(input, call);
             });
             long remaining = timeout.toNanos() - (System.nanoTime() - start);
@@ -77,6 +99,7 @@ public final class TaskSuggestionService {
             outcome = MODEL_UNAVAILABLE.name();
             throw new TaskSuggestionException(MODEL_UNAVAILABLE);
         } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof ClaimFailed failed) throw (RuntimeException) failed.getCause();
             if (failure.getCause() instanceof TaskSuggestionException modelFailure) {
                 outcome = modelFailure.reason().name();
                 if (modelFailure.reason() == INVALID_MODEL_OUTPUT)
@@ -97,5 +120,9 @@ public final class TaskSuggestionService {
             LOG.info("event=focusbuddy_task_suggestion entryPoint=task_suggestion requestId={} status={} elapsedMs={}", requestId, outcome,
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
         }
+    }
+
+    private static final class ClaimFailed extends RuntimeException {
+        ClaimFailed(RuntimeException cause) { super(cause); }
     }
 }

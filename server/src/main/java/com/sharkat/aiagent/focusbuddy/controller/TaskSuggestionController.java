@@ -25,16 +25,23 @@ public class TaskSuggestionController {
 
     public TaskSuggestionController(TaskSuggestionService service, ObjectMapper mapper) {
         this.service = service;
-        json = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+        json = strictJson(mapper);
     }
 
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<TaskSuggestion> suggest(HttpServletRequest request) throws IOException {
         LocalRequestGuard.requireLocalHostAndOrigin(request);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.suggest(readRequest(request, json).description()));
+    }
+
+    static ObjectReader strictJson(ObjectMapper mapper) {
+        return mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    }
+
+    static TaskSuggestionRequest readRequest(HttpServletRequest request, ObjectReader json) throws IOException {
         byte[] body = request.getInputStream().readNBytes(16385);
         if (body.length > 16384) throw new IllegalArgumentException("Suggestion request is too large");
-        var input = TaskSuggestionRequest.from(json.readTree(body));
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.suggest(input.description()));
+        return TaskSuggestionRequest.from(json.readTree(body));
     }
 }

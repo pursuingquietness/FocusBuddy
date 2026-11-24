@@ -72,6 +72,28 @@ $env:DOCKER_HOST = docker context inspect desktop-linux --format '{{.Endpoints.d
 
 验收检查本轮 Surefire XML 的实际用例数、失败和跳过数。专项验证 Redis 认证和 TTL、连接握手与命令超时、断线恢复，以及 Redis 不可达时的真实登录、JDBC 会话落库和手工任务读写。
 
+### 隔离微任务生成作业
+
+R2-A 用专项在独立 PostgreSQL 16 上应用 V001–V009，现有 Compose 初始化仍到 V008。应用启动不执行迁移。手动验证时仅在确认归属的隔离测试库用 `psql -X -v ON_ERROR_STOP=1 -f` 按顺序执行 SQL。
+
+后端开关 `focusbuddy.ai.task-suggestion-jobs.enabled` 默认关闭。隔离启动使用 `local`、`server.address=127.0.0.1`、`server.forward-headers-strategy=none`。设置 `spring.ai.dashscope.chat.base-url=http://127.0.0.1:<port>` 指向本地 HTTP 替身，并将 `spring.ai.dashscope.chat.api-key` 和 `spring.ai.dashscope.api-key` 均设为测试占位符 `focusbuddy-r2a-local-fixture`。HTTP 接口使用正常登录和 CSRF。Vite dev 通过原有 `/api` 代理访问，在启用后端后设置 `VITE_FOCUSBUDDY_TASK_SUGGESTION_JOBS_ENABLED=true`。使用正式环境和固定开发身份时均不注册新路由。
+
+作业的候选结果可以重放 7 天。同键重试保留原作业，主动重新生成另用新键。到期只清除候选 JSONB，映射和作业终态继续保存。隔离阶段没有自动清理任务。确需清除隔离库中过期结果时，可在核对库名和客户端连接后运行以下限量批次。未满 7 天的结果不在清理范围内。
+
+```sql
+WITH expired AS (
+    SELECT id FROM focusbuddy.ai_job
+    WHERE status = 'SUCCEEDED' AND result_purged_at IS NULL
+        AND result_expires_at <= statement_timestamp()
+    ORDER BY result_expires_at, id LIMIT 100 FOR UPDATE SKIP LOCKED
+)
+UPDATE focusbuddy.ai_job j
+SET result = NULL, result_purged_at = clock_timestamp(), updated_at = clock_timestamp()
+FROM expired WHERE j.id = expired.id;
+```
+
+真实 PostgreSQL 专项复用上面的 Docker 上下文与 Maven profile。把测试类参数替换为 `"-Dtest=TaskSuggestionJobPostgresIT,RedisInfrastructureIT"`，保留 Windows 的 `"-Dapi.version=1.44"`。测试始终使用回环 HTTP 替身，并检查两份本轮 Surefire XML 的实际执行数。
+
 在根目录运行 [JAR 私密资源检查](../../scripts/CheckReleaseJar.java) 时，传入 server/target/ 下的 JAR 路径。后端镜像从仓库根目录构建，以便包含项目级 JAR 检查脚本。
 
 验证入口自身可用 `./scripts/test-verify.ps1` 检查，使用假工具验证失败、跳过及缺少报告时不会误报通过。普通下载 ZIP 可以构建和本机运行；展示版快照导出和带源码版本信息的评测需要 Git 工作树。

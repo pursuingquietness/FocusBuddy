@@ -75,7 +75,13 @@ watch([() => state.messages.length, () => state.chatPreview?.text, () => state.c
           <label for="task-description">消息或任务描述</label>
           <textarea id="task-description" v-model="state.description" maxlength="2000" rows="6" :disabled="locked" placeholder="例如：明天要分享一篇论文，但我还不知道从哪里开始。" aria-describedby="description-help assistant-error" />
           <p id="description-help" class="fp-live-help">最多 2000 字。聊天和工具候选不会自动保存任务或启动计时。</p>
-          <div class="fp-actions fp-separated"><button class="fb-button fb-button-primary" :disabled="locked || !state.online || !state.description.trim()" type="submit">{{ state.busy === 'chatting' ? '正在生成…' : '发送消息' }}<WorkspaceIcon name="arrow" /></button><button v-if="state.busy === 'chatting'" class="fb-button fb-button-secondary" type="button" @click="workspace.cancelChat()">取消生成</button><button class="fb-button fb-button-secondary" :disabled="locked || !state.online || !state.description.trim()" type="button" @click="workspace.generate()">仅生成候选步骤</button><button v-if="state.chatRetry && !state.busy" class="fb-button fb-button-secondary" :disabled="locked || !state.online" type="button" @click="workspace.sendChat({ retry: true })">重试上条消息</button></div>
+          <div class="fp-actions fp-separated">
+            <button class="fb-button fb-button-primary" :disabled="locked || !state.online || !state.description.trim()" type="submit">{{ state.busy === 'chatting' ? '正在生成…' : '发送消息' }}<WorkspaceIcon name="arrow" /></button>
+            <button v-if="state.busy === 'chatting'" class="fb-button fb-button-secondary" type="button" @click="workspace.cancelChat()">取消生成</button>
+            <button class="fb-button fb-button-secondary" :disabled="locked || !state.online || !state.description.trim()" type="button" @click="workspace.generate()">{{ state.suggestionRequest ? '重新生成候选步骤' : '仅生成候选步骤' }}</button>
+            <button v-if="state.suggestionRequest && !state.busy" class="fb-button fb-button-secondary" :disabled="locked || !state.online" type="button" @click="workspace.generate({ retry: true })">重试这次生成</button>
+            <button v-if="state.chatRetry && !state.busy" class="fb-button fb-button-secondary" :disabled="locked || !state.online" type="button" @click="workspace.sendChat({ retry: true })">重试上条消息</button>
+          </div>
           <p v-if="state.chatRetry && !state.busy" class="fp-live-help">可手动重试上条消息，候选任务仍需确认保存。</p>
         </form>
         <div class="fp-quiet-note"><h3>由你决定如何开始</h3><p>模型不可用时，仍可以手动填写并保存任务。已经保存的任务不会因模型失败消失。</p><p>AI 回复、工具读取和任务保存结果分别显示。候选需先放入右侧编辑区，再由你确认保存。</p></div>

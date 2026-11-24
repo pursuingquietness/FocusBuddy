@@ -2,6 +2,24 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createFocusBuddyApi } from '../src/api/focusbuddy.js'
 
+test('isolated suggestions send the caller request key and keep the 202 status for polling', async () => {
+  const calls = []
+  const snapshot = { requestId: 'same-key', status: 'PENDING' }
+  const api = createFocusBuddyApi({
+    post: async (...args) => { calls.push(args); return { status: 202, data: snapshot } },
+    get: async (...args) => { calls.push(args); return { data: { ...snapshot, status: 'SUCCEEDED' } } }
+  })
+  const signal = new AbortController().signal
+  assert.deepEqual(await api.submitSuggestionJob('description', 'same-key', { signal }),
+    { status: 202, data: snapshot })
+  assert.equal((await api.getSuggestionJob('same-key', { signal })).status, 'SUCCEEDED')
+  assert.deepEqual(calls, [
+    ['/focusbuddy/task-suggestions/jobs', { description: 'description' },
+      { signal, timeout: 30000, headers: { 'Idempotency-Key': 'same-key' } }],
+    ['/focusbuddy/task-suggestions/jobs/same-key', { signal, timeout: 3000 }]
+  ])
+})
+
 test('streaming uses the configured Axios URL, CSRF and fetch while leaving the JSON API available', async () => {
   const requests = []
   const api = createFocusBuddyApi({
