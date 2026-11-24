@@ -24,7 +24,8 @@ public class TaskSuggestionJobConfiguration {
     @Bean
     TaskSuggestionJobService taskSuggestionJobService(CurrentUserProvider identity, AppUserRepository users,
             AiJobRepository jobs, PlatformTransactionManager transactionManager,
-            AiJobCoordinator coordinator, TaskSuggestionService suggestions, QwenTaskSuggestionModel model, ObjectMapper json,
+            AiJobCoordinator coordinator, TaskSuggestionService suggestions, AiJobUsageService usage,
+            QwenTaskSuggestionModel model, ObjectMapper json,
             DashScopeConnectionProperties connection, DashScopeChatProperties chat,
             @Value("${server.address:}") String serverAddress,
             @Value("${server.forward-headers-strategy:none}") String forwardedHeaders) {
@@ -37,6 +38,6 @@ public class TaskSuggestionJobConfiguration {
         String workspace = StringUtils.hasText(chat.getWorkspaceId()) ? chat.getWorkspaceId() : connection.getWorkspaceId();
         var provider = model.inputConfiguration(json).add(endpoint).add(workspace);
         return new TaskSuggestionJobService(identity, users, jobs, AiJobConfiguration.transactions(transactionManager),
-                coordinator, suggestions, provider, json);
+                coordinator, suggestions, usage, provider, json);
     }
 }

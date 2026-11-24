@@ -3,6 +3,7 @@ package com.sharkat.aiagent.focusbuddy.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog;
 import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog.ProviderOutcome;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestion;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse;
@@ -22,6 +23,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.security.MessageDigest;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.Status.*;
 import static com.sharkat.aiagent.focusbuddy.repository.AiJobRepository.Operation.TASK_SUGGESTION;
@@ -35,18 +37,20 @@ public final class TaskSuggestionJobService {
     private final TransactionTemplate transactions;
     private final AiJobCoordinator coordinator;
     private final TaskSuggestionService suggestions;
+    private final AiJobUsageService usage;
     private final ArrayNode provider;
     private final ObjectMapper json;
 
     TaskSuggestionJobService(CurrentUserProvider identity, AppUserRepository users, AiJobRepository jobs,
             TransactionTemplate transactions, AiJobCoordinator coordinator, TaskSuggestionService suggestions,
-            ArrayNode provider, ObjectMapper json) {
+            AiJobUsageService usage, ArrayNode provider, ObjectMapper json) {
         this.identity = identity;
         this.users = users;
         this.jobs = jobs;
         this.transactions = transactions;
         this.coordinator = coordinator;
         this.suggestions = suggestions;
+        this.usage = usage;
         this.provider = provider;
         this.json = json;
     }
@@ -93,14 +97,17 @@ public final class TaskSuggestionJobService {
         long generation = registration.generation();
         if (!coordinator.admit(request, registration)) return findOwned(userId, requestId);
         var attempt = coordinator.attempt(request, registration);
+        var callSummary = new AtomicReference<ModelCallLog.CallSummary>();
+        boolean owned = true;
         try {
             TaskSuggestion result = suggestions.suggest(description, jobId,
-                    () -> coordinator.prepare(userId, registration, attempt));
+                    () -> coordinator.prepare(userId, registration, attempt), callSummary::set);
             String resultJson = encode(result);
             if (!Boolean.TRUE.equals(transactions.execute(tx -> jobs.succeed(userId, jobId, generation, resultJson)))) {
                 throw new NotClaimed();
             }
         } catch (NotClaimed ignored) {
+            owned = false;
             // Read current state without asking the model or restoring ownership to this execution.
         } catch (TaskSuggestionException failure) {
             if (failure.reason() == TaskSuggestionException.Reason.MODEL_BUSY) {
@@ -122,6 +129,12 @@ public final class TaskSuggestionJobService {
             // A lost commit acknowledgement can still leave a durable result. Never dispatch again here.
             var stored = jobs.find(userId, requestId);
             if (stored.isEmpty() || stored.get().execution().status() != SUCCEEDED) throw failure;
+        } finally {
+            // Synchronously persist observational usage on the request thread before returning HTTP state.
+            var observed = callSummary.get();
+            if (owned && observed != null && usage != null) {
+                usage.observeSafely(userId, jobId, TASK_SUGGESTION, observed);
+            }
         }
         var current = findOwned(userId, requestId);
         if (current.status() != PENDING && current.status() != RUNNING) coordinator.release(attempt);

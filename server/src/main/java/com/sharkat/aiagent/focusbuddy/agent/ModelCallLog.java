@@ -48,6 +48,7 @@ public final class ModelCallLog {
     private String model;
     private String exceptionType = UNAVAILABLE;
     private Failure failure = Failure.NONE;
+    private Failure finalFailure = Failure.NONE;
 
     public enum EntryPoint {
         CHAT("chat"), CHAT_STREAM("chat_stream"), TASK_SUGGESTION("task_suggestion"),
@@ -202,12 +203,13 @@ public final class ModelCallLog {
         Long firstWrite = attempts.stream().map(attempt -> attempt.writing).filter(java.util.Objects::nonNull)
                 .findFirst().orElse(null);
         long sent = attempts.stream().filter(attempt -> attempt.sent).count();
-        Failure finalFailure = failure;
-        if ((finalFailure == Failure.NONE || finalFailure == Failure.MODEL_FAILED)
+        Failure resolved = failure;
+        if ((resolved == Failure.NONE || resolved == Failure.MODEL_FAILED)
                 && last != null && last.httpStatus != null && last.httpStatus >= 400) {
-            finalFailure = last.httpStatus == 429 ? Failure.HTTP_RATE_LIMITED : Failure.HTTP_ERROR;
+            resolved = last.httpStatus == 429 ? Failure.HTTP_RATE_LIMITED : Failure.HTTP_ERROR;
         }
-        if (finalFailure == Failure.NONE && !complete && !"SUCCESS".equals(status)) finalFailure = Failure.MODEL_FAILED;
+        if (resolved == Failure.NONE && !complete && !"SUCCESS".equals(status)) resolved = Failure.MODEL_FAILED;
+        finalFailure = resolved;
         for (var attempt : attempts) {
             logger.info("event=focusbuddy_qwen_http_attempt entryPoint={} requestId={} round={} mode={} logicalAttempt={} "
                             + "httpAttempt={} transportAttempt={} sendStage={} providerOutcome={} httpStatus={} elapsedMs={}",
@@ -229,6 +231,15 @@ public final class ModelCallLog {
                 since(firstWrite, firstVisibleToken),
                 usageStatus());
     }
+
+    public synchronized CallSummary summary() {
+        return new CallSummary(round, modelName(model), providerOutcome(),
+                finished ? finalFailure : failure, promptTokens, completionTokens, totalTokens, usageStatus());
+    }
+
+    public record CallSummary(int round, String model, ProviderOutcome providerOutcome, Failure failure,
+                              Integer promptTokens, Integer completionTokens, Integer totalTokens,
+                              String usageStatus) {}
 
     private String usageStatus() {
         if (promptTokens == null && completionTokens == null && totalTokens == null) return "unknown";

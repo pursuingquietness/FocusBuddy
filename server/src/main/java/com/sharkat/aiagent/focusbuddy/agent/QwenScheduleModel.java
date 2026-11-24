@@ -141,7 +141,8 @@ public class QwenScheduleModel {
             if (request != null && !request.isDone()) request.cancel(true);
             call.finish(LOG, status.name(), complete);
         }
-        return new Result(status == Status.RESPONSE_RECEIVED ? output : null, status, call.started(), call.providerOutcome());
+        return new Result(status == Status.RESPONSE_RECEIVED ? output : null, status, call.started(),
+                call.providerOutcome(), call.summary());
     }
 
     public enum Status {
@@ -149,10 +150,15 @@ public class QwenScheduleModel {
         MODEL_RESPONSE_INVALID, RESPONSE_RECEIVED
     }
 
-    public record Result(String output, Status status, boolean started, ProviderOutcome providerOutcome) {
+    public record Result(String output, Status status, boolean started, ProviderOutcome providerOutcome,
+                         ModelCallLog.CallSummary usage) {
+        public Result(String output, Status status, boolean started, ProviderOutcome providerOutcome) {
+            this(output, status, started, providerOutcome, null);
+        }
+
         public Result(String output, Status status, boolean started) {
             this(output, status, started, status == Status.RESPONSE_RECEIVED ? ProviderOutcome.RESPONSE_OBSERVED
-                    : started ? ProviderOutcome.UNKNOWN : ProviderOutcome.NOT_SENT);
+                    : started ? ProviderOutcome.UNKNOWN : ProviderOutcome.NOT_SENT, null);
         }
     }
 

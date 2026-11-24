@@ -4,6 +4,7 @@ import com.sharkat.aiagent.focusbuddy.redis.AiJobInflightStore;
 import com.sharkat.aiagent.focusbuddy.redis.RedisMasterClock;
 import com.sharkat.aiagent.focusbuddy.redis.RedisUserJobRateLimiter;
 import com.sharkat.aiagent.focusbuddy.repository.AiJobRepository;
+import com.sharkat.aiagent.focusbuddy.repository.AiJobUsageRepository;
 import com.sharkat.aiagent.focusbuddy.repository.AppUserRepository;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
@@ -32,6 +33,18 @@ public class AiJobConfiguration {
     @Bean
     AiJobRepository aiJobRepository(JdbcTemplate jdbc, @Value("${focusbuddy.database.schema:focusbuddy}") String schema) {
         return new AiJobRepository(jdbc, schema);
+    }
+
+    @Bean
+    AiJobUsageRepository aiJobUsageRepository(JdbcTemplate jdbc, @Value("${focusbuddy.database.schema:focusbuddy}") String schema) {
+        return new AiJobUsageRepository(jdbc, schema);
+    }
+
+    @Bean
+    AiJobUsageService aiJobUsageService(AiJobUsageRepository repository, PlatformTransactionManager manager,
+            @Value("${focusbuddy.ai.usage.sample-window-days:30}") int sampleWindowDays,
+            @Value("${focusbuddy.ai.usage.sample-limit:20}") int sampleLimit) {
+        return new AiJobUsageService(repository, transactions(manager), sampleWindowDays, sampleLimit);
     }
 
     @Bean

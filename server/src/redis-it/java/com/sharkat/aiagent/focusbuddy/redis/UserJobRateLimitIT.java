@@ -136,6 +136,8 @@ class UserJobRateLimitIT {
                 """, legacyJob, legacyUser, new byte[32], CANDIDATE);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V012__ai_job_user_admission.sql"))
                 .execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V013__ai_job_token_usage.sql"))
+                .execute(dataSource);
         assertThat(jdbc.queryForObject(
                 "SELECT user_admission_required FROM focusbuddy.ai_job WHERE id = ?", Boolean.class, legacyJob))
                 .isFalse();

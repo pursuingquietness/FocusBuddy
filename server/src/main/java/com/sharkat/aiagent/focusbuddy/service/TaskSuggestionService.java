@@ -15,6 +15,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.*;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static com.sharkat.aiagent.focusbuddy.service.TaskSuggestionException.Reason.*;
@@ -42,24 +43,31 @@ public final class TaskSuggestionService {
         String input = new TaskSuggestionRequest(description).description();
         var user = identity.currentUser();
         if (user == null || user.status() != UserStatus.ACTIVE) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-        return run(input, UUID.randomUUID(), () -> null);
+        return run(input, UUID.randomUUID(), () -> null, null);
     }
 
     /** The worker must own the job before the model is allowed to start. */
     TaskSuggestion suggest(String description, UUID jobId, Supplier<DispatchPermit> prepare) {
-        return run(new TaskSuggestionRequest(description).description(), jobId, prepare);
+        return suggest(description, jobId, prepare, null);
     }
 
-    private TaskSuggestion run(String input, UUID id, Supplier<DispatchPermit> prepare) {
+    TaskSuggestion suggest(String description, UUID jobId, Supplier<DispatchPermit> prepare,
+                           Consumer<ModelCallLog.CallSummary> usageObserver) {
+        return run(new TaskSuggestionRequest(description).description(), jobId, prepare, usageObserver);
+    }
+
+    private TaskSuggestion run(String input, UUID id, Supplier<DispatchPermit> prepare,
+                               Consumer<ModelCallLog.CallSummary> usageObserver) {
         var call = ModelCallLog.start(ModelCallLog.EntryPoint.TASK_SUGGESTION, id.toString(), 1, ModelCallLog.Mode.SYNC);
         try {
-            return runWorker(input, id, prepare, call);
+            return runWorker(input, id, prepare, call, usageObserver);
         } catch (TaskSuggestionException failure) {
             throw new TaskSuggestionException(failure.reason(), call.providerOutcome());
         }
     }
 
-    private TaskSuggestion runWorker(String input, UUID requestId, Supplier<DispatchPermit> prepare, ModelCallLog call) {
+    private TaskSuggestion runWorker(String input, UUID requestId, Supplier<DispatchPermit> prepare, ModelCallLog call,
+                                     Consumer<ModelCallLog.CallSummary> usageObserver) {
         long start = System.nanoTime();
         long businessDeadline = start + timeout.toNanos();
         String outcome = "INTERNAL_ERROR";
@@ -126,6 +134,7 @@ public final class TaskSuggestionService {
             throw failure;
         } finally {
             call.finish(LOG, outcome, complete);
+            if (usageObserver != null) usageObserver.accept(call.summary());
             LOG.info("event=focusbuddy_task_suggestion entryPoint=task_suggestion requestId={} status={} elapsedMs={}", requestId, outcome,
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
         }

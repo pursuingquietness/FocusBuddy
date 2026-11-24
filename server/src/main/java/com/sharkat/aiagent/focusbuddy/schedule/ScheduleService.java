@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.sharkat.aiagent.focusbuddy.agent.QwenScheduleModel;
+import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog;
 import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog.ProviderOutcome;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.ErrorCode;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.Status;
@@ -22,6 +23,7 @@ import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.NotClaimed;
 import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.Registration;
 import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.Request;
 import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.Start;
+import com.sharkat.aiagent.focusbuddy.service.AiJobUsageService;
 import com.sharkat.aiagent.focusbuddy.service.TaskHistoryService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,6 +71,7 @@ public class ScheduleService {
     private final ScheduleJobConfiguration.Settings jobSettings;
     private final AiJobRepository jobs;
     private final AiJobCoordinator coordinator;
+    private final AiJobUsageService usage;
     private final Map<String, ConcurrentGeneration> inFlight = new ConcurrentHashMap<>();
 
     public ScheduleService(CurrentUserProvider identity, AppUserRepository users, TaskRepository tasks,
@@ -76,7 +79,8 @@ public class ScheduleService {
                            ScheduleRepository schedules, TaskHistoryService history, QwenScheduleModel model,
                            ObjectMapper json, Clock clock,
                            PlatformTransactionManager transactions, ObjectProvider<ScheduleJobConfiguration.Settings> jobSettings,
-                           ObjectProvider<AiJobRepository> jobs, ObjectProvider<AiJobCoordinator> coordinator) {
+                           ObjectProvider<AiJobRepository> jobs, ObjectProvider<AiJobCoordinator> coordinator,
+                           ObjectProvider<AiJobUsageService> usage) {
         this.identity = identity;
         this.users = users;
         this.tasks = tasks;
@@ -92,6 +96,7 @@ public class ScheduleService {
         this.jobSettings = jobSettings.getIfAvailable();
         this.jobs = jobs.getIfAvailable();
         this.coordinator = coordinator.getIfAvailable();
+        this.usage = usage.getIfAvailable();
     }
 
     public View get(LocalDate date, String zone) {
@@ -208,9 +213,11 @@ public class ScheduleService {
         long generation = registration.generation();
         if (!coordinator.admit(request, registration)) return;
         var attempt = coordinator.attempt(request, registration);
+        ModelCallLog.CallSummary callUsage = null;
         try {
             var modelResult = model.generate(plan.modelInput(), jobId.toString(),
                     () -> coordinator.prepare(userId, registration, attempt));
+            callUsage = modelResult.usage();
             if (modelResult.status() == QwenScheduleModel.Status.MODEL_BUSY) {
                 if (registration.start() == Start.NEW) coordinator.reject(userId, jobId, ErrorCode.MODEL_BUSY);
                 else jobTx.executeWithoutResult(status -> jobs.rejectScheduleTakeover(userId, jobId, generation));
@@ -229,6 +236,9 @@ public class ScheduleService {
             var stored = jobs.find(userId, request.requestId());
             if (stored.isEmpty() || stored.get().execution().status() != Status.SUCCEEDED) throw failure;
         } finally {
+            if (callUsage != null && usage != null) {
+                usage.observeSafely(userId, jobId, SCHEDULE_GENERATE, callUsage);
+            }
             var stored = jobs.find(userId, request.requestId());
             if (stored.isPresent() && stored.get().execution().status() != Status.RUNNING
                     && stored.get().execution().status() != Status.PENDING) coordinator.release(attempt);
