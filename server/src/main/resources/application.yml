@@ -9,7 +9,17 @@ spring:
   autoconfigure:
     exclude:
       - org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisReactiveAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration
       - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeEmbeddingAutoConfiguration
+  data:
+    redis:
+      host: ${FOCUSBUDDY_REDIS_HOST:localhost}
+      port: ${FOCUSBUDDY_REDIS_PORT:6379}
+      password: ${FOCUSBUDDY_REDIS_PASSWORD:}
+      connect-timeout: ${FOCUSBUDDY_REDIS_CONNECT_TIMEOUT:500ms}
+      timeout: ${FOCUSBUDDY_REDIS_COMMAND_TIMEOUT:1s}
   session:
     timeout: 30m
     jdbc:
@@ -35,6 +45,8 @@ spring:
           multi-model: true
           enable-thinking: false
 focusbuddy:
+  redis:
+    enabled: ${FOCUSBUDDY_REDIS_ENABLED:false}
   wechat:
     enabled: ${FOCUSBUDDY_WECHAT_ENABLED:false}
     app-id: ${FOCUSBUDDY_WECHAT_APP_ID:}

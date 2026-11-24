@@ -4,6 +4,14 @@ spring:
     url: ${PGVECTOR_URL:jdbc:postgresql://127.0.0.1:5432/sharkat}
     username: ${PGVECTOR_USERNAME:sharkat}
     password: ${PGVECTOR_PASSWORD:}
+  data:
+    redis:
+      host: ${FOCUSBUDDY_REDIS_HOST:127.0.0.1}
+      port: ${FOCUSBUDDY_REDIS_PORT:16379}
+      password: ${FOCUSBUDDY_REDIS_PASSWORD:}
   ai:
     dashscope:
       api-key: ${DASHSCOPE_API_KEY:not-configured}
+focusbuddy:
+  redis:
+    enabled: ${FOCUSBUDDY_REDIS_ENABLED:false}

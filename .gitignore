@@ -19,6 +19,7 @@ tmp
 !/deploy/showcase/
 /deploy/showcase/*
 !/deploy/showcase/init-db.sh
+!/deploy/showcase/redis-entrypoint.sh
 !/deploy/showcase/nginx.conf.template
 !/deploy/showcase/snapshot.py
 !/deploy/showcase/.env.example

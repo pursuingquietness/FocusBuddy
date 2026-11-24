@@ -15,6 +15,7 @@ EXTRA_FILES = {
     "deploy/showcase/.env.example",
     "deploy/showcase/README.md",
     "deploy/showcase/init-db.sh",
+    "deploy/showcase/redis-entrypoint.sh",
     "deploy/showcase/nginx.conf.template",
     "deploy/showcase/snapshot.py",
     "scripts/CheckReleaseJar.java",

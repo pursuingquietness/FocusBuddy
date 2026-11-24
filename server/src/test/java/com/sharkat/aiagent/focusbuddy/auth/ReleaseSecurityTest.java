@@ -12,7 +12,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.session.MapSession;
+import org.springframework.session.MapSessionRepository;
+import org.springframework.session.SessionRepository;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.convention.TestBean;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import java.net.URI;
@@ -24,6 +28,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -199,9 +204,6 @@ class LocalIdentitySecurityTest extends ReleaseSecurityHttpTest {
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "server.address=127.0.0.1",
         "spring.config.location=classpath:/application.yml",
-        "spring.autoconfigure.exclude=org.springframework.boot.autoconfigure.session.SessionAutoConfiguration,"
-                + "org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration,"
-                + "com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeEmbeddingAutoConfiguration",
         "spring.datasource.url=jdbc:postgresql://127.0.0.1:1/unused",
         "spring.datasource.username=fixture",
         "spring.datasource.password=fixture",
@@ -211,8 +213,15 @@ class LocalIdentitySecurityTest extends ReleaseSecurityHttpTest {
 })
 abstract class ReleaseSecurityHttpTest {
     @LocalServerPort int port;
+    @TestBean(name = "sessionRepository", methodName = "inMemorySessions", enforceOverride = true)
+    SessionRepository<?> sessions;
+
     final ObjectMapper json = new ObjectMapper();
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+
+    static SessionRepository<MapSession> inMemorySessions() {
+        return new MapSessionRepository(new ConcurrentHashMap<>());
+    }
 
     String origin() {
         return "http://127.0.0.1:" + port;

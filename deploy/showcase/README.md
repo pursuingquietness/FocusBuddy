@@ -40,6 +40,8 @@ compose ps
 
 检查两镜像的 ID，以及实际容器使用的镜像 ID。后端运行层只复制在构建阶段通过扫描的 JAR。前端运行层只复制 Vite 静态产物和公开的 Nginx 配置，TLS 私钥只在运行时挂载。另核对容器端口，确认只有 Web 的回环端口发布。
 
+Redis 基础设施默认为关闭。需要验证时，在外置配置设置 `FOCUSBUDDY_REDIS_ENABLED=true` 和独立生成的 `FOCUSBUDDY_REDIS_PASSWORD`，密码长度为 64 个十六进制字符。使用 `compose --profile redis up -d --no-build`。Redis 只加入 `data` 网络，后端通过 `redis:6379` 连接。检查 `compose --profile redis ps` 的健康状态和后端日志的 `redis_status`，升级链路仍报告 `paid_ai_upgrade_ready=false`。关闭时先撤销启用开关并重建后端，再执行 `compose --profile redis stop redis`。
+
 默认代理网段是 `172.29.91.0/28`，容器动态地址从 `172.29.91.8/29` 分配，Nginx 固定地址是 `172.29.91.2`。后端按这个地址精确匹配可信 Nginx。如与主机路由冲突，在外置配置同时指定 `SHOWCASE_EDGE_SUBNET`、`SHOWCASE_EDGE_IP_RANGE` 和 `SHOWCASE_PROXY_IP`。动态地址池必须在网段内，Nginx 地址必须在同一网段且位于动态池外，并避开网关地址。 [Docker Compose 网络](https://docs.docker.com/compose/how-tos/networking/)
 
 已有环境更新此网络配置时，在维护窗口用同一个 Compose 项目名执行 `compose down`，再执行 `compose up -d --no-build` 重建网络并继续使用原命名卷。保留数据库配置和卷，勿给 `down` 添加 `--volumes`。

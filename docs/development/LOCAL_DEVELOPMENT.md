@@ -38,6 +38,14 @@ npm run dev
 
 `local` 使用用户名密码会话。本机专用固定身份需要显式使用 `local,focusbuddy-dev`，设置从隔离开发库取得的 `FOCUSBUDDY_DEV_USER_ID`，并保持回环绑定及禁用转发头。正式 HTTPS 使用 `prod`，入口及 Cookie 要求见 [展示版部署](../../deploy/showcase/README.md)。
 
+### 可选 Redis
+
+默认关闭。启用时在受控的 `.env` 中设置 `FOCUSBUDDY_REDIS_ENABLED=true`，并给 `FOCUSBUDDY_REDIS_PASSWORD` 设置独立生成的随机密码，长度为 64 个十六进制字符。运行 `docker compose --profile redis up -d --build`。Compose 后端访问 `redis:6379`。宿主 Java 使用外置配置模板或设置 `FOCUSBUDDY_REDIS_HOST=127.0.0.1` 和 `FOCUSBUDDY_REDIS_PORT=16379`，并向 Java 进程单独注入启用开关和密码。展示版 Redis 只使用内部网络。
+
+默认镜像为 `redis:7.4.12-bookworm`。镜像源无法解析该标签时，可以把 `FOCUSBUDDY_REDIS_IMAGE` 设为 `redis:7.4-bookworm`，记录实际 Redis 版本和镜像摘要。Redis 使用 64 MiB 内存上限和 `noeviction`，重启从空数据开始。连接和命令超时默认分别为 `500ms`、`1s`，可通过 `FOCUSBUDDY_REDIS_CONNECT_TIMEOUT` 和 `FOCUSBUDDY_REDIS_COMMAND_TIMEOUT` 调整。
+
+`docker compose --profile redis ps` 显示容器的认证探针状态。应用日志用 `redis_status` 报告实际连接状态变化，`paid_ai_upgrade_ready=false` 表示升级链路尚未开放。遇到持续的 Redis 非可用状态，检查密码、网络和内存；接入现有日志告警时以探针的 WARN 状态和 Compose 的 unhealthy 状态为信号。应用启动及手工任务可继续使用 PostgreSQL，登录会话显式使用 Spring Session JDBC。回退时将启用开关设为 false，重建后端容器，再用 `docker compose --profile redis stop redis` 停止 Redis。
+
 ## 测试
 
 `backend` 使用明确的离线白名单，不访问真实模型。`LocalCorsTest` 和 `LocalIdentitySecurityTest` 是 [ReleaseSecurityTest.java](../../server/src/test/java/com/sharkat/aiagent/focusbuddy/auth/ReleaseSecurityTest.java) 中的顶层测试类，同文件并不表示测试不存在；验证脚本逐类检查本轮报告。
@@ -53,6 +61,16 @@ npm run dev
 前端也可在 `client/` 内运行 `node --test` 和 `npm run build`。离线 Java 验证使用固定输入或模型替身。已有 Maven 缓存可用 `-Offline -MavenRepository <缓存目录>` 指定。
 
 数据库测试只能在专用测试实例运行。`postgres` 模式仍只接受脚本固定的本机 URL：显式设置 `FOCUSBUDDY_PG_TEST=true`、`FOCUSBUDDY_TEST_JDBC_URL=jdbc:postgresql://127.0.0.1:5432/sharkat` 及测试用户名和密码，再执行 `./scripts/verify.ps1 postgres`。这与 README 的 15432 开发库不是同一连接入口，不能直接照搬。认证专项使用可销毁的本机 `fb_auth_test` 数据库和同名测试角色，并设置 `FOCUSBUDDY_AUTH_IT_URL`，在 `server/` 内执行 `.\mvnw.cmd -B -Dtest=AuthenticationPostgresTest test`。专项要求的无密码连接仅限隔离测试实例。使用测试库前先核对连接归属。
+
+Redis 基础设施专项需要可访问的本机 Linux Docker Engine，从 `server/` 运行。此入口为每次测试创建动态回环端口的 PostgreSQL 16、Redis 和 Toxiproxy，使用仓库 DDL 初始化测试库，并在结束时清理自建容器和网络。首次运行需要取得 Maven 测试依赖和容器镜像。Docker Engine 29 可按下例为 Testcontainers 1.20.6 指定 Docker API 版本。
+
+```powershell
+# Windows Docker Desktop 使用本机 Linux 上下文时，将同一命名管道交给 Testcontainers。
+$env:DOCKER_HOST = docker context inspect desktop-linux --format '{{.Endpoints.docker.Host}}'
+.\mvnw.cmd -B -Pfocusbuddy-redis-it "-Dapi.version=1.44" "-Dtest=RedisInfrastructureIT" "-Dsurefire.failIfNoSpecifiedTests=true" test
+```
+
+验收检查本轮 Surefire XML 的实际用例数、失败和跳过数。专项验证 Redis 认证和 TTL、连接握手与命令超时、断线恢复，以及 Redis 不可达时的真实登录、JDBC 会话落库和手工任务读写。
 
 在根目录运行 [JAR 私密资源检查](../../scripts/CheckReleaseJar.java) 时，传入 server/target/ 下的 JAR 路径。后端镜像从仓库根目录构建，以便包含项目级 JAR 检查脚本。
 

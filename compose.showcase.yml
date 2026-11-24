@@ -19,6 +19,24 @@ services:
       retries: 20
     networks: [data]
 
+  redis:
+    profiles: [redis]
+    image: ${FOCUSBUDDY_REDIS_IMAGE:-redis:7.4.12-bookworm}
+    restart: unless-stopped
+    command: ["sh", "/opt/focusbuddy/redis-entrypoint.sh"]
+    environment:
+      REDIS_PASSWORD: ${FOCUSBUDDY_REDIS_PASSWORD:-}
+    volumes:
+      - ./deploy/showcase/redis-entrypoint.sh:/opt/focusbuddy/redis-entrypoint.sh:ro
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli --raw ping | grep -qx PONG']
+      interval: 5s
+      timeout: 2s
+      retries: 10
+    networks: [data]
+
   backend:
     image: focusbuddy-backend:${SHOWCASE_REVISION:?Set SHOWCASE_REVISION from the snapshot manifest}
     build:
@@ -37,6 +55,11 @@ services:
       PGVECTOR_URL: jdbc:postgresql://db:5432/sharkat
       PGVECTOR_USERNAME: focusbuddy_app
       PGVECTOR_PASSWORD: ${PGVECTOR_PASSWORD:?Set PGVECTOR_PASSWORD}
+      FOCUSBUDDY_REDIS_ENABLED: ${FOCUSBUDDY_REDIS_ENABLED:-false}
+      FOCUSBUDDY_REDIS_HOST: redis
+      FOCUSBUDDY_REDIS_PASSWORD: ${FOCUSBUDDY_REDIS_PASSWORD:-}
+      FOCUSBUDDY_REDIS_CONNECT_TIMEOUT: ${FOCUSBUDDY_REDIS_CONNECT_TIMEOUT:-500ms}
+      FOCUSBUDDY_REDIS_COMMAND_TIMEOUT: ${FOCUSBUDDY_REDIS_COMMAND_TIMEOUT:-1s}
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-not-configured}
       FOCUSBUDDY_SCHEDULE_QWEN_ENABLED: "false"
       FOCUSBUDDY_WECHAT_ENABLED: "false"

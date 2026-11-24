@@ -1,6 +1,6 @@
 # 后端独立运行示例。
 # 变量从 .env 读取（模板见 .env.example）；不要把真实密码或 API Key 写进本文件或提交。
-# 该示例运行后端和 PostgreSQL；真实模型服务位于容器外。
+# 该示例运行后端、PostgreSQL 和可选 Redis；真实模型服务位于容器外。
 services:
   db:
     ports:
@@ -27,6 +27,24 @@ services:
       timeout: 3s
       retries: 20
 
+  redis:
+    profiles: [redis]
+    image: ${FOCUSBUDDY_REDIS_IMAGE:-redis:7.4.12-bookworm}
+    command: ["sh", "/opt/focusbuddy/redis-entrypoint.sh"]
+    environment:
+      REDIS_PASSWORD: ${FOCUSBUDDY_REDIS_PASSWORD:-}
+    ports:
+      - "127.0.0.1:16379:6379"
+    volumes:
+      - ./deploy/showcase/redis-entrypoint.sh:/opt/focusbuddy/redis-entrypoint.sh:ro
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli --raw ping | grep -qx PONG']
+      interval: 5s
+      timeout: 2s
+      retries: 10
+
   backend:
     build:
       context: .
@@ -39,6 +57,11 @@ services:
       PGVECTOR_URL: jdbc:postgresql://db:5432/sharkat
       PGVECTOR_USERNAME: ${PGVECTOR_USERNAME}
       PGVECTOR_PASSWORD: ${PGVECTOR_PASSWORD}
+      FOCUSBUDDY_REDIS_ENABLED: ${FOCUSBUDDY_REDIS_ENABLED:-false}
+      FOCUSBUDDY_REDIS_HOST: redis
+      FOCUSBUDDY_REDIS_PASSWORD: ${FOCUSBUDDY_REDIS_PASSWORD:-}
+      FOCUSBUDDY_REDIS_CONNECT_TIMEOUT: ${FOCUSBUDDY_REDIS_CONNECT_TIMEOUT:-500ms}
+      FOCUSBUDDY_REDIS_COMMAND_TIMEOUT: ${FOCUSBUDDY_REDIS_COMMAND_TIMEOUT:-1s}
       # 不配 Key 也能启动；生成任务候选会失败，其余只读接口不受影响。
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-not-configured}
       FOCUSBUDDY_SCHEDULE_QWEN_ENABLED: ${FOCUSBUDDY_SCHEDULE_QWEN_ENABLED:-false}
