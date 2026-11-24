@@ -138,6 +138,8 @@ class UserJobRateLimitIT {
                 .execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V013__ai_job_token_usage.sql"))
                 .execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V014__ai_job_global_rate_limit.sql"))
+                .execute(dataSource);
         assertThat(jdbc.queryForObject(
                 "SELECT user_admission_required FROM focusbuddy.ai_job WHERE id = ?", Boolean.class, legacyJob))
                 .isFalse();
@@ -167,7 +169,10 @@ class UserJobRateLimitIT {
     }
 
     @BeforeEach
-    void resetState() {
+    void resetState() throws Exception {
+        var global = app.getBean(RedisGlobalModelRateLimiter.class);
+        assertThat(app.getBean(GlobalModelRateLimiter.class)).isSameAs(global);
+        redis("DEL", global.key(redisRunId()));
         MODEL_REQUESTS.set(0);
         PROVIDER_GATE.set(null);
         BEFORE_SCRIPT.set(null);

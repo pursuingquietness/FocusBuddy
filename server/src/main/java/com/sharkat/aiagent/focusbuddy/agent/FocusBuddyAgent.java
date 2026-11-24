@@ -3,6 +3,7 @@ package com.sharkat.aiagent.focusbuddy.agent;
 import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.redis.GlobalModelRateLimiter.Denied;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.core.JsonParser;
@@ -573,6 +574,8 @@ public final class FocusBuddyAgent {
     }
 
     private static FocusBuddyAgentException modelFailure(ExecutionException failure) {
+        var denied = Denied.find(failure);
+        if (denied != null) return new FocusBuddyAgentException(FocusBuddyAgentException.Reason.valueOf(denied.reason().name()));
         return new FocusBuddyAgentException(ModelCallLog.isTimeout(failure) ? MODEL_TIMEOUT : MODEL_UNAVAILABLE);
     }
 

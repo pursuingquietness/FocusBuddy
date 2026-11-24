@@ -7,6 +7,7 @@ import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatModel;
 import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
+import com.sharkat.aiagent.focusbuddy.redis.GlobalModelRateLimiter;
 import com.sharkat.aiagent.focusbuddy.service.UserPreferenceService;
 import com.sharkat.aiagent.focusbuddy.service.TaskHistoryService;
 import com.sharkat.aiagent.focusbuddy.service.EvidenceValidationService;
@@ -41,8 +42,8 @@ public class FocusBuddyAgentConfiguration {
     }
 
     @Bean(destroyMethod = "close")
-    QwenCallTransport focusBuddyQwenTransport(ObjectMapper json) {
-        return new QwenCallTransport(json);
+    QwenCallTransport focusBuddyQwenTransport(ObjectMapper json, GlobalModelRateLimiter limiter) {
+        return new QwenCallTransport(json, limiter);
     }
 
     @Bean

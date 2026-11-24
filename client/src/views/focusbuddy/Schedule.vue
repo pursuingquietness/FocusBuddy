@@ -219,7 +219,8 @@ async function runAiSchedule(retry) {
     if (current() && canApplyScheduleView(fresh, selected, view.value.version, result.version)) {
       applyView(fresh)
       completedAiDate.value = selected
-      notice.value = fresh.draft?.source === 'QWEN' ? 'Qwen 草稿已生成，请核对时间轴。' : '已刷新当前日程。'
+      notice.value = fresh.draft?.source === 'QWEN' ? 'Qwen 草稿已生成，请核对时间轴。'
+        : result.fallback ? `${result.fallback}已生成规则草稿，请核对时间轴。` : '已刷新当前日程。'
     }
   } catch (failure) {
     if (!current()) return

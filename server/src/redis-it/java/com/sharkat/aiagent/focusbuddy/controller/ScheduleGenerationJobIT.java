@@ -103,7 +103,7 @@ class ScheduleGenerationJobIT {
         assertThat(jdbc.queryForObject("select current_database()", String.class)).isEqualTo("focusbuddy_schedule_jobs_it");
         assertThat(jdbc.queryForObject("show server_version_num", Integer.class)).isBetween(160000, 169999);
         var migrations = new PathMatchingResourcePatternResolver().getResources("classpath:db/focusbuddy/V*.sql");
-        assertThat(migrations).hasSize(13);
+        assertThat(migrations).hasSize(14);
         Arrays.sort(migrations, Comparator.comparing(resource -> resource.getFilename()));
         new ResourceDatabasePopulator(migrations).execute(dataSource);
         assertThat(REDIS.isRunning()).isTrue();
@@ -401,18 +401,25 @@ class ScheduleGenerationJobIT {
         var ready = windows();
         var change = command(ready, "GENERATE").put("ai", true);
         UUID key = UUID.randomUUID();
-        providerStatus = 429;
         proxy.disable();
         try {
             var done = json(ok(post(ownerA, change, key)));
             assertThat(done.path("result").path("draft").path("source").asText()).isEqualTo("RULES");
-            assertThat(done.path("result").path("fallbackReason").asText()).isNotBlank();
+            assertThat(done.path("result").path("fallbackReason").asText()).isEqualTo("GLOBAL_LIMITER_UNAVAILABLE");
             assertThat(jobRow(key)).containsEntry("status", "SUCCEEDED")
-                    .containsEntry("result_source", "RULES").containsEntry("provider_outcome", "RESPONSE_OBSERVED");
+                    .containsEntry("result_source", "RULES").containsEntry("provider_outcome", "NOT_SENT");
+            assertThat(CALLS).hasValue(0);
             assertThat(json(ok(post(ownerB, change, key)))).isEqualTo(done);
         } finally {
             proxy.enable();
         }
+        providerStatus = 429;
+        UUID providerRejected = UUID.randomUUID();
+        var retry = command(current(ownerB), "GENERATE").put("ai", true);
+        var returned = json(ok(post(ownerB, retry, providerRejected)));
+        assertThat(returned.at("/result/fallbackReason").asText()).isEqualTo("MODEL_REQUEST_FAILED");
+        assertThat(jobRow(providerRejected)).containsEntry("status", "SUCCEEDED")
+                .containsEntry("result_source", "RULES").containsEntry("provider_outcome", "RESPONSE_OBSERVED");
         try (var disabled = startApplication(true, false); var original = startApplication(false, false)) {
             var noModel = Browser.signIn(disabled, OWNER);
             var noJobs = Browser.signIn(original, OWNER);

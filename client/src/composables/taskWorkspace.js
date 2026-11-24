@@ -1,5 +1,6 @@
 import { reactive, watch } from 'vue'
 import { isTrustedUser } from '../api/focusbuddy.js'
+import { modelRateLimitMessage } from '../api/modelRateLimit.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const text = value => typeof value === 'string' ? value.trim() : ''
@@ -126,6 +127,8 @@ function identityId(user) {
 
 function message(error) {
   const code = error.response?.data?.code || error.code
+  const rateLimitMessage = modelRateLimitMessage(code)
+  if (rateLimitMessage) return rateLimitMessage
   const messages = {
     INVALID_DRAFT: '请填写 1–200 字的标题，以及 2–5 个小步骤（每步最多 500 字）。',
     INVALID_DEADLINE: '请选择有效的截止日期和时间。',
@@ -333,7 +336,8 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       const status = error.response?.status
       const knownHttpFailure = status >= 400 && status < 500 && status !== 408
       if (current(operation) && !operation.signal.aborted &&
-          (knownHttpFailure || terminalSuggestionErrors.has(error.response?.data?.code))) {
+          (knownHttpFailure || terminalSuggestionErrors.has(error.response?.data?.code) ||
+            modelRateLimitMessage(error.response?.data?.code))) {
         settle()
       }
       throw error
@@ -377,6 +381,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     } catch (error) {
       if (current(operation)) {
         if (index !== undefined && state.messages[index]?.role === 'user') state.messages[index].status = 'failed'
+        if (modelRateLimitMessage(error.response?.data?.code || error.code)) state.chatRetry = null
         if (error.response?.status === 403 || error.code === 'FORBIDDEN') { clearAssistant(); state.user = null }
         state.error = message(error)
       }

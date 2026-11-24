@@ -172,7 +172,12 @@ public final class TaskSuggestionJobService {
     }
 
     private static ErrorCode modelFailure(TaskSuggestionException failure) {
-        if (failure.reason() == TaskSuggestionException.Reason.INVALID_MODEL_OUTPUT) return ErrorCode.INVALID_MODEL_OUTPUT;
+        switch (failure.reason()) {
+            case GLOBAL_RATE_LIMITED, GLOBAL_LIMITER_UNAVAILABLE, GLOBAL_PERMIT_EXPIRED, INVALID_MODEL_OUTPUT -> {
+                return ErrorCode.valueOf(failure.reason().name());
+            }
+            default -> { }
+        }
         if (failure.providerOutcome() == ProviderOutcome.UNKNOWN) return ErrorCode.PROVIDER_OUTCOME_UNKNOWN;
         if (failure.providerOutcome() == ProviderOutcome.NOT_SENT) return ErrorCode.MODEL_NOT_SENT;
         return failure.reason() == TaskSuggestionException.Reason.MODEL_TIMEOUT

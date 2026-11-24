@@ -5,9 +5,11 @@ import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeConnectionPropertie
 import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.support.LoopbackModelRateLimitFixture;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
 import com.sharkat.aiagent.focusbuddy.model.AppUser;
 import com.sharkat.aiagent.focusbuddy.model.UserStatus;
+import com.sharkat.aiagent.focusbuddy.redis.GlobalModelRateLimiter.Permit;
 import com.sharkat.aiagent.focusbuddy.service.UserPreferenceService;
 import com.sharkat.aiagent.focusbuddy.service.TaskHistoryService;
 import com.sharkat.aiagent.focusbuddy.model.TaskHistoryEntry;
@@ -55,7 +57,7 @@ import static org.mockito.Mockito.when;
 @ExtendWith(OutputCaptureExtension.class)
 class FocusBuddyAgentConfigurationTest {
     private final ObjectMapper json = new ObjectMapper();
-    private final QwenCallTransport transport = new QwenCallTransport(json);
+    private final QwenCallTransport transport = new QwenCallTransport(json, LoopbackModelRateLimitFixture.allow());
     private final List<JsonNode> requests = new CopyOnWriteArrayList<>();
     private final List<String> paths = new CopyOnWriteArrayList<>();
     private final CurrentUserProvider identity = () -> new AppUser(7, "private user", UserStatus.ACTIVE);
@@ -158,7 +160,7 @@ class FocusBuddyAgentConfigurationTest {
                 writeEvent(body, "[DONE]");
             }
         };
-        try (var fast = new QwenCallTransport(json, Duration.ofSeconds(1), Duration.ofMillis(500))) {
+        try (var fast = new QwenCallTransport(json, LoopbackModelRateLimitFixture.allow(), Duration.ofSeconds(1), Duration.ofMillis(500))) {
             var result = observedAgent(fast, Duration.ofSeconds(5)).chatStream(
                     new FocusBuddyChatRequest("private-stream-input"), mock(FocusBuddyAgent.StreamEvents.class));
             assertThat(result.reply()).isEqualTo(privateReply);
@@ -183,7 +185,7 @@ class FocusBuddyAgentConfigurationTest {
                 pause(1100);
             }
         };
-        try (var fast = new QwenCallTransport(json, Duration.ofSeconds(1), Duration.ofMillis(300))) {
+        try (var fast = new QwenCallTransport(json, LoopbackModelRateLimitFixture.allow(), Duration.ofSeconds(1), Duration.ofMillis(300))) {
             assertThatThrownBy(() -> observedAgent(fast, Duration.ofSeconds(4)).chatStream(
                     new FocusBuddyChatRequest("idle"), mock(FocusBuddyAgent.StreamEvents.class)))
                     .isInstanceOfSatisfying(FocusBuddyAgentException.class, failure ->
@@ -332,7 +334,7 @@ class FocusBuddyAgentConfigurationTest {
         var existing = ioThreads();
         providerReply = exchange -> jsonReply(exchange, 200, "close-fixture", 6);
         java.util.Set<Long> started;
-        try (var owned = new QwenCallTransport(json)) {
+        try (var owned = new QwenCallTransport(json, LoopbackModelRateLimitFixture.allow())) {
             assertThat(observedAgent(owned, Duration.ofSeconds(4)).chat("close-check").reply()).isEqualTo("close-fixture");
             started = ioThreads();
             started.removeAll(existing);
@@ -534,6 +536,27 @@ class FocusBuddyAgentConfigurationTest {
         assertThat(requests).hasSize(1);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void generationLossAtNettyWriteNeverReachesProviderAndClosesApproval(boolean streaming) {
+        var settled = new CopyOnWriteArrayList<Permit.State>();
+        var acquisitionOnIo = new java.util.concurrent.atomic.AtomicBoolean();
+        try (var guarded = new QwenCallTransport(json, id -> {
+            acquisitionOnIo.set(reactor.core.scheduler.Schedulers.isInNonBlockingThread());
+            return new Permit(System.nanoTime() + Duration.ofSeconds(2).toNanos(), false, () -> false, settled::add);
+        })) {
+            var agent = observedAgent(guarded, Duration.ofSeconds(4));
+            assertThatThrownBy(() -> {
+                if (streaming) agent.chatStream(new FocusBuddyChatRequest("guard check"), mock(FocusBuddyAgent.StreamEvents.class));
+                else agent.chat("guard check");
+            }).isInstanceOfSatisfying(FocusBuddyAgentException.class, failure ->
+                    assertThat(failure.reason()).isEqualTo(FocusBuddyAgentException.Reason.GLOBAL_LIMITER_UNAVAILABLE));
+        }
+        assertThat(acquisitionOnIo).isFalse();
+        assertThat(requests).isEmpty();
+        assertThat(settled).containsExactly(Permit.State.APPROVED_UNSENT);
+    }
+
     @Test
     void ordinaryProfilesDoNotCreateAnAgentOrItsWorkers() {
         new ApplicationContextRunner().withUserConfiguration(FocusBuddyAgentConfiguration.class)
@@ -546,6 +569,9 @@ class FocusBuddyAgentConfigurationTest {
         var legacyModel = mock(ChatModel.class);
         var legacyTools = new ToolCallback[]{callback("terminal_operation", "unused")};
         new ApplicationContextRunner().withUserConfiguration(FocusBuddyAgentConfiguration.class)
+                .withUserConfiguration(com.sharkat.aiagent.focusbuddy.redis.RedisRateLimitConfiguration.class)
+                .withInitializer(ctx -> ctx.getBeanFactory().setConversionService(
+                        org.springframework.boot.convert.ApplicationConversionService.getSharedInstance()))
                 .withPropertyValues("spring.profiles.active=focusbuddy-dev")
                 .withBean(DashScopeConnectionProperties.class, this::connection)
                 .withBean(DashScopeChatProperties.class, () -> chat(false))

@@ -1,6 +1,7 @@
 package com.sharkat.aiagent.focusbuddy.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.redis.GlobalModelRateLimiter.Denied;
 import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestion;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionRequest;
@@ -117,6 +118,12 @@ public final class TaskSuggestionService {
             throw new TaskSuggestionException(MODEL_UNAVAILABLE);
         } catch (ExecutionException failure) {
             if (failure.getCause() instanceof ClaimFailed failed) throw (RuntimeException) failed.getCause();
+            var denied = Denied.find(failure);
+            if (denied != null) {
+                outcome = denied.reason().name();
+                call.failed(ModelCallLog.classify(denied), denied);
+                throw new TaskSuggestionException(TaskSuggestionException.Reason.valueOf(outcome));
+            }
             if (failure.getCause() instanceof TaskSuggestionException modelFailure) {
                 outcome = modelFailure.reason().name();
                 if (modelFailure.reason() == INVALID_MODEL_OUTPUT)

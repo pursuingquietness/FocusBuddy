@@ -5,6 +5,7 @@ import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeConnectionPropertie
 import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.support.LoopbackModelRateLimitFixture;
 import com.sharkat.aiagent.focusbuddy.service.TaskSuggestionConfiguration;
 import com.sharkat.aiagent.focusbuddy.service.TaskSuggestionService;
 import com.sharkat.aiagent.focusbuddy.model.AppUser;
@@ -29,7 +30,7 @@ import static org.assertj.core.api.Assertions.*;
 @ExtendWith(OutputCaptureExtension.class)
 class QwenTaskSuggestionModelTest {
     private final ObjectMapper json = new ObjectMapper();
-    private final QwenCallTransport transport = new QwenCallTransport(json);
+    private final QwenCallTransport transport = new QwenCallTransport(json, LoopbackModelRateLimitFixture.allow());
     private final List<JsonNode> requests = new CopyOnWriteArrayList<>();
     private final List<String> paths = new CopyOnWriteArrayList<>();
     private HttpServer server;

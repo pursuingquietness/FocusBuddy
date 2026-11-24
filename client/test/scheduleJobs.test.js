@@ -76,3 +76,33 @@ test('polling is bounded and cancellation leaves no in-flight timer', async () =
   await assert.rejects(pending, { name: 'AbortError' })
   assert.equal(polls, 2)
 })
+
+for (const [code, status] of [
+  ['GLOBAL_RATE_LIMITED', 429], ['GLOBAL_LIMITER_UNAVAILABLE', 503], ['GLOBAL_PERMIT_EXPIRED', 503]
+]) {
+  test(`${code} clears the schedule UUID for both direct and polled failures`, async () => {
+    const ids = []
+    let sequence = 0
+    const jobs = createScheduleJobs({
+      submitScheduleGeneration: async (_, __, id) => {
+        ids.push(id)
+        if (ids.length === 1) throw failed(status, code)
+        if (ids.length === 2) return { status: 202, data: { requestId: id, jobId: 'job', status: 'RUNNING' } }
+        return { status: 200, data: { requestId: id, jobId: 'job', status: 'SUCCEEDED',
+          result: { date, version: 3, fallbackReason: code } } }
+      },
+      getScheduleGeneration: async id => ({ requestId: id, jobId: 'job', status: 'FAILED', errorCode: code })
+    }, { requestKey: () => String(++sequence), pollInterval: 0 })
+    const { signal } = new AbortController()
+    await assert.rejects(jobs.run(date, input, { signal }), { message: code })
+    assert.equal(jobs.pending(date), false)
+    assert.equal(await jobs.run(date, input, { signal, retry: true }), null)
+    await assert.rejects(jobs.run(date, input, { signal }), error =>
+      error.response.status === status && error.response.data.code === code && !!error.response.data.message)
+    assert.equal(jobs.pending(date), false)
+    const result = await jobs.run(date, input, { signal })
+    assert.equal(result.version, 3)
+    assert.ok(result.fallback)
+    assert.deepEqual(ids, ['1', '2', '3'])
+  })
+}

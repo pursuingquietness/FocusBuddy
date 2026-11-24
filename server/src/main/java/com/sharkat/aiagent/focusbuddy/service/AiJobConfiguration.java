@@ -48,15 +48,6 @@ public class AiJobConfiguration {
     }
 
     @Bean
-    RedisMasterClock redisMasterClock(
-            @Value("${focusbuddy.ai.user-rate-limit.max-clock-skew:5s}") Duration maxClockSkew,
-            @Value("${spring.data.redis.timeout:1s}") Duration commandTimeout) {
-        Duration maxSampleRtt = commandTimeout.compareTo(Duration.ofSeconds(2)) > 0
-                ? commandTimeout : Duration.ofSeconds(2);
-        return new RedisMasterClock(maxClockSkew, maxSampleRtt);
-    }
-
-    @Bean
     RedisUserJobRateLimiter userJobRateLimiter(
             ObjectProvider<RedisConnectionFactory> factory,
             RedisMasterClock clock,

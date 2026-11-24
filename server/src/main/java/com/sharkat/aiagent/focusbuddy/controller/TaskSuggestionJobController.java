@@ -89,6 +89,9 @@ public class TaskSuggestionJobController {
 
     private static ResponseEntity<ApiError> jobError(ErrorCode code) {
         return switch (code) {
+            case GLOBAL_RATE_LIMITED -> error(HttpStatus.TOO_MANY_REQUESTS, code.name(), "AI 请求较多，请稍后再试。");
+            case GLOBAL_LIMITER_UNAVAILABLE, GLOBAL_PERMIT_EXPIRED ->
+                    error(HttpStatus.SERVICE_UNAVAILABLE, code.name(), "本次 AI 请求未发出，请稍后再试。");
             case USER_RATE_LIMITED ->
                     error(HttpStatus.TOO_MANY_REQUESTS, code.name(), "每分钟最多发起 5 次新的 AI 生成，请稍后再试，也可以先手动填写任务。");
             case ADMISSION_DENIED -> error(HttpStatus.FORBIDDEN, code.name(), "生成作业未获准执行。");

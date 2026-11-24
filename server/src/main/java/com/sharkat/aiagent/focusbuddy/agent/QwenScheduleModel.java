@@ -4,6 +4,7 @@ import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeChatProperties;
 import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeConnectionProperties;
 import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.redis.GlobalModelRateLimiter.Denied;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog.ProviderOutcome;
 import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.DispatchPermit;
@@ -134,7 +135,9 @@ public class QwenScheduleModel {
             call.failed(ModelCallLog.Failure.BUSINESS_DEADLINE, failure);
         } catch (ExecutionException failure) {
             if (failure.getCause() instanceof DispatchFailed dispatch) throw (RuntimeException) dispatch.getCause();
-            status = ModelCallLog.isTimeout(failure) ? Status.MODEL_TIMEOUT : Status.MODEL_REQUEST_FAILED;
+            var denied = Denied.find(failure);
+            status = denied != null ? Status.valueOf(denied.reason().name())
+                    : ModelCallLog.isTimeout(failure) ? Status.MODEL_TIMEOUT : Status.MODEL_REQUEST_FAILED;
             call.failed(ModelCallLog.classify(failure), failure.getCause());
         } finally {
             call.abort();
@@ -147,6 +150,7 @@ public class QwenScheduleModel {
 
     public enum Status {
         AI_DISABLED, API_KEY_MISSING, MODEL_BUSY, MODEL_TIMEOUT, MODEL_INTERRUPTED, MODEL_REQUEST_FAILED,
+        GLOBAL_RATE_LIMITED, GLOBAL_LIMITER_UNAVAILABLE, GLOBAL_PERMIT_EXPIRED,
         MODEL_RESPONSE_INVALID, RESPONSE_RECEIVED
     }
 

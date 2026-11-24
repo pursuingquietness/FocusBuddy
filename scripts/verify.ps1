@@ -82,6 +82,7 @@ $groups = @{
         'com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgentConfigurationTest'
         'com.sharkat.aiagent.focusbuddy.controller.FocusBuddyChatControllerTest'
         'com.sharkat.aiagent.focusbuddy.redis.RedisUserJobRateLimiterTest'
+        'com.sharkat.aiagent.focusbuddy.redis.RedisGlobalModelRateLimiterTest'
         'com.sharkat.aiagent.focusbuddy.service.AiJobUsageServiceTest'
         'com.sharkat.aiagent.focusbuddy.eval.FocusBuddyEvalTest'
     )

@@ -3,6 +3,8 @@ package com.sharkat.aiagent.focusbuddy.agent;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.redis.GlobalModelRateLimiter;
+import com.sharkat.aiagent.focusbuddy.redis.GlobalModelRateLimiter.Permit;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
@@ -24,6 +26,7 @@ import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.resources.ConnectionProvider;
 import reactor.netty.resources.LoopResources;
@@ -33,6 +36,8 @@ import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -40,6 +45,7 @@ import java.util.function.Supplier;
 /** Private transport for the three FocusBuddy Qwen entry points. */
 public final class QwenCallTransport implements AutoCloseable {
     private static final ThreadLocal<ModelCallLog> SYNC_CALL = new ThreadLocal<>();
+    private final ThreadLocal<Dispatch> syncDispatch = new ThreadLocal<>();
     private static final Duration SHUTDOWN = Duration.ofSeconds(5);
     private final ConnectionProvider pool = ConnectionProvider.builder("focusbuddy-qwen")
             .maxConnections(4)
@@ -52,13 +58,15 @@ public final class QwenCallTransport implements AutoCloseable {
     private final HttpClient sync;
     private final HttpClient stream;
     private final ObjectMapper json;
+    private final GlobalModelRateLimiter limiter;
 
-    public QwenCallTransport(ObjectMapper json) {
-        this(json, Duration.ofSeconds(5), Duration.ofSeconds(20));
+    public QwenCallTransport(ObjectMapper json, GlobalModelRateLimiter limiter) {
+        this(json, limiter, Duration.ofSeconds(5), Duration.ofSeconds(20));
     }
 
-    QwenCallTransport(ObjectMapper json, Duration connectTimeout, Duration readIdleTimeout) {
+    QwenCallTransport(ObjectMapper json, GlobalModelRateLimiter limiter, Duration connectTimeout, Duration readIdleTimeout) {
         this.json = json;
+        this.limiter = Objects.requireNonNull(limiter);
         sync = configure(HttpClient.create(pool), connectTimeout, readIdleTimeout);
         stream = configure(HttpClient.newConnection(), connectTimeout, readIdleTimeout);
     }
@@ -83,18 +91,27 @@ public final class QwenCallTransport implements AutoCloseable {
     }
 
     RestClient.Builder restClient() {
-        return RestClient.builder().requestFactory((uri, method) -> {
-            // Resolve on the caller thread. The transport callbacks capture the exchange explicitly.
-            HttpClient bound = observe(sync, SYNC_CALL.get());
-            return new ReactorClientHttpRequestFactory(bound).createRequest(uri, method);
-        });
+        return RestClient.builder()
+                .requestInterceptor((request, body, execution) -> {
+                    try (var dispatch = acquire(SYNC_CALL.get())) {
+                        syncDispatch.set(dispatch);
+                        return execution.execute(request, body);
+                    } finally {
+                        syncDispatch.remove();
+                    }
+                })
+                .requestFactory((uri, method) ->
+                        new ReactorClientHttpRequestFactory(bind(sync, syncDispatch.get())).createRequest(uri, method));
     }
 
     WebClient.Builder webClient() {
         return WebClient.builder()
                 .clientConnector((method, uri, request) -> Mono.deferContextual(context ->
-                        new ReactorClientHttpConnector(observe(stream, context.getOrDefault(ModelCallLog.class, null)))
-                                .connect(method, uri, request)))
+                        Mono.using(() -> acquire(context.getOrDefault(ModelCallLog.class, null)),
+                                        dispatch -> new ReactorClientHttpConnector(bind(stream, dispatch))
+                                                .connect(method, uri, request),
+                                        Dispatch::close)
+                                .subscribeOn(Schedulers.boundedElastic())))
                 .codecs(codecs -> codecs.customCodecs().registerWithDefaultConfig(new ObservedEvents(json)))
                 .filter((request, next) -> next.exchange(request).flatMap(response -> {
                     if (!response.statusCode().isError()) return Mono.just(response);
@@ -119,32 +136,49 @@ public final class QwenCallTransport implements AutoCloseable {
         };
     }
 
-    private static HttpClient observe(HttpClient client, ModelCallLog call) {
-        if (call == null) return client;
-        int logicalAttempt = call.beginLogicalAttempt();
+    private Dispatch acquire(ModelCallLog call) {
+        UUID attemptId = UUID.randomUUID();
+        int logicalAttempt = call == null ? 0 : call.beginLogicalAttempt(attemptId);
+        return new Dispatch(call, logicalAttempt, attemptId, limiter.acquire(attemptId));
+    }
+
+    private static HttpClient bind(HttpClient client, Dispatch dispatch) {
+        ModelCallLog call = dispatch.call();
         var active = new AtomicReference<ModelCallLog.HttpAttempt>();
-        return client.doOnRequest((request, connection) -> {
-            var attempt = call.beginHttpAttempt(logicalAttempt, connection);
+        var bound = client.doOnRequest((request, connection) -> {
+            var attempt = call == null ? null : call.beginHttpAttempt(dispatch.logicalAttempt(), dispatch.attemptId(), connection);
             active.set(attempt);
             connection.addHandlerLast("focusbuddy-qwen-write", new ChannelOutboundHandlerAdapter() {
                 @Override
                 public void write(ChannelHandlerContext context, Object message, ChannelPromise promise) {
                     if (message instanceof HttpRequest) {
                         context.pipeline().remove(this);
-                        if (!attempt.startWriting()) {
+                        try {
+                            if (attempt == null) dispatch.permit().startSending();
+                            else if (!attempt.startWriting(dispatch.permit())) throw new CancellationException();
+                        } catch (RuntimeException rejected) {
+                            dispatch.close();
                             ReferenceCountUtil.release(message);
-                            promise.tryFailure(new CancellationException());
+                            promise.tryFailure(rejected);
+                            context.close();
                             return;
                         }
                     }
                     context.write(message, promise);
                 }
             });
-        }).doAfterRequest((request, connection) -> active.get().sent())
+        });
+        if (call == null) return bound;
+        return bound.doAfterRequest((request, connection) -> active.get().sent())
                 .doOnResponse((response, connection) -> active.get().response(response.status().code()))
                 .doAfterResponseSuccess((response, connection) -> active.get().responseFinished())
                 .doOnError((request, failure) -> markAttemptFailed(active.get()),
                         (response, failure) -> markAttemptFailed(active.get()));
+    }
+
+    private record Dispatch(ModelCallLog call, int logicalAttempt, UUID attemptId, Permit permit) implements AutoCloseable {
+        @Override
+        public void close() { permit.close(); }
     }
 
     private static void markAttemptFailed(ModelCallLog.HttpAttempt attempt) {

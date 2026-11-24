@@ -74,7 +74,7 @@ $env:DOCKER_HOST = docker context inspect desktop-linux --format '{{.Endpoints.d
 
 ### 隔离微任务生成作业
 
-作业专项在独立 PostgreSQL 16 上应用 V001–V013，现有 Compose 初始化仍到 V008。应用启动不执行迁移。手动验证时仅在确认归属的隔离测试库用 `psql -X -v ON_ERROR_STOP=1 -f` 按顺序执行 SQL。
+作业专项在独立 PostgreSQL 16 上应用 V001–V014，现有 Compose 初始化仍到 V008。应用启动不执行迁移。手动验证时仅在确认归属的隔离测试库用 `psql -X -v ON_ERROR_STOP=1 -f` 按顺序执行 SQL。
 
 后端开关 `focusbuddy.ai.task-suggestion-jobs.enabled` 默认关闭。隔离启动使用 `local`、`server.address=127.0.0.1`、`server.forward-headers-strategy=none`。设置 `spring.ai.dashscope.chat.base-url=http://127.0.0.1:<port>` 指向本地 HTTP 替身，并将 `spring.ai.dashscope.chat.api-key` 和 `spring.ai.dashscope.api-key` 均设为测试占位符 `focusbuddy-r2a-local-fixture`。HTTP 接口使用正常登录和 CSRF。Vite dev 通过原有 `/api` 代理访问，在启用后端后设置 `VITE_FOCUSBUDDY_TASK_SUGGESTION_JOBS_ENABLED=true`。使用正式环境和固定开发身份时均不注册新路由。
 
@@ -108,7 +108,13 @@ R2-B 在隔离入口接收可选的 JSON 布尔值 `forceNew`。同用户的普�
 
 Token 统计与断网估算（V013：`ai_job_usage_round` 与 `ai_job_usage_summary`）仅用于观测，不影响请求放行或业务事务提交。默认按该用户同操作最近 `30` 天（`focusbuddy.ai.usage.sample-window-days`）内最多 `20` 条（`focusbuddy.ai.usage.sample-limit`）完整实际用量作业计算均值；仅在已发送或结果未知且因断网/超时缺用量时对单作业估算一次（`max(0, 历史均值 - 本作业已知总量)`），无真实历史则保留 `UNKNOWN`，确认未发送记 `NOT_SENT`，估算值与残缺中断作业不参与后续均值，迟到真实用量可按作业幂等替换对应估算。
 
-真实 PostgreSQL 和 Redis 专项复用上面的 Docker 上下文与 Maven profile。把测试类参数替换为 `"-Dtest=TokenUsagePostgresIT,UserJobRateLimitIT,ScheduleGenerationJobIT,TaskSuggestionJobCoordinationIT,TaskSuggestionJobPostgresIT,RedisInfrastructureIT"`，保留 Windows 的 `"-Dapi.version=1.44"`。测试启动两个本地应用和可单独终止的测试执行进程，使用回环 HTTP 替身，并逐类检查本轮 Surefire XML。
+### 全局 Qwen 发送限流（R3-B1）
+
+Agent 同步与流式、微任务拆分、普通日程和 AI 反馈补排的每次 Qwen HTTP 尝试在发送前申请全局额度。默认每 `60s` 最多 `30` 次，批准后必须在 `2s` 内开始发送。各实例须使用同一 Redis 和 `focusbuddy.ai.global-rate-limit.redis-scope`（默认沿用单用户限流范围）。窗口与上限通过同前缀下的 `window`、`send-window`、`limit` 配置。Redis 关闭或不可用时拒发。Redis 重启会开启新的限流窗口。
+
+Agent 和微任务拆分的超限返回 `429 GLOBAL_RATE_LIMITED`，限流器不可用或发送许可过期返回 `503 GLOBAL_LIMITER_UNAVAILABLE` 或 `503 GLOBAL_PERMIT_EXPIRED`。流式 Agent 在 `app_error` 中返回错误码。微任务作业记录 `FAILED` 与未发送观测。日程作业经业务复验后可保存 `RULES` 草稿，并记录 `fallbackReason` 和 `NOT_SENT`。全局拒发保留已受理作业占用的用户层额度。公网付费升级仍处于关闭状态。
+
+真实 PostgreSQL 和 Redis 专项复用上面的 Docker 上下文与 Maven profile。把测试类参数替换为 `"-Dtest=GlobalModelRateLimitIT,TokenUsagePostgresIT,UserJobRateLimitIT,ScheduleGenerationJobIT,TaskSuggestionJobCoordinationIT,TaskSuggestionJobPostgresIT,RedisInfrastructureIT"`，保留 Windows 的 `"-Dapi.version=1.44"`。测试启动两个本地应用和可单独终止的测试执行进程，使用回环 HTTP 替身，并逐类检查本轮 Surefire XML。
 
 在根目录运行 [JAR 私密资源检查](../../scripts/CheckReleaseJar.java) 时，传入 server/target/ 下的 JAR 路径。后端镜像从仓库根目录构建，以便包含项目级 JAR 检查脚本。
 

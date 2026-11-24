@@ -41,6 +41,9 @@ public class FocusBuddyChatExceptionHandler {
     @ExceptionHandler(FocusBuddyAgentException.class)
     ResponseEntity<ApiError> agentFailure(FocusBuddyAgentException failure) {
         return switch (failure.reason()) {
+            case GLOBAL_RATE_LIMITED -> error(HttpStatus.TOO_MANY_REQUESTS, failure.reason().name(), "AI 请求较多，请稍后再试。");
+            case GLOBAL_LIMITER_UNAVAILABLE, GLOBAL_PERMIT_EXPIRED ->
+                    error(HttpStatus.SERVICE_UNAVAILABLE, failure.reason().name(), "本次 AI 请求未发出，请稍后再试。");
             case MODEL_TIMEOUT -> error(HttpStatus.GATEWAY_TIMEOUT, "MODEL_TIMEOUT", "模型等待超时，仍可使用手动业务接口。");
             case MODEL_BUSY -> error(HttpStatus.SERVICE_UNAVAILABLE, "MODEL_BUSY", "对话服务繁忙，请稍后重试。");
             case EVIDENCE_UNAVAILABLE -> error(HttpStatus.SERVICE_UNAVAILABLE, "EVIDENCE_UNAVAILABLE", "历史依据暂时无法复验，请稍后重试。");

@@ -39,6 +39,9 @@ public class TaskSuggestionExceptionHandler {
     @ExceptionHandler(TaskSuggestionException.class)
     public ResponseEntity<ApiError> modelFailure(TaskSuggestionException failure) {
         return switch (failure.reason()) {
+            case GLOBAL_RATE_LIMITED -> error(HttpStatus.TOO_MANY_REQUESTS, failure.reason().name(), "AI 请求较多，请稍后再试。");
+            case GLOBAL_LIMITER_UNAVAILABLE, GLOBAL_PERMIT_EXPIRED ->
+                    error(HttpStatus.SERVICE_UNAVAILABLE, failure.reason().name(), "本次 AI 请求未发出，请稍后再试。");
             case INVALID_MODEL_OUTPUT -> error(HttpStatus.BAD_GATEWAY, "INVALID_MODEL_OUTPUT", "模型建议格式不合要求，请手动填写或重新尝试。");
             case MODEL_UNAVAILABLE -> error(HttpStatus.BAD_GATEWAY, "MODEL_UNAVAILABLE", "模型服务暂时不可用，仍可手动保存任务。");
             case MODEL_TIMEOUT -> error(HttpStatus.GATEWAY_TIMEOUT, "MODEL_TIMEOUT", "模型等待超时，仍可手动保存任务。");

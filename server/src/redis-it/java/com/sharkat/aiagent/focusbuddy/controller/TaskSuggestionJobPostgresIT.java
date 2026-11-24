@@ -10,6 +10,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.*;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import com.sharkat.aiagent.focusbuddy.support.LoopbackModelRateLimitFixture;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -110,6 +111,7 @@ class TaskSuggestionJobPostgresIT {
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V011__schedule_generation_jobs.sql")).execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V012__ai_job_user_admission.sql")).execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V013__ai_job_token_usage.sql")).execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V014__ai_job_global_rate_limit.sql")).execute(dataSource);
         assertThat(jdbc.queryForObject("SELECT display_name FROM focusbuddy.app_user WHERE id = ?", String.class, oldUser))
                 .isEqualTo("Preexisting user");
 
@@ -433,7 +435,7 @@ class TaskSuggestionJobPostgresIT {
     }
 
     private static ConfigurableApplicationContext startApplication(String profiles, int qwenPort, boolean enabled) {
-        return new SpringApplicationBuilder(FocusBuddyApplication.class, AdmissionFixture.class).run(
+        return new SpringApplicationBuilder(FocusBuddyApplication.class, AdmissionFixture.class, LoopbackModelRateLimitFixture.class).run(
                 "--spring.config.location=classpath:/application.yml",
                 "--spring.profiles.active=" + profiles, "--server.port=0",
                 "--server.address=127.0.0.1", "--server.forward-headers-strategy=none",

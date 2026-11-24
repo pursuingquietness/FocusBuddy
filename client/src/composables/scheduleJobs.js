@@ -1,3 +1,5 @@
+import { modelRateLimitMessage } from '../api/modelRateLimit.js'
+
 const pendingStatus = status => status === 'PENDING' || status === 'RUNNING'
 const terminalCodes = new Set(['USER_RATE_LIMITED', 'ADMISSION_DENIED', 'ADMISSION_UNAVAILABLE', 'ADMISSION_EXPIRED', 'MODEL_BUSY',
   'PROVIDER_OUTCOME_UNKNOWN', 'MODEL_NOT_SENT', 'MODEL_TIMEOUT', 'MODEL_UNAVAILABLE', 'INVALID_MODEL_OUTPUT'])
@@ -15,8 +17,9 @@ function wait(milliseconds, signal) {
 }
 
 function failure(code) {
-  const status = code === 'SCHEDULE_CONFLICT' ? 409 : code === 'USER_RATE_LIMITED' ? 429 : 503
-  return Object.assign(new Error(code), { response: { status, data: { code } } })
+  const rateLimited = code === 'USER_RATE_LIMITED' || code === 'GLOBAL_RATE_LIMITED'
+  const status = code === 'SCHEDULE_CONFLICT' ? 409 : rateLimited ? 429 : 503
+  return Object.assign(new Error(code), { response: { status, data: { code, message: modelRateLimitMessage(code) } } })
 }
 
 export function createScheduleJobs(api, { requestKey = () => crypto.randomUUID(), pollInterval = 1500, pollLimit = 15 } = {}) {
@@ -38,7 +41,8 @@ export function createScheduleJobs(api, { requestKey = () => crypto.randomUUID()
         if (job?.requestId !== snapshot.id || typeof job.jobId !== 'string' || job.jobId !== first.jobId) throw failure('INVALID_RESPONSE')
         if (job.status === 'SUCCEEDED' && job.result?.date === date && Number.isSafeInteger(job.result.version)) {
           pending = null
-          return { version: job.result.version }
+          const fallback = modelRateLimitMessage(job.result.fallbackReason)
+          return { version: job.result.version, ...(fallback ? { fallback } : {}) }
         }
         if (job.status === 'FAILED' || job.status === 'REJECTED') {
           pending = null
@@ -53,7 +57,7 @@ export function createScheduleJobs(api, { requestKey = () => crypto.randomUUID()
     } catch (error) {
       const status = error.response?.status
       if (pending === snapshot && ((status >= 400 && status < 500 && status !== 408) ||
-          terminalCodes.has(error.response?.data?.code))) pending = null
+          terminalCodes.has(error.response?.data?.code) || modelRateLimitMessage(error.response?.data?.code))) pending = null
       throw error
     }
   }

@@ -3,6 +3,7 @@ package com.sharkat.aiagent.focusbuddy.agent;
 import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeChatProperties;
 import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeConnectionProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.support.LoopbackModelRateLimitFixture;
 import com.sharkat.aiagent.focusbuddy.model.AppUser;
 import com.sharkat.aiagent.focusbuddy.model.UserStatus;
 import com.sharkat.aiagent.focusbuddy.service.TaskSuggestionConfiguration;
@@ -35,7 +36,7 @@ import static org.mockito.Mockito.*;
 @ExtendWith(OutputCaptureExtension.class)
 class QwenScheduleModelTest {
     private final ChatModel chat = mock(ChatModel.class);
-    private final QwenCallTransport transport = new QwenCallTransport(new ObjectMapper());
+    private final QwenCallTransport transport = new QwenCallTransport(new ObjectMapper(), LoopbackModelRateLimitFixture.allow());
     private final ExecutorService workers = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
             new SynchronousQueue<>(), new ThreadPoolExecutor.AbortPolicy());
 

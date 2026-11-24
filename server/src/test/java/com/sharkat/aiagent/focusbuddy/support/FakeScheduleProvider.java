@@ -46,7 +46,7 @@ public final class FakeScheduleProvider implements AutoCloseable {
         chat.setBaseUrl(baseUrl);
         chat.setOptions(DashScopeChatOptions.builder().withModel("schedule-fixture")
                 .withMultiModel(false).withEnableThinking(false).build());
-        transport = new QwenCallTransport(json);
+        transport = new QwenCallTransport(json, LoopbackModelRateLimitFixture.allow());
         model = new QwenScheduleModel(connection, chat, modelWorker, true, transport);
         server.start();
     }

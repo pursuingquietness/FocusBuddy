@@ -123,7 +123,8 @@ class TaskSuggestionControllerTest {
             int expected = switch (reason) {
                 case INVALID_MODEL_OUTPUT, MODEL_UNAVAILABLE -> 502;
                 case MODEL_TIMEOUT -> 504;
-                case MODEL_BUSY -> 503;
+                case GLOBAL_RATE_LIMITED -> 429;
+                case MODEL_BUSY, GLOBAL_LIMITER_UNAVAILABLE, GLOBAL_PERMIT_EXPIRED -> 503;
             };
             runner(true, active, input -> { throw new TaskSuggestionException(reason); }).run(context -> {
                 var result = MockMvcBuilders.webAppContextSetup(context).build().perform(request("{\"description\":\"task\"}"))

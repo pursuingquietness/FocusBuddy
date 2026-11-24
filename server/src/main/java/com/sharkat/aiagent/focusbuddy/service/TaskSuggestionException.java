@@ -4,7 +4,10 @@ import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog.ProviderOutcome;
 
 /** Stable failure category, deliberately without upstream messages or model content. */
 public final class TaskSuggestionException extends RuntimeException {
-    public enum Reason { INVALID_MODEL_OUTPUT, MODEL_TIMEOUT, MODEL_UNAVAILABLE, MODEL_BUSY }
+    public enum Reason {
+        INVALID_MODEL_OUTPUT, MODEL_TIMEOUT, MODEL_UNAVAILABLE, MODEL_BUSY,
+        GLOBAL_RATE_LIMITED, GLOBAL_LIMITER_UNAVAILABLE, GLOBAL_PERMIT_EXPIRED
+    }
     private final Reason reason;
     private final ProviderOutcome providerOutcome;
 

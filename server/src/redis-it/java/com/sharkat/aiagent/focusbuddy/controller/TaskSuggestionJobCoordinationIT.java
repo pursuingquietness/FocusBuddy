@@ -16,6 +16,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import com.sharkat.aiagent.focusbuddy.support.LoopbackModelRateLimitFixture;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -157,6 +158,8 @@ public class TaskSuggestionJobCoordinationIT {
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V012__ai_job_user_admission.sql"))
                 .execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V013__ai_job_token_usage.sql"))
+                .execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V014__ai_job_global_rate_limit.sql"))
                 .execute(dataSource);
         assertThat(jdbc.queryForObject("SELECT status FROM focusbuddy.ai_job WHERE id = ?", String.class, v010Job))
                 .isEqualTo("SUCCEEDED");
@@ -600,8 +603,8 @@ public class TaskSuggestionJobCoordinationIT {
     }
 
     private static SpringApplicationBuilder builder(boolean fixture) {
-        return fixture ? new SpringApplicationBuilder(FocusBuddyApplication.class, GateConfiguration.class, CoordinationAdmissionFixture.class)
-                : new SpringApplicationBuilder(FocusBuddyApplication.class, CoordinationAdmissionFixture.class);
+        return fixture ? new SpringApplicationBuilder(FocusBuddyApplication.class, GateConfiguration.class, CoordinationAdmissionFixture.class, LoopbackModelRateLimitFixture.class)
+                : new SpringApplicationBuilder(FocusBuddyApplication.class, CoordinationAdmissionFixture.class, LoopbackModelRateLimitFixture.class);
     }
 
     private static List<String> options(String model) {

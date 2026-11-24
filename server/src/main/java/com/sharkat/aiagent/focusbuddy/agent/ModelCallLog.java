@@ -1,6 +1,8 @@
 package com.sharkat.aiagent.focusbuddy.agent;
 
 import com.alibaba.cloud.ai.dashscope.api.DashScopeApi;
+import com.sharkat.aiagent.focusbuddy.redis.GlobalModelRateLimiter.Denied;
+import com.sharkat.aiagent.focusbuddy.redis.GlobalModelRateLimiter.Permit;
 import io.netty.channel.ConnectTimeoutException;
 import io.netty.handler.timeout.ReadTimeoutException;
 import org.slf4j.Logger;
@@ -34,6 +36,7 @@ public final class ModelCallLog {
     private Long firstProviderFrame;
     private Long firstVisibleToken;
     private int logicalAttempts;
+    private UUID latestAttemptId;
     private boolean sealed;
     private boolean finished;
     private Long sendBeforeNanos;
@@ -71,7 +74,7 @@ public final class ModelCallLog {
     public enum Failure {
         NONE, WORKER_REJECTED, BUSINESS_DEADLINE, CANCELLED, CONNECT_TIMEOUT, CONNECT_FAILED,
         READ_IDLE_TIMEOUT, TRANSPORT_TIMEOUT, HTTP_RATE_LIMITED, HTTP_ERROR, UPSTREAM_DISCONNECT, MODEL_FAILED,
-        INVALID_RESPONSE
+        INVALID_RESPONSE, GLOBAL_RATE_LIMITED, GLOBAL_LIMITER_UNAVAILABLE, GLOBAL_PERMIT_EXPIRED
     }
 
     private ModelCallLog(EntryPoint entryPoint, String traceId, int round, Mode mode) {
@@ -131,15 +134,16 @@ public final class ModelCallLog {
         if (connection != null) connection.dispose();
     }
 
-    synchronized int beginLogicalAttempt() {
+    synchronized int beginLogicalAttempt(UUID attemptId) {
         if (sealed) throw new java.util.concurrent.CancellationException();
+        latestAttemptId = attemptId;
         return ++logicalAttempts;
     }
 
-    synchronized HttpAttempt beginHttpAttempt(int logicalAttempt, Connection connection) {
+    synchronized HttpAttempt beginHttpAttempt(int logicalAttempt, UUID attemptId, Connection connection) {
         if (sealed) throw new java.util.concurrent.CancellationException();
         if (mode == Mode.STREAM) streamConnection = connection;
-        var attempt = new HttpAttempt(logicalAttempt, attempts.size() + 1);
+        var attempt = new HttpAttempt(logicalAttempt, attempts.size() + 1, attemptId);
         attempts.add(attempt);
         return attempt;
     }
@@ -212,16 +216,16 @@ public final class ModelCallLog {
         finalFailure = resolved;
         for (var attempt : attempts) {
             logger.info("event=focusbuddy_qwen_http_attempt entryPoint={} requestId={} round={} mode={} logicalAttempt={} "
-                            + "httpAttempt={} transportAttempt={} sendStage={} providerOutcome={} httpStatus={} elapsedMs={}",
+                            + "httpAttempt={} transportAttempt={} sendStage={} providerOutcome={} httpStatus={} elapsedMs={} attemptId={}",
                     entryPoint.label, traceId, round, mode, attempt.logical, attempt.number, attempt.transport,
                     attempt.stage(), attempt.outcome().label, available(attempt.httpStatus),
-                    since(attempt.prepared, attempt.ended == null ? System.nanoTime() : attempt.ended));
+                    since(attempt.prepared, attempt.ended == null ? System.nanoTime() : attempt.ended), attempt.id);
         }
         logger.info("event=focusbuddy_model_call entryPoint={} requestId={} round={} model={} status={} elapsedMs={} "
                         + "finishReason={} outputChars={} toolCalls={} promptTokens={} completionTokens={} totalTokens={} "
                         + "modelCallStarted={} responseComplete={} exceptionType={} mode={} submitMs={} handoffMs={} "
                         + "logicalAttempts={} httpAttempts={} sentRequests={} sendStage={} providerOutcome={} "
-                        + "httpStatus={} failureCategory={} firstProviderFrameMs={} ttftMs={} usageStatus={}",
+                        + "httpStatus={} failureCategory={} firstProviderFrameMs={} ttftMs={} usageStatus={} latestAttemptId={}",
                 entryPoint.label, traceId, round, modelName(model), status, elapsedMs(start), finishReason,
                 available(outputChars), available(toolCalls), available(promptTokens), available(completionTokens),
                 available(totalTokens), started(), complete, exceptionType, mode, since(start, submitted),
@@ -229,7 +233,7 @@ public final class ModelCallLog {
                 last == null ? "NOT_SENT" : last.stage(), last == null ? ProviderOutcome.NOT_SENT.label : last.outcome().label,
                 available(last == null ? null : last.httpStatus), finalFailure, since(firstWrite, firstProviderFrame),
                 since(firstWrite, firstVisibleToken),
-                usageStatus());
+                usageStatus(), latestAttemptId == null ? UNAVAILABLE : latestAttemptId);
     }
 
     public synchronized CallSummary summary() {
@@ -273,6 +277,8 @@ public final class ModelCallLog {
     }
 
     public static Failure classify(Throwable failure) {
+        var denied = Denied.find(failure);
+        if (denied != null) return Failure.valueOf(denied.reason().name());
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof ConnectTimeoutException || cause instanceof java.net.http.HttpConnectTimeoutException)
                 return Failure.CONNECT_TIMEOUT;
@@ -295,6 +301,7 @@ public final class ModelCallLog {
         private final long prepared = System.nanoTime();
         private final int logical;
         private final int number;
+        private final UUID id;
         private final long transport;
         private Long writing;
         private boolean sent;
@@ -302,16 +309,18 @@ public final class ModelCallLog {
         private boolean responseFinished;
         private Long ended;
 
-        private HttpAttempt(int logical, int number) {
+        private HttpAttempt(int logical, int number, UUID id) {
             this.logical = logical;
             this.number = number;
+            this.id = id;
             this.transport = 1 + attempts.stream().filter(previous -> previous.logical == logical).count();
         }
 
-        boolean startWriting() {
+        boolean startWriting(Permit permit) {
             synchronized (ModelCallLog.this) {
                 long now = System.nanoTime();
                 if (sealed || (sendBeforeNanos != null && now - sendBeforeNanos >= 0)) return false;
+                permit.startSending();
                 writing = now;
                 return true;
             }

@@ -104,6 +104,40 @@ test('a confirmed failure or an expired result requires a new forced request', a
   }
 })
 
+for (const [code, status, hint] of [
+  ['GLOBAL_RATE_LIMITED', 429, /请求较多/],
+  ['GLOBAL_LIMITER_UNAVAILABLE', 503, /暂时无法受理/],
+  ['GLOBAL_PERMIT_EXPIRED', 503, /未能及时发出/]
+]) {
+  test(`${code} settles suggestion UUID and clears the provisional chat reply`, async () => {
+    const requests = []
+    const nextKey = '35235885-162c-4cdd-9a1a-e5d3867f3591'
+    const { workspace: w } = fixture({
+      submitSuggestionJob: async (_, id, { forceNew }) => {
+        requests.push([id, forceNew])
+        if (id === key) throw failed(status, code)
+        return { status: 200, data: candidate }
+      },
+      chatStream: async (_, { onEvent }) => {
+        onEvent({ type: 'delta', data: { text: 'Provisional' } })
+        throw Object.assign(new Error(code), { code })
+      }
+    }, new Map(), { suggestionJobs: true, streamChat: true, createRequestKey: () => requests.length ? nextKey : key })
+    await w.open()
+    w.state.description = 'A task to start'
+    await w.generate()
+    assert.equal(w.state.suggestionRequest, null)
+    assert.match(w.state.error, hint)
+    await w.generate({ retry: true })
+    assert.deepEqual(requests, [[key, false], [nextKey, true]])
+    await w.sendChat()
+    assert.equal(w.state.chatRetry, null)
+    assert.equal(w.state.chatPreview, null)
+    assert.match(w.state.error, hint)
+    w.dispose()
+  })
+}
+
 test('429 USER_RATE_LIMITED clears suggestion snapshot and next click uses a fresh UUID', async () => {
   const jobId = 'f07a7698-b485-4cc2-a259-9e1f23aa2bd3'
   for (const mode of ['direct', 'polled']) {
