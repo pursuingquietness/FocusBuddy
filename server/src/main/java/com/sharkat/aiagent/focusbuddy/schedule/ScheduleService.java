@@ -7,16 +7,28 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.sharkat.aiagent.focusbuddy.agent.QwenScheduleModel;
+import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog.ProviderOutcome;
+import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.ErrorCode;
+import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.Status;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
 import com.sharkat.aiagent.focusbuddy.model.FocusSession;
 import com.sharkat.aiagent.focusbuddy.model.NotStartedFeedbackEvidence;
 import com.sharkat.aiagent.focusbuddy.model.UserStatus;
 import com.sharkat.aiagent.focusbuddy.repository.*;
 import com.sharkat.aiagent.focusbuddy.service.BusinessDataException;
+import com.sharkat.aiagent.focusbuddy.service.AiJobConfiguration;
+import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator;
+import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.NotClaimed;
+import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.Registration;
+import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.Request;
+import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.Start;
 import com.sharkat.aiagent.focusbuddy.service.TaskHistoryService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Profile;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.dao.DataAccessException;
+import org.springframework.transaction.TransactionException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -24,6 +36,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.*;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +46,8 @@ import java.util.stream.Stream;
 import static com.sharkat.aiagent.focusbuddy.schedule.ScheduleData.*;
 import static com.sharkat.aiagent.focusbuddy.schedule.SchedulePlanner.*;
 import static com.sharkat.aiagent.focusbuddy.service.BusinessDataException.Reason.*;
+import static com.sharkat.aiagent.focusbuddy.repository.AiJobRepository.Operation.SCHEDULE_GENERATE;
+import static com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.sha256;
 
 @Service
 @Profile("focusbuddy | (focusbuddy-dev & !prod)")
@@ -50,13 +65,18 @@ public class ScheduleService {
     private final ObjectMapper json;
     private final Clock clock;
     private final TransactionTemplate tx;
+    private final TransactionTemplate jobTx;
+    private final ScheduleJobConfiguration.Settings jobSettings;
+    private final AiJobRepository jobs;
+    private final AiJobCoordinator coordinator;
     private final Map<String, ConcurrentGeneration> inFlight = new ConcurrentHashMap<>();
 
     public ScheduleService(CurrentUserProvider identity, AppUserRepository users, TaskRepository tasks,
                            FocusSessionRepository sessions, UserPreferenceRepository preferences,
                            ScheduleRepository schedules, TaskHistoryService history, QwenScheduleModel model,
                            ObjectMapper json, Clock clock,
-                           PlatformTransactionManager transactions) {
+                           PlatformTransactionManager transactions, ObjectProvider<ScheduleJobConfiguration.Settings> jobSettings,
+                           ObjectProvider<AiJobRepository> jobs, ObjectProvider<AiJobCoordinator> coordinator) {
         this.identity = identity;
         this.users = users;
         this.tasks = tasks;
@@ -68,11 +88,215 @@ public class ScheduleService {
         this.json = json;
         this.clock = clock;
         this.tx = new TransactionTemplate(transactions);
+        this.jobTx = AiJobConfiguration.transactions(transactions);
+        this.jobSettings = jobSettings.getIfAvailable();
+        this.jobs = jobs.getIfAvailable();
+        this.coordinator = coordinator.getIfAvailable();
     }
 
     public View get(LocalDate date, String zone) {
         return tx.execute(status -> view(snapshot(lockUser(), date, zone)));
     }
+
+    public boolean jobsEnabled() {
+        return jobSettings != null;
+    }
+
+    public ScheduleGenerationJob.Submission submitGeneration(LocalDate date, Change change, UUID requestId, boolean forceNew) {
+        if (!jobsEnabled() || change.action() != Action.GENERATE || change.version() == null) {
+            throw invalid("缺少日程生成操作或版本。");
+        }
+        Long feedback = feedbackId(change);
+        long userId = activeUser();
+        byte[] requestDigest = sha256(fingerprint(Arrays.asList("schedule-request:v2", date, change.zone(),
+                change.version(), change.basis(), feedback, Boolean.TRUE.equals(change.ai()), forceNew,
+                change.windows(), change.blocks())));
+        UUID hint = requestId == null ? null : coordinator.findHint(userId, requestId, null, false);
+        StartPlan start;
+        try {
+            start = jobTx.execute(status -> prepareSubmission(userId, date, change, requestId, feedback, forceNew, requestDigest, hint));
+        } catch (AiJobCoordinator.RequestKeyUnavailable unavailable) {
+            throw new BusinessDataException(NOT_FOUND);
+        }
+        if (start == null) {
+            // Eligibility checks already ran. The fallback must not enter the legacy paid path.
+            var rules = new Change(change.action(), change.version(), change.basis(), change.zone(), change.windows(),
+                    change.blocks(), false, change.feedbackEventId());
+            return new ScheduleGenerationJob.Submission(null, change(date, rules));
+        }
+        var registration = start.registration();
+        if (registration.start() != Start.REPLAY) executeSchedule(date, change, start);
+        return new ScheduleGenerationJob.Submission(readGeneration(userId, requestId), null);
+    }
+
+    public ScheduleGenerationJob findGeneration(UUID requestId) {
+        if (!jobsEnabled()) throw new BusinessDataException(NOT_FOUND);
+        return readGeneration(activeUser(), requestId);
+    }
+
+    private StartPlan prepareSubmission(long userId, LocalDate date, Change change, UUID requestId, Long feedback,
+                                        boolean forceNew, byte[] requestDigest, UUID hint) {
+        if (users.findActiveByIdForNoKeyUpdate(userId).isEmpty()) throw new BusinessDataException(FORBIDDEN);
+        var existing = requestId == null ? null : jobs.find(userId, requestId).orElse(null);
+        if (existing != null) {
+            if (existing.operation() != SCHEDULE_GENERATE || !MessageDigest.isEqual(requestDigest, existing.digest())) {
+                throw new BusinessDataException(CONFLICT);
+            }
+            var old = existing.execution();
+            if (!old.canTakeOver() || !jobModelAvailable(change)) {
+                return new StartPlan(new Registration(old.id(), old.generation(), Start.REPLAY), null, null, null);
+            }
+        } else if (requestId != null && jobs.foreignScheduleKey(userId, requestId)) {
+            throw new BusinessDataException(NOT_FOUND);
+        }
+        var current = checked(userId, date, change);
+        var evidence = feedback == null ? null : history.findNotStartedFeedbackEvidence(feedback)
+                .orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+        var candidate = generation(current, evidence);
+        if (!jobModelAvailable(change) || !"ELIGIBLE".equals(modelEligibility(change, candidate))) {
+            return replay(existing);
+        }
+        if (requestId == null) throw invalid("日程 AI 作业需要请求键。");
+
+        var effective = effectiveInput(candidate, evidence);
+        if (effective.windows().isEmpty()) return replay(existing);
+        var input = modelInput(effective);
+        String basis = executionBasis(current, candidate, evidence);
+        var provider = model.inputConfiguration(json).add(jobSettings.endpoint()).add(jobSettings.workspace());
+        byte[] inputDigest = sha256(fingerprint(List.of("schedule-input:v1", userId, date, change.version(), basis, input, provider)));
+        var request = new Request(userId, requestId, SCHEDULE_GENERATE, requestDigest, inputDigest, forceNew, date, feedback);
+        var registration = existing == null ? coordinator.register(request, hint)
+                : coordinator.resumeIfSafe(userId, existing.execution(), inputDigest);
+        return new StartPlan(registration, request, basis, input);
+    }
+
+    private boolean jobModelAvailable(Change change) {
+        return Boolean.TRUE.equals(change.ai()) && jobSettings.fixtureProvider() && model.available();
+    }
+
+    private static StartPlan replay(AiJobRepository.Job job) {
+        if (job == null) return null;
+        var execution = job.execution();
+        return new StartPlan(new Registration(execution.id(), execution.generation(), Start.REPLAY), null, null, null);
+    }
+
+    private Generation effectiveInput(Generation plan, NotStartedFeedbackEvidence feedback) {
+        var snapshot = plan.current();
+        var earliest = snapshot.earliest();
+        var minute = earliest.truncatedTo(ChronoUnit.MINUTES);
+        var lower = earliest.equals(minute) ? minute : minute.plusSeconds(60);
+        var windows = snapshot.day().windows();
+        var firstUsable = windows.stream().filter(slot -> slot.endsAt().isAfter(lower)).findFirst();
+        if (firstUsable.isEmpty()) return new Generation(snapshot, plan.order(), List.of(), plan.fixed(), plan.fallback());
+        var modelEarliest = firstUsable.get().startsAt().isAfter(lower) ? firstUsable.get().startsAt() : lower;
+        var adjusted = new Snapshot(snapshot.userId(), snapshot.date(), snapshot.day(), snapshot.choices(), snapshot.catalog(),
+                snapshot.order(), snapshot.confirmed(), snapshot.locked(), snapshot.carryovers(), snapshot.basis(),
+                modelEarliest, snapshot.feedback());
+        return generation(adjusted, feedback);
+    }
+
+    private String executionBasis(Snapshot current, Generation candidate, NotStartedFeedbackEvidence evidence) {
+        return fingerprint(Arrays.asList(current.basis(), current.day().draft(), current.confirmed(), current.locked(),
+                current.carryovers(), candidate.fixed(), candidate.order(), candidate.fallback().feedbackTarget(), evidence));
+    }
+
+    private void executeSchedule(LocalDate date, Change change, StartPlan plan) {
+        var request = plan.request();
+        var registration = plan.registration();
+        long userId = request.userId();
+        UUID jobId = registration.jobId();
+        long generation = registration.generation();
+        if (!coordinator.admit(request, registration)) return;
+        var attempt = coordinator.attempt(request, registration);
+        try {
+            var modelResult = model.generate(plan.modelInput(), jobId.toString(),
+                    () -> coordinator.prepare(userId, registration, attempt));
+            if (modelResult.status() == QwenScheduleModel.Status.MODEL_BUSY) {
+                if (registration.start() == Start.NEW) coordinator.reject(userId, jobId, ErrorCode.MODEL_BUSY);
+                else jobTx.executeWithoutResult(status -> jobs.rejectScheduleTakeover(userId, jobId, generation));
+                return;
+            }
+            // This transaction records the provider fact even if the business validation or write subsequently rolls back.
+            jobTx.executeWithoutResult(status -> jobs.recordScheduleOutcome(userId, jobId, generation, modelResult.providerOutcome()));
+            try {
+                jobTx.executeWithoutResult(status -> finalizeSchedule(date, change, plan, modelResult));
+            } catch (BusinessDataException | IllegalArgumentException invalidated) {
+                jobTx.executeWithoutResult(status -> jobs.fail(userId, jobId, generation, ErrorCode.SCHEDULE_CONFLICT));
+            }
+        } catch (NotClaimed lostExecution) {
+            // Lost ownership cannot authorize a draft write.
+        } catch (DataAccessException | TransactionException failure) {
+            var stored = jobs.find(userId, request.requestId());
+            if (stored.isEmpty() || stored.get().execution().status() != Status.SUCCEEDED) throw failure;
+        } finally {
+            var stored = jobs.find(userId, request.requestId());
+            if (stored.isPresent() && stored.get().execution().status() != Status.RUNNING
+                    && stored.get().execution().status() != Status.PENDING) coordinator.release(attempt);
+        }
+    }
+
+    private void finalizeSchedule(LocalDate date, Change change, StartPlan plan, QwenScheduleModel.Result modelResult) {
+        long userId = plan.request().userId();
+        if (users.findActiveByIdForNoKeyUpdate(userId).isEmpty()) throw new BusinessDataException(FORBIDDEN);
+        var current = checked(userId, date, change);
+        var feedbackId = plan.request().feedbackEventId();
+        var evidence = feedbackId == null ? null : history.findNotStartedFeedbackEvidence(feedbackId)
+                .orElseThrow(() -> new BusinessDataException(CONFLICT));
+        var latest = generation(current, evidence);
+        if (!plan.basis().equals(executionBasis(current, latest, evidence))) throw new BusinessDataException(CONFLICT);
+        var trace = new GenerationTrace();
+        var draft = parseModel(modelResult.output(), latest, trace);
+        long version = current.day().version() + 1;
+        String fallback = draft.source() == Source.QWEN ? null
+                : modelResult.status() == QwenScheduleModel.Status.RESPONSE_RECEIVED ? trace.validation : modelResult.status().name();
+        var result = new ScheduleGenerationJob.Result(date, current.day().zone(), version, draft, fallback);
+        var old = current.day();
+        save(current, new Day(version, old.zone(), old.windows(), draft, old.confirmedBasis(), null));
+        var execution = plan.registration();
+        if (!jobs.succeedSchedule(userId, execution.jobId(), execution.generation(), encodeJob(result), version, draft.source().name())) {
+            throw new NotClaimed();
+        }
+    }
+
+    private ScheduleGenerationJob readGeneration(long userId, UUID requestId) {
+        var job = coordinator.current(userId, requestId, SCHEDULE_GENERATE)
+                .orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+        if (job.expired()) throw new ScheduleGenerationJob.Unavailable(ScheduleGenerationJob.Unavailable.Reason.EXPIRED);
+        var result = decodeJob(job.resultJson());
+        if (result != null && !jobTx.execute(status -> {
+            if (users.findActiveByIdForShare(userId).isEmpty()) throw new BusinessDataException(FORBIDDEN);
+            return draftVisible(userId, result.draft());
+        })) throw new ScheduleGenerationJob.Unavailable(ScheduleGenerationJob.Unavailable.Reason.RESULT_UNAVAILABLE);
+        return new ScheduleGenerationJob(requestId, job.execution().id(), job.execution().status(), result, job.error());
+    }
+
+    private boolean draftVisible(long userId, Draft draft) {
+        if (draft.feedback() != null && history.findNotStartedFeedbackEvidence(draft.feedback().eventId())
+                .filter(draft.feedback()::equals).isEmpty()) return false;
+        return Stream.concat(draft.blocks().stream().map(Block::ref), Stream.of(draft.feedbackTarget()))
+                .filter(Objects::nonNull).distinct().allMatch(ref -> ref.stepId() == null
+                        ? tasks.findById(userId, ref.taskId()).isPresent()
+                        : tasks.findStep(userId, ref.taskId(), ref.stepId()).isPresent());
+    }
+
+    private String encodeJob(ScheduleGenerationJob.Result result) {
+        try {
+            return json.writeValueAsString(result);
+        } catch (JsonProcessingException failure) {
+            throw new IllegalStateException("Cannot encode schedule job result");
+        }
+    }
+
+    private ScheduleGenerationJob.Result decodeJob(String result) {
+        if (result == null) return null;
+        try {
+            return json.readValue(result, ScheduleGenerationJob.Result.class);
+        } catch (JsonProcessingException failure) {
+            throw new IllegalStateException("Cannot decode schedule job result");
+        }
+    }
+
+    private record StartPlan(Registration registration, Request request, String basis, String modelInput) {}
 
     public View change(LocalDate date, Change change) {
         if (change == null || change.action() == null || change.version() == null) throw invalid("缺少日程操作或版本。");
@@ -279,11 +503,15 @@ public class ScheduleService {
     }
 
     private long lockUser() {
+        // Existing task, step and timer writes lock this same account before changing their inputs.
+        return users.findActiveByIdForNoKeyUpdate(activeUser())
+                .orElseThrow(() -> new BusinessDataException(FORBIDDEN)).id();
+    }
+
+    private long activeUser() {
         var user = identity.currentUser();
         if (user == null || user.status() != UserStatus.ACTIVE) throw new BusinessDataException(FORBIDDEN);
-        // Existing task, step and timer writes lock this same account before changing their inputs.
-        return users.findActiveByIdForNoKeyUpdate(user.id())
-                .orElseThrow(() -> new BusinessDataException(FORBIDDEN)).id();
+        return user.id();
     }
 
     private Snapshot snapshot(long userId, LocalDate date, String requestedZone) {
@@ -401,6 +629,8 @@ public class ScheduleService {
     private View view(Snapshot current) {
         var day = current.day();
         Draft draft = day.draft();
+        if (draft != null && jobsEnabled() && jobs.isScheduleJobVersion(current.userId(), current.date(), day.version())
+                && !draftVisible(current.userId(), draft)) draft = null;
         Draft update = null;
         // A feedback draft must be explicitly regenerated or discarded when its inputs change.
         if (draftFeedback(day) == null && !current.basis().equals(day.dismissedBasis())) {
@@ -512,6 +742,7 @@ public class ScheduleService {
         var current = generation.current();
         try {
             return json.writer().without(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+                    .with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
                     .writeValueAsString(Map.of("zone", current.day().zone(), "windows", generation.windows(),
                             "order", generation.order(), "fixed", Stream.concat(generation.fixed().stream(), current.carryovers().stream()).toList(),
                             "existing", current.confirmed(), "earliest", current.earliest()));

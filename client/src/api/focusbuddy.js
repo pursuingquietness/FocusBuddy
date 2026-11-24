@@ -35,6 +35,18 @@ transport.interceptors.response.use(undefined, error => {
 
 // No retries here: generation consumes quota, and task retries must retain their original key.
 export function createFocusBuddyApi(request = transport, fetcher = globalThis.fetch) {
+  const postSchedule = (date, change, options) => {
+    const path = '/focusbuddy/schedule/' + encodeURIComponent(date)
+    const config = { ...options, timeout: 35000 }
+    if (typeof change.feedbackEventId !== 'string') return request.post(path, change, config)
+    const { feedbackEventId, ...fields } = change
+    if (!isBusinessId(feedbackEventId)) throw new Error('INVALID_FEEDBACK_EVENT_ID')
+    // Send the integer token without a JavaScript number round-trip.
+    const body = JSON.stringify(fields)
+    return request.post(path, body.slice(0, -1) + `${body === '{}' ? '' : ','}"feedbackEventId":${feedbackEventId}}`, {
+      ...config, headers: { ...options.headers, 'Content-Type': 'application/json' }
+    })
+  }
   return {
     getEvent: async (id, options = {}) => (await request.get('/focusbuddy/events/' + encodeURIComponent(id), options)).data,
     getSchedule: async (date, zone, options = {}) =>
@@ -45,18 +57,14 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
       (await request.put('/focusbuddy/schedule/reminders/lead', { minutes }, options)).data,
     changeScheduleReminder: async (id, change, options = {}) =>
       (await request.post('/focusbuddy/schedule/reminders/' + encodeURIComponent(id), change, options)).data,
-    changeSchedule: async (date, change, options = {}) => {
-      const path = '/focusbuddy/schedule/' + encodeURIComponent(date)
-      const config = { ...options, timeout: 35000 }
-      if (typeof change.feedbackEventId !== 'string') return (await request.post(path, change, config)).data
-      const { feedbackEventId, ...fields } = change
-      if (!isBusinessId(feedbackEventId)) throw new Error('INVALID_FEEDBACK_EVENT_ID')
-      // The route carries decimal text. Send the integer token without a JavaScript number round-trip.
-      const body = JSON.stringify(fields)
-      return (await request.post(path, body.slice(0, -1) + `${body === '{}' ? '' : ','}"feedbackEventId":${feedbackEventId}}`, {
-        ...config, headers: { ...options.headers, 'Content-Type': 'application/json' }
-      })).data
+    changeSchedule: async (date, change, options = {}) => (await postSchedule(date, change, options)).data,
+    submitScheduleGeneration: async (date, change, requestId, options = {}) => {
+      const { status, data } = await postSchedule(date, change, { ...options,
+        headers: { ...options.headers, 'Idempotency-Key': requestId } })
+      return { status, data }
     },
+    getScheduleGeneration: async (requestId, options = {}) => (await request.get(
+      '/focusbuddy/schedule/jobs/' + encodeURIComponent(requestId), { ...options, timeout: 3000 })).data,
     setScheduleEstimate: async (date, zone, estimate, options = {}) =>
       (await request.put('/focusbuddy/schedule/' + encodeURIComponent(date) + '/estimate',
         estimate, { ...options, params: { zone } })).data,

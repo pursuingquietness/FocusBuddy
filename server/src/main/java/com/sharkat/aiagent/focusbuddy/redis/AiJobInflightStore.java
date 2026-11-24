@@ -15,14 +15,14 @@ import java.util.List;
 import java.util.UUID;
 
 /** Redis hints never grant a lease or replace an owner-scoped PostgreSQL lookup. */
-public final class TaskSuggestionInflightStore {
+public final class AiJobInflightStore {
     private static final DefaultRedisScript<Long> RENEW = script("compare-and-expire.lua");
     private static final DefaultRedisScript<Long> RELEASE = script("compare-and-delete.lua");
     private final StringRedisTemplate redis;
     private final String scope;
     private final Duration ttl;
 
-    public TaskSuggestionInflightStore(StringRedisTemplate redis, String scope, Duration ttl) {
+    public AiJobInflightStore(StringRedisTemplate redis, String scope, Duration ttl) {
         if (!scope.matches("[a-z0-9][a-z0-9_-]{0,31}") || ttl.toMillis() < 1 || ttl.compareTo(Duration.ofSeconds(60)) > 0) {
             throw new IllegalArgumentException("Invalid task suggestion marker scope or TTL");
         }

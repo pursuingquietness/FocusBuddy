@@ -2,6 +2,11 @@ package com.sharkat.aiagent.focusbuddy.agent;
 
 import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeChatProperties;
 import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeConnectionProperties;
+import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog.ProviderOutcome;
+import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.DispatchPermit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.SystemMessage;
@@ -19,6 +24,7 @@ import org.springframework.util.StringUtils;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.*;
+import java.util.function.Supplier;
 
 @Component
 @Profile("focusbuddy | (focusbuddy-dev & !prod)")
@@ -58,7 +64,23 @@ public class QwenScheduleModel {
     }
 
     public Result generate(String context, String requestId) {
-        if (skipReason != null) return new Result(null, skipReason, false);
+        return generate(context, requestId, () -> null);
+    }
+
+    public boolean available() {
+        return skipReason == null;
+    }
+
+    public ArrayNode inputConfiguration(ObjectMapper json) {
+        var options = (DashScopeChatOptions) model.getDefaultOptions();
+        return json.createArrayNode().add(INSTRUCTIONS).add(options.getModel()).add(options.getMultiModel())
+                .add(options.getEnableThinking()).add(options.getTemperature()).add(options.getTopP())
+                .add(options.getTopK()).add(options.getSeed()).add(options.getRepetitionPenalty())
+                .add(options.getMaxTokens()).add(options.getEnableSearch()).add(options.getInternalToolExecutionEnabled());
+    }
+
+    public Result generate(String context, String requestId, Supplier<DispatchPermit> prepare) {
+        if (skipReason != null) return new Result(null, skipReason, false, ProviderOutcome.NOT_SENT);
         long startedAt = System.nanoTime();
         var call = ModelCallLog.start(ModelCallLog.EntryPoint.SCHEDULE_GENERATE, requestId, 1, ModelCallLog.Mode.SYNC);
         var options = model.getDefaultOptions();
@@ -71,6 +93,19 @@ public class QwenScheduleModel {
             call.submitting();
             request = workers.submit(() -> {
                 if (!call.startWorker()) throw new CancellationException();
+                DispatchPermit permit;
+                try {
+                    permit = prepare.get();
+                } catch (RuntimeException failure) {
+                    throw new DispatchFailed(failure);
+                }
+                if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+                if (permit != null) {
+                    long businessDeadline = startedAt + timeout.toNanos();
+                    long deadline = permit.sendBeforeNanos();
+                    if (deadline - businessDeadline > 0) deadline = businessDeadline;
+                    if (!call.limitSendingUntil(deadline)) throw new CancellationException();
+                }
                 return QwenCallTransport.callSynchronously(call, () ->
                         model.call(new Prompt(List.of(new SystemMessage(INSTRUCTIONS), new UserMessage(context)))));
             });
@@ -98,6 +133,7 @@ public class QwenScheduleModel {
             status = Status.MODEL_TIMEOUT;
             call.failed(ModelCallLog.Failure.BUSINESS_DEADLINE, failure);
         } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof DispatchFailed dispatch) throw (RuntimeException) dispatch.getCause();
             status = ModelCallLog.isTimeout(failure) ? Status.MODEL_TIMEOUT : Status.MODEL_REQUEST_FAILED;
             call.failed(ModelCallLog.classify(failure), failure.getCause());
         } finally {
@@ -105,7 +141,7 @@ public class QwenScheduleModel {
             if (request != null && !request.isDone()) request.cancel(true);
             call.finish(LOG, status.name(), complete);
         }
-        return new Result(status == Status.RESPONSE_RECEIVED ? output : null, status, call.started());
+        return new Result(status == Status.RESPONSE_RECEIVED ? output : null, status, call.started(), call.providerOutcome());
     }
 
     public enum Status {
@@ -113,5 +149,14 @@ public class QwenScheduleModel {
         MODEL_RESPONSE_INVALID, RESPONSE_RECEIVED
     }
 
-    public record Result(String output, Status status, boolean started) { }
+    public record Result(String output, Status status, boolean started, ProviderOutcome providerOutcome) {
+        public Result(String output, Status status, boolean started) {
+            this(output, status, started, status == Status.RESPONSE_RECEIVED ? ProviderOutcome.RESPONSE_OBSERVED
+                    : started ? ProviderOutcome.UNKNOWN : ProviderOutcome.NOT_SENT);
+        }
+    }
+
+    private static final class DispatchFailed extends RuntimeException {
+        DispatchFailed(RuntimeException cause) { super(cause); }
+    }
 }

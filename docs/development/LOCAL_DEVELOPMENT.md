@@ -74,7 +74,7 @@ $env:DOCKER_HOST = docker context inspect desktop-linux --format '{{.Endpoints.d
 
 ### 隔离微任务生成作业
 
-作业专项在独立 PostgreSQL 16 上应用 V001–V010，现有 Compose 初始化仍到 V008。应用启动不执行迁移。手动验证时仅在确认归属的隔离测试库用 `psql -X -v ON_ERROR_STOP=1 -f` 按顺序执行 SQL。
+作业专项在独立 PostgreSQL 16 上应用 V001–V011，现有 Compose 初始化仍到 V008。应用启动不执行迁移。手动验证时仅在确认归属的隔离测试库用 `psql -X -v ON_ERROR_STOP=1 -f` 按顺序执行 SQL。
 
 后端开关 `focusbuddy.ai.task-suggestion-jobs.enabled` 默认关闭。隔离启动使用 `local`、`server.address=127.0.0.1`、`server.forward-headers-strategy=none`。设置 `spring.ai.dashscope.chat.base-url=http://127.0.0.1:<port>` 指向本地 HTTP 替身，并将 `spring.ai.dashscope.chat.api-key` 和 `spring.ai.dashscope.api-key` 均设为测试占位符 `focusbuddy-r2a-local-fixture`。HTTP 接口使用正常登录和 CSRF。Vite dev 通过原有 `/api` 代理访问，在启用后端后设置 `VITE_FOCUSBUDDY_TASK_SUGGESTION_JOBS_ENABLED=true`。使用正式环境和固定开发身份时均不注册新路由。
 
@@ -96,7 +96,13 @@ R2-B 在隔离入口接收可选的 JSON 布尔值 `forceNew`。同用户的普�
 
 启用 Redis 时，`focusbuddy.ai.task-suggestion-jobs.redis-scope` 指定标记的部署范围，默认 `local`。`focusbuddy.ai.task-suggestion-jobs.redis-marker-ttl` 默认为 `45s`。标记缺失或命令失败时继续由 PostgreSQL 判定。数据库在同一条件更新内记录发送意图并续租 60 秒，执行线程使用剩余租期换算发送截止时间。过期作业只在有匹配输入、已有 V010 跟踪且没有发送意图时允许通过 POST 接管。已经有发送意图且结果无法确认的作业保留 `PROVIDER_OUTCOME_UNKNOWN`。V010 和 Redis 标记仅用于隔离阶段，关闭隔离作业开关即可停止使用这条链路，保留请求映射及终态供后续核对。
 
-真实 PostgreSQL 和 Redis 专项复用上面的 Docker 上下文与 Maven profile。把测试类参数替换为 `"-Dtest=TaskSuggestionJobCoordinationIT,TaskSuggestionJobPostgresIT,RedisInfrastructureIT"`，保留 Windows 的 `"-Dapi.version=1.44"`。测试启动两个本地应用和可单独终止的测试执行进程，使用回环 HTTP 替身，并逐类检查本轮 Surefire XML。
+### 隔离日程生成作业
+
+`focusbuddy.ai.schedule-jobs.enabled` 默认关闭。沿用上述本机登录、回环绑定和测试模型凭据，开启 `focusbuddy.schedule.qwen-enabled` 后才可提交新 AI 日程作业。模型关闭后仍可查询和重放已有作业。前端在 Vite dev 下可显式设置 `VITE_FOCUSBUDDY_SCHEDULE_JOBS_ENABLED=true`。页面原有反馈补排按钮继续走规则，隔离验收可在 `POST /api/focusbuddy/schedule/{date}` 显式传 `ai:true`、单值 UUID 格式的 `Idempotency-Key` 和反馈 ID。
+
+`GET /api/focusbuddy/schedule/jobs/{requestId}` 查询原作业，原日程 GET 继续返回当前视图。历史草稿所引用的任务、步骤或反馈删除后，查询和同键重放返回 `410 RESULT_UNAVAILABLE`。刷新当前日程仍返回 `200`，当前版本若仍是该失效作业的草稿，则响应省略草稿内容并保留日程版本、已确认安排和可用时段。超过结果保留期则返回 `410 RESULT_EXPIRED`，对应的请求键继续防重。
+
+真实 PostgreSQL 和 Redis 专项复用上面的 Docker 上下文与 Maven profile。把测试类参数替换为 `"-Dtest=ScheduleGenerationJobIT,TaskSuggestionJobCoordinationIT,TaskSuggestionJobPostgresIT,RedisInfrastructureIT"`，保留 Windows 的 `"-Dapi.version=1.44"`。测试启动两个本地应用和可单独终止的测试执行进程，使用回环 HTTP 替身，并逐类检查本轮 Surefire XML。
 
 在根目录运行 [JAR 私密资源检查](../../scripts/CheckReleaseJar.java) 时，传入 server/target/ 下的 JAR 路径。后端镜像从仓库根目录构建，以便包含项目级 JAR 检查脚本。
 

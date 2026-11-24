@@ -6,6 +6,7 @@ import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestion;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionRequest;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
 import com.sharkat.aiagent.focusbuddy.model.UserStatus;
+import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.DispatchPermit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -134,5 +135,4 @@ public final class TaskSuggestionService {
         ClaimFailed(RuntimeException cause) { super(cause); }
     }
 
-    record DispatchPermit(long sendBeforeNanos) {}
 }

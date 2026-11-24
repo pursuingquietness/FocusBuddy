@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.dockerjava.api.model.Ports;
 import com.sharkat.aiagent.FocusBuddyApplication;
 import com.sharkat.aiagent.focusbuddy.controller.TaskSuggestionJobPostgresIT.Browser;
-import com.sharkat.aiagent.focusbuddy.redis.TaskSuggestionInflightStore;
+import com.sharkat.aiagent.focusbuddy.redis.AiJobInflightStore;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import eu.rekawek.toxiproxy.Proxy;
@@ -143,6 +143,17 @@ public class TaskSuggestionJobCoordinationIT {
         legacyJob(LEGACY_RUNNING, false);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V010__ai_job_execution_fencing.sql"))
                 .execute(dataSource);
+        UUID v010Job = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO focusbuddy.ai_job (id, user_id, operation, status, generation, input_digest,
+                    send_intent_generation, send_intent_at, result, finished_at, result_expires_at)
+                VALUES (?, ?, 'TASK_SUGGESTION', 'SUCCEEDED', 1, ?, 1, clock_timestamp(), CAST(? AS jsonb),
+                    clock_timestamp(), clock_timestamp() + INTERVAL '7 days')
+                """, v010Job, ownerA.userId(), new byte[32], CANDIDATE);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V011__schedule_generation_jobs.sql"))
+                .execute(dataSource);
+        assertThat(jdbc.queryForObject("SELECT status FROM focusbuddy.ai_job WHERE id = ?", String.class, v010Job))
+                .isEqualTo("SUCCEEDED");
     }
 
     @AfterAll
@@ -367,7 +378,7 @@ public class TaskSuggestionJobCoordinationIT {
 
     @Test
     void expiredRedisOwnerCannotRenewOrDeleteReplacementAndLuaRejectsInvalidTtls() throws Exception {
-        var store = appB.getBean(TaskSuggestionInflightStore.class);
+        var store = appB.getBean(AiJobInflightStore.class);
         var template = appB.getBean(StringRedisTemplate.class);
         UUID request = UUID.randomUUID();
         UUID job = UUID.randomUUID();
@@ -610,7 +621,7 @@ public class TaskSuggestionJobCoordinationIT {
             return new BeanPostProcessor() {
                 @Override
                 public Object postProcessAfterInitialization(Object bean, String beanName) {
-                    if (!(bean instanceof TaskSuggestionInflightStore store)) return bean;
+                    if (!(bean instanceof AiJobInflightStore store)) return bean;
                     var instrumented = spy(store);
                     doAnswer(call -> {
                         call.callRealMethod();

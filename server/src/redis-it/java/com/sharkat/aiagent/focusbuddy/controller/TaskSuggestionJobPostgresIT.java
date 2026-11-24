@@ -4,8 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.dockerjava.api.model.Ports;
 import com.sharkat.aiagent.FocusBuddyApplication;
-import com.sharkat.aiagent.focusbuddy.repository.TaskSuggestionJobRepository;
-import com.sharkat.aiagent.focusbuddy.service.TaskSuggestionAdmission;
+import com.sharkat.aiagent.focusbuddy.repository.AiJobRepository;
+import com.sharkat.aiagent.focusbuddy.service.AiJobAdmission;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.*;
@@ -43,8 +43,8 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static com.sharkat.aiagent.focusbuddy.service.TaskSuggestionAdmission.Decision.ALLOW;
-import static com.sharkat.aiagent.focusbuddy.service.TaskSuggestionAdmission.Decision.DENY;
+import static com.sharkat.aiagent.focusbuddy.service.AiJobAdmission.Decision.ALLOW;
+import static com.sharkat.aiagent.focusbuddy.service.AiJobAdmission.Decision.DENY;
 import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
 
@@ -60,7 +60,7 @@ class TaskSuggestionJobPostgresIT {
             {"title":"Prepare meeting","steps":["Open notes","Write a point"],"suggestedFirstStep":"Open notes",
              "suggestedTimeboxSeconds":120,"reason":"Start with notes","evidenceRecordIds":[]}
             """;
-    private static final AtomicReference<TaskSuggestionAdmission> ADMISSION = new AtomicReference<>();
+    private static final AtomicReference<AiJobAdmission> ADMISSION = new AtomicReference<>();
     private static final AtomicReference<FixtureReply> REPLY = new AtomicReference<>();
     private static final AtomicInteger MODEL_REQUESTS = new AtomicInteger();
     private static HttpServer provider;
@@ -107,6 +107,7 @@ class TaskSuggestionJobPostgresIT {
                 """, Long.class);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V009__ai_suggestion_jobs.sql")).execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V010__ai_job_execution_fencing.sql")).execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V011__schedule_generation_jobs.sql")).execute(dataSource);
         assertThat(jdbc.queryForObject("SELECT display_name FROM focusbuddy.app_user WHERE id = ?", String.class, oldUser))
                 .isEqualTo("Preexisting user");
 
@@ -287,7 +288,7 @@ class TaskSuggestionJobPostgresIT {
                 UPDATE focusbuddy.ai_job SET finished_at = clock_timestamp() - INTERVAL '8 days',
                     result_expires_at = clock_timestamp() - INTERVAL '1 day' WHERE id = ?
                 """, job)).isEqualTo(1);
-        var repo = app.getBean(TaskSuggestionJobRepository.class);
+        var repo = app.getBean(AiJobRepository.class);
         assertError(owner.find(request), 410, "RESULT_EXPIRED");
         assertThat(repo.purgeExpiredResults(1)).isEqualTo(1);
         assertThat(repo.purgeExpiredResults(1)).isZero();
@@ -449,7 +450,7 @@ class TaskSuggestionJobPostgresIT {
     static class AdmissionFixture {
         @Primary
         @Bean
-        TaskSuggestionAdmission controllableAdmission() {
+        AiJobAdmission controllableAdmission() {
             return (user, job) -> ADMISSION.get().authorize(user, job);
         }
     }
@@ -578,6 +579,14 @@ class TaskSuggestionJobPostgresIT {
 
         HttpResponse<String> submitJson(String body, String... keys) throws Exception {
             return send("POST", PATH, body, csrf, keys);
+        }
+
+        HttpResponse<String> write(String method, String path, String body, String... keys) throws Exception {
+            return send(method, path, body, csrf, keys);
+        }
+
+        CompletableFuture<HttpResponse<String>> writeAsync(String path, String body, String key) {
+            return client.sendAsync(request("POST", path, body, csrf, key), HttpResponse.BodyHandlers.ofString());
         }
 
         CompletableFuture<HttpResponse<String>> submitAsync(String description, UUID request) {

@@ -68,6 +68,7 @@ class QwenScheduleModelTest {
         var result = model(Duration.ofSeconds(2)).generate("private-model-prompt", requestId);
 
         assertThat(result.status()).isEqualTo(RESPONSE_RECEIVED);
+        assertThat(result.providerOutcome()).isEqualTo(ModelCallLog.ProviderOutcome.NOT_SENT);
         assertThat(result.started()).isTrue();
         assertThat(logs.getAll()).containsPattern("requestId=" + requestId + " .*status=RESPONSE_RECEIVED elapsedMs=\\d+"
                         + " finishReason=stop outputChars=20 toolCalls=0 promptTokens=12 completionTokens=5 totalTokens=17")
@@ -118,6 +119,7 @@ class QwenScheduleModelTest {
             assertThat(inWorker.await(2, TimeUnit.SECONDS)).isTrue();
             var rejected = model(Duration.ofSeconds(2)).generate("input", busyRequest);
             assertThat(rejected.status()).isEqualTo(MODEL_BUSY);
+            assertThat(rejected.providerOutcome()).isEqualTo(ModelCallLog.ProviderOutcome.NOT_SENT);
             assertThat(rejected.started()).isFalse();
             assertThat(pending.get(4, TimeUnit.SECONDS).status()).isEqualTo(MODEL_TIMEOUT);
             assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();

@@ -97,6 +97,7 @@ public class TaskSuggestionJobController {
                     error(HttpStatus.BAD_GATEWAY, code.name(), "模型调用结果暂无法确认。");
             case MODEL_UNAVAILABLE, MODEL_NOT_SENT, INVALID_MODEL_OUTPUT ->
                     error(HttpStatus.BAD_GATEWAY, code.name(), "模型暂时无法提供有效建议。");
+            case SCHEDULE_CONFLICT -> throw new IllegalStateException("Schedule failure on a suggestion job");
         };
     }
 

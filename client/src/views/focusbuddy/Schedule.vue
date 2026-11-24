@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import api, { readCurrentUser } from '../../api/focusbuddy.js'
 import ScheduleTimeline from '../../components/focusbuddy/ScheduleTimeline.vue'
 import { SCHEDULE_REMINDERS } from '../../composables/useScheduleReminders.js'
+import { canApplyScheduleView, createScheduleJobs } from '../../composables/scheduleJobs.js'
 import { formatHistoryTime, isBusinessId, scheduleFeedbackSource } from '../../constants/focusbuddy.js'
 import { scheduleBlockKey, scheduleDiff, scheduleInstant, scheduleLocalTime } from '../../constants/scheduleTime.js'
 
@@ -33,6 +34,11 @@ const estimateTarget = ref('')
 const estimateMinutes = ref('')
 const estimateDirty = ref(false)
 const controller = new AbortController()
+const scheduleJobs = import.meta.env?.DEV && import.meta.env.VITE_FOCUSBUDDY_SCHEDULE_JOBS_ENABLED === 'true'
+  ? createScheduleJobs(api) : null
+const scheduleJobPending = ref(false)
+const completedAiDate = ref(null)
+let scheduleJobRequest
 let refreshTimer
 let readToken = 0
 let fromRouteApplied = false
@@ -40,6 +46,8 @@ let feedbackRequest
 
 const dirty = computed(() => windowsDirty.value || localBlocks.value !== null || editing.value !== null || estimateDirty.value)
 const zone = computed(() => view.value?.zone || browserZone)
+const regeneratingAi = computed(() => !!scheduleJobs &&
+  (scheduleJobPending.value || completedAiDate.value === date.value || view.value?.draft?.source === 'QWEN'))
 const options = computed(() => (view.value?.tasks || []).flatMap(({ task, steps }) => [
   task, ...steps.map(step => ({ ...step, label: `${task.label} · ${step.label}` }))
 ]))
@@ -151,6 +159,7 @@ async function load(quiet = false) {
 }
 async function run(action, payload, message) {
   if (busy.value || !view.value) return
+  if (scheduleJobs && action === 'GENERATE' && payload.ai === true) return runAiSchedule(false)
   error.value = ''
   notice.value = ''
   busy.value = true
@@ -181,6 +190,49 @@ async function run(action, payload, message) {
     busy.value = false
   }
   if (reload) await refreshPage(true)
+}
+async function runAiSchedule(retry) {
+  if (busy.value || dirty.value || !view.value) return
+  const selected = date.value
+  const request = new AbortController()
+  scheduleJobRequest = request
+  const token = ++readToken
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  const current = () => !request.signal.aborted && token === readToken && date.value === selected && !dirty.value
+  let reload = false
+  try {
+    const forceNew = !retry && regeneratingAi.value
+    const basis = forceNew ? await api.getSchedule(selected, zone.value, { signal: request.signal }) : view.value
+    if (!current() || !canApplyScheduleView(basis, selected, view.value.version)) return
+    const result = await scheduleJobs.run(selected, {
+      action: 'GENERATE', ai: true, version: basis.version, basis: basis.basis, zone: basis.zone,
+      ...(forceNew ? { forceNew: true } : {})
+    }, { retry, signal: request.signal })
+    if (!current()) return
+    if (!result) {
+      notice.value = '日程仍在生成，可以稍后查询这次作业。'
+      return
+    }
+    const fresh = await api.getSchedule(selected, basis.zone, { signal: request.signal })
+    if (current() && canApplyScheduleView(fresh, selected, view.value.version, result.version)) {
+      applyView(fresh)
+      completedAiDate.value = selected
+      notice.value = fresh.draft?.source === 'QWEN' ? 'Qwen 草稿已生成，请核对时间轴。' : '已刷新当前日程。'
+    }
+  } catch (failure) {
+    if (!current()) return
+    report(failure)
+    reload = [409, 410].includes(failure.response?.status)
+  } finally {
+    if (scheduleJobRequest === request) {
+      scheduleJobRequest = null
+      scheduleJobPending.value = scheduleJobs.pending(selected)
+      busy.value = false
+    }
+  }
+  if (reload && current()) await refreshPage(true)
 }
 function generateFeedback() {
   if (!selectedFeedback.value || staleFeedbackDraft.value || dirty.value) return
@@ -271,6 +323,14 @@ function changeReminderLead(event) {
   void reminders.setLead(minutes)
 }
 watch(date, () => {
+  if (scheduleJobRequest) {
+    scheduleJobRequest.abort()
+    scheduleJobRequest = null
+    busy.value = false
+  }
+  scheduleJobs?.clear()
+  scheduleJobPending.value = false
+  completedAiDate.value = null
   if (date.value) void router.replace({ query: { ...route.query, date: date.value } })
   view.value = null
   resetLocal()
@@ -290,6 +350,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   controller.abort()
+  scheduleJobRequest?.abort()
   feedbackRequest?.abort()
   window.removeEventListener('focus', refresh)
   window.clearInterval(refreshTimer)
@@ -382,7 +443,10 @@ onBeforeUnmount(() => {
           <p v-else class="fp-caption">本次补排只可调整新增时间块的开始时间，时长和其他时间块须保留。</p>
         </template>
         <div class="fp-actions">
-          <button type="button" class="fb-button fb-button-primary" :disabled="busy || dirty || !view.windows.length" @click="run('GENERATE', { ai: true })">生成 AI 日程草稿</button>
+          <button type="button" class="fb-button fb-button-primary" :disabled="busy || dirty || !view.windows.length"
+            @click="run('GENERATE', { ai: true })">{{ regeneratingAi ? '重新生成 AI 日程草稿' : '生成 AI 日程草稿' }}</button>
+          <button v-if="scheduleJobPending" type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty"
+            @click="runAiSchedule(true)">查询或重试这次生成</button>
           <button type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty || !view.windows.length" @click="run('GENERATE', { ai: false })">按规则生成草稿</button>
           <button v-if="feedbackDraft" type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty"
             @click="run('REJECT_UPDATE', {}, '已保留原安排。')">放弃本次补排</button>

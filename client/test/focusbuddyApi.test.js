@@ -2,6 +2,24 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createFocusBuddyApi } from '../src/api/focusbuddy.js'
 
+test('schedule jobs reuse the dated route and preserve full decimal feedback identifiers', async () => {
+  const calls = []
+  const api = createFocusBuddyApi({
+    post: async (...args) => { calls.push(args); return { status: 202, data: { status: 'RUNNING' } } },
+    get: async (...args) => { calls.push(args); return { data: { status: 'SUCCEEDED' } } }
+  })
+  const { signal } = new AbortController()
+  assert.equal((await api.submitScheduleGeneration('2035-01-01', {
+    action: 'GENERATE', ai: true, forceNew: false, feedbackEventId: '9007199254740997'
+  }, 'stable-id', { signal })).status, 202)
+  assert.equal((await api.getScheduleGeneration('stable-id', { signal })).status, 'SUCCEEDED')
+  assert.deepEqual(calls, [
+    ['/focusbuddy/schedule/2035-01-01', '{"action":"GENERATE","ai":true,"forceNew":false,"feedbackEventId":9007199254740997}',
+      { signal, timeout: 35000, headers: { 'Idempotency-Key': 'stable-id', 'Content-Type': 'application/json' } }],
+    ['/focusbuddy/schedule/jobs/stable-id', { signal, timeout: 3000 }]
+  ])
+})
+
 test('isolated suggestions send the caller request key and keep the 202 status for polling', async () => {
   const calls = []
   const snapshot = { requestId: 'same-key', status: 'PENDING' }
