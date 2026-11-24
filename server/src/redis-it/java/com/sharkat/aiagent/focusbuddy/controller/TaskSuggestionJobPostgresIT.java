@@ -108,6 +108,7 @@ class TaskSuggestionJobPostgresIT {
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V009__ai_suggestion_jobs.sql")).execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V010__ai_job_execution_fencing.sql")).execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V011__schedule_generation_jobs.sql")).execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V012__ai_job_user_admission.sql")).execute(dataSource);
         assertThat(jdbc.queryForObject("SELECT display_name FROM focusbuddy.app_user WHERE id = ?", String.class, oldUser))
                 .isEqualTo("Preexisting user");
 

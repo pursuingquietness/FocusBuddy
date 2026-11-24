@@ -8,7 +8,7 @@ const validText = (value, limit) => value.length > 0 && !value.includes('\0') &&
 const emptyDraft = () => ({ title: '', steps: ['', ''] })
 const taskId = value => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
 const activeSuggestionJob = status => status === 'PENDING' || status === 'RUNNING'
-const terminalSuggestionErrors = new Set(['ADMISSION_DENIED', 'ADMISSION_UNAVAILABLE', 'ADMISSION_EXPIRED',
+const terminalSuggestionErrors = new Set(['USER_RATE_LIMITED', 'ADMISSION_DENIED', 'ADMISSION_UNAVAILABLE', 'ADMISSION_EXPIRED',
   'MODEL_BUSY', 'MODEL_NOT_SENT', 'PROVIDER_OUTCOME_UNKNOWN', 'MODEL_TIMEOUT', 'MODEL_UNAVAILABLE', 'INVALID_MODEL_OUTPUT',
   'RESULT_EXPIRED', 'IDEMPOTENCY_KEY_REUSED'])
 
@@ -147,6 +147,7 @@ function message(error) {
     INVALID_MODEL_OUTPUT: 'AI 建议格式不合要求，你仍可手动填写并保存任务。',
     MODEL_TIMEOUT: 'AI 等待超时，你仍可手动填写任务，或稍后再次生成。',
     MODEL_BUSY: 'AI 正在处理其他请求，请稍后再试，也可以手动填写。',
+    USER_RATE_LIMITED: '每分钟最多发起 5 次新的 AI 生成，请稍后再试，也可以先手动填写任务。',
     ADMISSION_DENIED: '这次生成未获准执行，可以手动填写任务。',
     ADMISSION_UNAVAILABLE: '暂时无法受理生成，可以稍后重新生成。',
     ADMISSION_EXPIRED: '这次生成已过期，可以重新生成。',

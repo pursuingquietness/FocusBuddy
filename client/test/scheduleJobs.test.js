@@ -36,6 +36,28 @@ test('a known 410 clears retry state and refresh applies only the current day an
   assert.equal(canApplyScheduleView({ date, version: 2 }, date, 2, 3), false)
 })
 
+test('429 USER_RATE_LIMITED (direct or polled) clears pending state and uses a fresh key next time', async () => {
+  const keys = []
+  let sequence = 0
+  const api = {
+    submitScheduleGeneration: async (day, change, id) => {
+      keys.push(id)
+      if (keys.length === 1) throw failed(429, 'USER_RATE_LIMITED')
+      if (keys.length === 2) return { status: 202, data: { requestId: id, jobId: 'job-2', status: 'PENDING' } }
+      return { status: 200, data: { date: day, version: change.version + 1 } }
+    },
+    getScheduleGeneration: async id => ({ requestId: id, jobId: 'job-2', status: 'REJECTED', errorCode: 'USER_RATE_LIMITED' })
+  }
+  const jobs = createScheduleJobs(api, { requestKey: () => `req-${++sequence}`, pollInterval: 0 })
+  const { signal } = new AbortController()
+  await assert.rejects(jobs.run(date, input, { signal }), err => err.response?.status === 429 && err.response?.data?.code === 'USER_RATE_LIMITED')
+  assert.equal(jobs.pending(date), false)
+  await assert.rejects(jobs.run(date, input, { signal }), err => err.response?.status === 429 && err.response?.data?.code === 'USER_RATE_LIMITED')
+  assert.equal(jobs.pending(date), false)
+  assert.deepEqual(await jobs.run(date, input, { signal }), { version: 3 })
+  assert.deepEqual(keys, ['req-1', 'req-2', 'req-3'])
+})
+
 test('polling is bounded and cancellation leaves no in-flight timer', async () => {
   const running = { requestId: 'x', jobId: 'job', status: 'RUNNING' }
   let polls = 0

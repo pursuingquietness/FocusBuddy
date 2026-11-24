@@ -1,6 +1,7 @@
 package com.sharkat.aiagent.focusbuddy.service;
 
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.ErrorCode;
+import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.Status;
 import com.sharkat.aiagent.focusbuddy.redis.AiJobInflightStore;
 import com.sharkat.aiagent.focusbuddy.repository.AiJobRepository;
 import com.sharkat.aiagent.focusbuddy.repository.AiJobRepository.Execution;
@@ -12,6 +13,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.Optional;
 import java.util.UUID;
@@ -27,14 +29,19 @@ public final class AiJobCoordinator {
     private final AiJobInflightStore inflight;
     private final AiJobAdmission admission;
     private final TransactionTemplate tx;
+    private final Duration claimTtl;
 
     AiJobCoordinator(AiJobRepository jobs, AppUserRepository users, AiJobInflightStore inflight,
-                     AiJobAdmission admission, TransactionTemplate tx) {
+                     AiJobAdmission admission, TransactionTemplate tx, Duration claimTtl) {
+        if (claimTtl == null || claimTtl.toMillis() < 1000 || claimTtl.compareTo(Duration.ofSeconds(60)) > 0) {
+            throw new IllegalArgumentException("Invalid admission claim TTL: must be between 1s and 60s");
+        }
         this.jobs = jobs;
         this.users = users;
         this.inflight = inflight;
         this.admission = admission;
         this.tx = tx;
+        this.claimTtl = Duration.ofMillis(claimTtl.toMillis());
     }
 
     public UUID findHint(long userId, UUID requestId, byte[] inputDigest, boolean coalescible) {
@@ -46,15 +53,21 @@ public final class AiJobCoordinator {
         if (!request.forceNew()) {
             var active = jobs.findActive(request.userId(), request.operation(), request.inputDigest(), hint);
             if (active.isPresent()) {
-                attach(request, active.get().id());
-                return resumeIfSafe(request.userId(), active.get(), request.inputDigest());
+                if (active.get().pendingExpired()) {
+                    jobs.settleAbandoned(request.userId(), active.get());
+                } else {
+                    attach(request, active.get().id());
+                    return resumeIfSafe(request.userId(), active.get(), request.inputDigest());
+                }
             }
         }
         UUID job = UUID.randomUUID();
+        UUID claimOwner = UUID.randomUUID();
         jobs.insert(request.userId(), job, request.operation(), request.inputDigest(), !request.forceNew(),
-                request.date(), request.feedbackEventId());
+                request.date(), request.feedbackEventId(), true);
+        jobs.insertUserAdmissionClaim(request.userId(), job, request.operation(), claimOwner, claimTtl);
         attach(request, job);
-        return new Registration(job, 1, Start.NEW);
+        return new Registration(job, 1, Start.NEW, claimOwner);
     }
 
     private void attach(Request request, UUID job) {
@@ -65,9 +78,9 @@ public final class AiJobCoordinator {
     public Registration resumeIfSafe(long userId, Execution job, byte[] inputDigest) {
         if (job.canTakeOver() && MessageDigest.isEqual(inputDigest, job.inputDigest())
                 && jobs.takeOver(userId, job.id(), job.generation(), inputDigest)) {
-            return new Registration(job.id(), job.generation() + 1, Start.TAKEOVER);
+            return new Registration(job.id(), job.generation() + 1, Start.TAKEOVER, null);
         }
-        return new Registration(job.id(), job.generation(), Start.REPLAY);
+        return new Registration(job.id(), job.generation(), Start.REPLAY, null);
     }
 
     public Optional<Job> current(long userId, UUID requestId, Operation operation) {
@@ -88,14 +101,30 @@ public final class AiJobCoordinator {
 
     public boolean admit(Request request, Registration registration) {
         if (registration.start() != Start.NEW) return true;
-        ErrorCode denied;
+        AiJobAdmission.Result outcome;
         try {
-            if (admission.authorize(request.userId(), registration.jobId()) == AiJobAdmission.Decision.ALLOW) return true;
-            denied = ErrorCode.ADMISSION_DENIED;
+            outcome = admission.evaluate(request.userId(), registration.jobId());
+            if (outcome == null || outcome.decision() == null) outcome = AiJobAdmission.Result.unavailable();
         } catch (RuntimeException unavailable) {
-            denied = ErrorCode.ADMISSION_UNAVAILABLE;
+            outcome = AiJobAdmission.Result.unavailable();
         }
-        reject(request.userId(), registration.jobId(), denied);
+        if (outcome.decision() == AiJobAdmission.Decision.ALLOW) {
+            String runId = outcome.redisRunId();
+            boolean approved = Boolean.TRUE.equals(tx.execute(status ->
+                    jobs.approveUserAdmission(request.userId(), registration.jobId(), registration.claimOwner(), runId)));
+            if (approved) return true;
+            tx.executeWithoutResult(status -> jobs.settleAbandoned(request.userId(),
+                    new Execution(registration.jobId(), Status.PENDING, 0, request.inputDigest(), false, false, true)));
+            return false;
+        }
+        ErrorCode denied = switch (outcome.decision()) {
+            case RATE_LIMITED -> ErrorCode.USER_RATE_LIMITED;
+            case DENY -> ErrorCode.ADMISSION_DENIED;
+            case UNAVAILABLE -> ErrorCode.ADMISSION_UNAVAILABLE;
+            case ALLOW -> throw new IllegalStateException();
+        };
+        tx.executeWithoutResult(status ->
+                jobs.rejectUserAdmission(request.userId(), registration.jobId(), registration.claimOwner(), denied));
         return false;
     }
 
@@ -145,7 +174,11 @@ public final class AiJobCoordinator {
     }
 
     public enum Start { NEW, TAKEOVER, REPLAY }
-    public record Registration(UUID jobId, long generation, Start start) {}
+    public record Registration(UUID jobId, long generation, Start start, UUID claimOwner) {
+        public Registration(UUID jobId, long generation, Start start) {
+            this(jobId, generation, start, null);
+        }
+    }
     public record Request(long userId, UUID requestId, Operation operation, byte[] requestDigest, byte[] inputDigest,
                           boolean forceNew, LocalDate date, Long feedbackEventId) {}
     public record Attempt(AiJobInflightStore.Marker marker, AtomicBoolean started) {}

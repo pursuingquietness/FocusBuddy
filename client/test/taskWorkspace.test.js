@@ -104,6 +104,35 @@ test('a confirmed failure or an expired result requires a new forced request', a
   }
 })
 
+test('429 USER_RATE_LIMITED clears suggestion snapshot and next click uses a fresh UUID', async () => {
+  const jobId = 'f07a7698-b485-4cc2-a259-9e1f23aa2bd3'
+  for (const mode of ['direct', 'polled']) {
+    const requests = []
+    const ids = [key, '35235885-162c-4cdd-9a1a-e5d3867f3591']
+    const { workspace: w } = fixture({
+      submitSuggestionJob: async (_, requestId, { forceNew }) => {
+        requests.push([requestId, forceNew])
+        if (requests.length > 1) return { status: 200, data: candidate }
+        if (mode === 'direct') throw failed(429, 'USER_RATE_LIMITED')
+        return { status: 202, data: { requestId, jobId, status: 'PENDING' } }
+      },
+      getSuggestionJob: async requestId => ({
+        requestId, jobId, status: 'REJECTED', errorCode: 'USER_RATE_LIMITED'
+      })
+    }, new Map(), { suggestionJobs: true, suggestionPollInterval: 0, createRequestKey: () => ids.shift() })
+    await w.open()
+    w.state.description = 'Rate limited input'
+    await w.generate()
+    assert.equal(w.state.suggestionRequest, null)
+    assert.equal(w.state.suggestionSettled, true)
+    assert.match(w.state.error, /5 次/)
+    await w.generate()
+    assert.deepEqual(requests.map(([id]) => id), [key, '35235885-162c-4cdd-9a1a-e5d3867f3591'])
+    assert.equal(w.state.suggestion.title, candidate.title)
+    w.dispose()
+  }
+})
+
 test('suggestion polling stops on a terminal response and keeps a key only at its upper bound', async () => {
   const jobId = 'f07a7698-b485-4cc2-a259-9e1f23aa2bd3'
   for (const status of ['SUCCEEDED', 'FAILED', 'REJECTED', 'RUNNING']) {

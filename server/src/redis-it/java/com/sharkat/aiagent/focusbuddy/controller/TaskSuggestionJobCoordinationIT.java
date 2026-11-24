@@ -6,6 +6,7 @@ import com.github.dockerjava.api.model.Ports;
 import com.sharkat.aiagent.FocusBuddyApplication;
 import com.sharkat.aiagent.focusbuddy.controller.TaskSuggestionJobPostgresIT.Browser;
 import com.sharkat.aiagent.focusbuddy.redis.AiJobInflightStore;
+import com.sharkat.aiagent.focusbuddy.service.AiJobAdmission;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import eu.rekawek.toxiproxy.Proxy;
@@ -19,6 +20,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -151,6 +153,8 @@ public class TaskSuggestionJobCoordinationIT {
                     clock_timestamp(), clock_timestamp() + INTERVAL '7 days')
                 """, v010Job, ownerA.userId(), new byte[32], CANDIDATE);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V011__schedule_generation_jobs.sql"))
+                .execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V012__ai_job_user_admission.sql"))
                 .execute(dataSource);
         assertThat(jdbc.queryForObject("SELECT status FROM focusbuddy.ai_job WHERE id = ?", String.class, v010Job))
                 .isEqualTo("SUCCEEDED");
@@ -594,8 +598,8 @@ public class TaskSuggestionJobCoordinationIT {
     }
 
     private static SpringApplicationBuilder builder(boolean fixture) {
-        return fixture ? new SpringApplicationBuilder(FocusBuddyApplication.class, GateConfiguration.class)
-                : new SpringApplicationBuilder(FocusBuddyApplication.class);
+        return fixture ? new SpringApplicationBuilder(FocusBuddyApplication.class, GateConfiguration.class, CoordinationAdmissionFixture.class)
+                : new SpringApplicationBuilder(FocusBuddyApplication.class, CoordinationAdmissionFixture.class);
     }
 
     private static List<String> options(String model) {
@@ -612,6 +616,16 @@ public class TaskSuggestionJobCoordinationIT {
                 "--spring.ai.dashscope.chat.base-url=http://127.0.0.1:" + provider.getAddress().getPort(),
                 "--spring.ai.dashscope.chat.options.model=" + model, "--spring.ai.dashscope.chat.options.multi-model=false",
                 "--focusbuddy.ai.task-suggestion-jobs.enabled=true", "--focusbuddy.ai.task-suggestion-jobs.redis-scope=" + SCOPE);
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class CoordinationAdmissionFixture {
+        // Test-only stub isolating R2-B inflight hint outage tests from R3-A1 fail-closed admission.
+        @Primary
+        @Bean
+        AiJobAdmission coordinationAllowAdmission() {
+            return (userId, jobId) -> AiJobAdmission.Decision.ALLOW;
+        }
     }
 
     @TestConfiguration(proxyBeanMethods = false)

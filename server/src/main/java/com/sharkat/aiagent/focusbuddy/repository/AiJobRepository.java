@@ -5,6 +5,7 @@ import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.ErrorCode;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.Status;
 import org.springframework.jdbc.core.JdbcTemplate;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.Optional;
 import java.util.UUID;
@@ -13,19 +14,76 @@ public final class AiJobRepository {
     private final JdbcTemplate jdbc;
     private final String jobs;
     private final String requests;
+    private final String admissions;
 
     public AiJobRepository(JdbcTemplate jdbc, String schema) {
         this.jdbc = jdbc;
         jobs = FocusBuddySql.table(schema, "ai_job");
         requests = FocusBuddySql.table(schema, "ai_job_request");
+        admissions = FocusBuddySql.table(schema, "ai_job_user_admission");
     }
 
     public void insert(long userId, UUID jobId, Operation operation, byte[] inputDigest, boolean coalescible,
-                       LocalDate scheduleDate, Long feedbackEventId) {
+                       LocalDate scheduleDate, Long feedbackEventId, boolean userAdmissionRequired) {
         jdbc.update("""
-                INSERT INTO %s (id, user_id, operation, status, input_digest, coalescible, schedule_date, schedule_feedback_event_id)
-                VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?)
-                """.formatted(jobs), jobId, userId, operation.name(), inputDigest, coalescible, scheduleDate, feedbackEventId);
+                INSERT INTO %s (id, user_id, operation, status, input_digest, coalescible,
+                    schedule_date, schedule_feedback_event_id, user_admission_required)
+                VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)
+                """.formatted(jobs), jobId, userId, operation.name(), inputDigest, coalescible,
+                scheduleDate, feedbackEventId, userAdmissionRequired);
+    }
+
+    public void insertUserAdmissionClaim(long userId, UUID jobId, Operation operation, UUID claimOwner, Duration claimTtl) {
+        jdbc.update("""
+                INSERT INTO %s (job_id, user_id, operation, claim_owner, status, expires_at)
+                VALUES (?, ?, ?, ?, 'CLAIMED', clock_timestamp() + make_interval(secs => ?))
+                """.formatted(admissions), jobId, userId, operation.name(), claimOwner, claimTtl.toMillis() / 1000.0);
+    }
+
+    public boolean approveUserAdmission(long userId, UUID jobId, UUID claimOwner, String redisRunId) {
+        // Lock order: ai_job -> ai_job_user_admission, matching settleAbandoned and rejectUserAdmission.
+        return jdbc.update("""
+                WITH locked_job AS (
+                    SELECT user_id, id, operation
+                    FROM %1$s
+                    WHERE user_id = ? AND id = ? AND status = 'PENDING' AND generation = 0
+                        AND user_admission_required = TRUE AND user_admission_approved_at IS NULL
+                    FOR UPDATE
+                ), approved AS (
+                    UPDATE %2$s a
+                    SET status = 'APPROVED', approved_at = clock_timestamp(), redis_run_id = ?, updated_at = clock_timestamp()
+                    FROM locked_job j
+                    WHERE a.user_id = j.user_id AND a.job_id = j.id AND a.operation = j.operation
+                        AND a.claim_owner = ? AND a.status = 'CLAIMED' AND a.expires_at > clock_timestamp()
+                    RETURNING a.user_id, a.job_id, a.approved_at
+                )
+                UPDATE %1$s j
+                SET user_admission_approved_at = approved.approved_at, updated_at = clock_timestamp()
+                FROM approved
+                WHERE j.user_id = approved.user_id AND j.id = approved.job_id
+                """.formatted(jobs, admissions), userId, jobId, redisRunId, claimOwner) == 1;
+    }
+
+    public boolean rejectUserAdmission(long userId, UUID jobId, UUID claimOwner, ErrorCode error) {
+        return jdbc.update("""
+                WITH locked_job AS (
+                    SELECT user_id, id, operation
+                    FROM %1$s
+                    WHERE user_id = ? AND id = ? AND status = 'PENDING' AND generation = 0
+                    FOR UPDATE
+                ), rejected AS (
+                    UPDATE %2$s a
+                    SET status = 'REJECTED', error_code = ?, updated_at = clock_timestamp()
+                    FROM locked_job j
+                    WHERE a.user_id = j.user_id AND a.job_id = j.id AND a.operation = j.operation
+                        AND a.claim_owner = ? AND a.status = 'CLAIMED'
+                    RETURNING a.user_id, a.job_id
+                )
+                UPDATE %1$s j
+                SET status = 'REJECTED', error_code = ?, finished_at = clock_timestamp(), updated_at = clock_timestamp()
+                FROM rejected
+                WHERE j.user_id = rejected.user_id AND j.id = rejected.job_id
+                """.formatted(jobs, admissions), userId, jobId, error.name(), claimOwner, error.name()) == 1;
     }
 
     public boolean attach(long userId, UUID requestId, UUID jobId, Operation operation, int digestVersion, byte[] digest) {
@@ -45,7 +103,7 @@ public final class AiJobRepository {
     public Optional<Execution> findActive(long userId, Operation operation, byte[] inputDigest, UUID hintedJob) {
         if (hintedJob != null) {
             var hinted = selectActive("""
-                    AND id = ?
+                    AND j.id = ?
                     """, userId, operation.name(), inputDigest, hintedJob);
             if (hinted.isPresent()) return hinted;
         }
@@ -54,16 +112,23 @@ public final class AiJobRepository {
 
     private Optional<Execution> selectActive(String additionalPredicate, Object... params) {
         return jdbc.query("""
-                SELECT id, status, generation, input_digest, send_intent_generation,
-                    COALESCE(lease_until <= statement_timestamp(), false) AS lease_expired
-                FROM %s
-                WHERE user_id = ? AND operation = ? AND input_digest = ?
-                    AND coalescible AND status IN ('PENDING', 'RUNNING') %s
-                FOR UPDATE
-                """.formatted(jobs, additionalPredicate), (row, index) -> new Execution(
+                SELECT j.id, j.status, j.generation, j.input_digest, j.send_intent_generation,
+                    COALESCE(j.lease_until <= statement_timestamp(), false) AS lease_expired,
+                    (j.status = 'PENDING' AND (
+                        j.created_at <= statement_timestamp() - INTERVAL '60 seconds'
+                        OR (j.user_admission_required AND j.user_admission_approved_at IS NULL
+                            AND a.expires_at <= statement_timestamp())
+                    )) AS pending_expired
+                FROM %1$s j
+                LEFT JOIN %2$s a ON (a.user_id, a.job_id, a.operation) = (j.user_id, j.id, j.operation)
+                WHERE j.user_id = ? AND j.operation = ? AND j.input_digest = ?
+                    AND j.coalescible AND j.status IN ('PENDING', 'RUNNING') %3$s
+                FOR UPDATE OF j
+                """.formatted(jobs, admissions, additionalPredicate), (row, index) -> new Execution(
                     row.getObject("id", UUID.class), Status.valueOf(row.getString("status")),
                     row.getLong("generation"), row.getBytes("input_digest"),
-                    row.getObject("send_intent_generation", Long.class) != null, row.getBoolean("lease_expired")),
+                    row.getObject("send_intent_generation", Long.class) != null,
+                    row.getBoolean("lease_expired"), row.getBoolean("pending_expired")),
                 params).stream().findFirst();
     }
 
@@ -75,15 +140,27 @@ public final class AiJobRepository {
                     COALESCE(j.lease_until <= statement_timestamp(), false) AS lease_expired,
                     COALESCE(j.result_expires_at <= statement_timestamp(), false) AS expired,
                     CASE WHEN j.result_expires_at > statement_timestamp() THEN j.result::text END AS result_json,
-                    (j.status = 'PENDING' AND j.created_at <= statement_timestamp() - INTERVAL '60 seconds'
+                    (j.status = 'PENDING' AND (
+                        j.created_at <= statement_timestamp() - INTERVAL '60 seconds'
+                        OR (j.user_admission_required AND j.user_admission_approved_at IS NULL
+                            AND a.expires_at <= statement_timestamp())
+                    )) AS pending_expired,
+                    (j.status = 'PENDING' AND (
+                        j.created_at <= statement_timestamp() - INTERVAL '60 seconds'
+                        OR (j.user_admission_required AND j.user_admission_approved_at IS NULL
+                            AND a.expires_at <= statement_timestamp())
+                    )
                      OR j.status = 'RUNNING' AND j.lease_until <= statement_timestamp()) AS abandoned
-                FROM %s r JOIN %s j ON (j.user_id, j.id, j.operation) = (r.user_id, r.job_id, r.operation)
+                FROM %1$s r
+                JOIN %2$s j ON (j.user_id, j.id, j.operation) = (r.user_id, r.job_id, r.operation)
+                LEFT JOIN %3$s a ON (a.user_id, a.job_id, a.operation) = (j.user_id, j.id, j.operation)
                 WHERE r.user_id = ? AND r.request_id = ?
-                """.formatted(requests, jobs), (row, index) -> {
+                """.formatted(requests, jobs, admissions), (row, index) -> {
             String error = row.getString("error_code");
             var execution = new Execution(row.getObject("id", UUID.class), Status.valueOf(row.getString("status")),
                     row.getLong("generation"), row.getBytes("input_digest"),
-                    row.getObject("send_intent_generation", Long.class) != null, row.getBoolean("lease_expired"));
+                    row.getObject("send_intent_generation", Long.class) != null,
+                    row.getBoolean("lease_expired"), row.getBoolean("pending_expired"));
             String outcome = row.getString("provider_outcome");
             return new Job(execution, Operation.valueOf(row.getString("operation")), row.getString("result_json"),
                     error == null ? null : ErrorCode.valueOf(error), row.getBytes("request_digest"),
@@ -95,11 +172,19 @@ public final class AiJobRepository {
 
     public boolean claim(long userId, UUID jobId, long generation) {
         return jdbc.update("""
-                UPDATE %s SET status = 'RUNNING', generation = generation + 1,
+                UPDATE %1$s j SET status = 'RUNNING', generation = generation + 1,
                     lease_until = clock_timestamp() + INTERVAL '60 seconds', updated_at = clock_timestamp()
-                WHERE user_id = ? AND id = ? AND status = 'PENDING' AND generation = ?
-                    AND created_at > clock_timestamp() - INTERVAL '60 seconds'
-                """.formatted(jobs), userId, jobId, generation) == 1;
+                WHERE j.user_id = ? AND j.id = ? AND j.status = 'PENDING' AND j.generation = ?
+                    AND j.created_at > clock_timestamp() - INTERVAL '60 seconds'
+                    AND (NOT j.user_admission_required OR (
+                        j.user_admission_approved_at IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM %2$s a
+                            WHERE a.user_id = j.user_id AND a.job_id = j.id
+                                AND a.operation = j.operation AND a.status = 'APPROVED'
+                        )
+                    ))
+                """.formatted(jobs, admissions), userId, jobId, generation) == 1;
     }
 
     public boolean takeOver(long userId, UUID jobId, long generation, byte[] inputDigest) {
@@ -202,16 +287,40 @@ public final class AiJobRepository {
     }
 
     public void settleAbandoned(long userId, Execution job) {
+        if (job.status() == Status.PENDING) {
+            jdbc.update("""
+                    WITH settled AS (
+                        UPDATE %1$s j
+                        SET status = 'REJECTED', error_code = 'ADMISSION_EXPIRED', lease_until = NULL,
+                            finished_at = clock_timestamp(), updated_at = clock_timestamp()
+                        WHERE j.user_id = ? AND j.id = ? AND j.status = 'PENDING' AND j.generation = ?
+                            AND (
+                                j.created_at <= clock_timestamp() - INTERVAL '60 seconds'
+                                OR (j.user_admission_required AND j.user_admission_approved_at IS NULL
+                                    AND EXISTS (
+                                        SELECT 1 FROM %2$s a
+                                        WHERE a.user_id = j.user_id AND a.job_id = j.id
+                                            AND a.operation = j.operation AND a.status = 'CLAIMED'
+                                            AND a.expires_at <= clock_timestamp()
+                                    ))
+                            )
+                        RETURNING j.user_id, j.id, j.operation
+                    )
+                    UPDATE %2$s a
+                    SET status = 'REJECTED', error_code = 'ADMISSION_EXPIRED', updated_at = clock_timestamp()
+                    FROM settled s
+                    WHERE a.user_id = s.user_id AND a.job_id = s.id AND a.operation = s.operation
+                        AND a.status = 'CLAIMED'
+                    """.formatted(jobs, admissions), userId, job.id(), job.generation());
+            return;
+        }
         jdbc.update("""
-                UPDATE %s SET status = ?, error_code = ?, lease_until = NULL,
+                UPDATE %s SET status = 'FAILED', error_code = 'PROVIDER_OUTCOME_UNKNOWN', lease_until = NULL,
                     finished_at = clock_timestamp(), updated_at = clock_timestamp()
-                WHERE user_id = ? AND id = ? AND status = ? AND generation = ?
-                    AND (status = 'PENDING' AND created_at <= clock_timestamp() - INTERVAL '60 seconds'
-                         OR status = 'RUNNING' AND lease_until <= clock_timestamp()
-                             AND (input_digest IS NULL OR send_intent_generation IS NOT NULL))
-                """.formatted(jobs), job.status() == Status.PENDING ? "REJECTED" : "FAILED",
-                job.status() == Status.PENDING ? "ADMISSION_EXPIRED" : "PROVIDER_OUTCOME_UNKNOWN",
-                userId, job.id(), job.status().name(), job.generation());
+                WHERE user_id = ? AND id = ? AND status = 'RUNNING' AND generation = ?
+                    AND lease_until <= clock_timestamp()
+                    AND (input_digest IS NULL OR send_intent_generation IS NOT NULL)
+                """.formatted(jobs), userId, job.id(), job.generation());
     }
 
     /** Explicit maintenance batches preserve the row and every idempotency mapping. */
@@ -229,7 +338,7 @@ public final class AiJobRepository {
     }
 
     public record Execution(UUID id, Status status, long generation, byte[] inputDigest,
-                            boolean hasSendIntent, boolean leaseExpired) {
+                            boolean hasSendIntent, boolean leaseExpired, boolean pendingExpired) {
         public boolean canTakeOver() {
             return status == Status.RUNNING && leaseExpired && inputDigest != null && !hasSendIntent;
         }

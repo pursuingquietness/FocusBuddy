@@ -1,5 +1,5 @@
 const pendingStatus = status => status === 'PENDING' || status === 'RUNNING'
-const terminalCodes = new Set(['ADMISSION_DENIED', 'ADMISSION_UNAVAILABLE', 'ADMISSION_EXPIRED', 'MODEL_BUSY',
+const terminalCodes = new Set(['USER_RATE_LIMITED', 'ADMISSION_DENIED', 'ADMISSION_UNAVAILABLE', 'ADMISSION_EXPIRED', 'MODEL_BUSY',
   'PROVIDER_OUTCOME_UNKNOWN', 'MODEL_NOT_SENT', 'MODEL_TIMEOUT', 'MODEL_UNAVAILABLE', 'INVALID_MODEL_OUTPUT'])
 
 function wait(milliseconds, signal) {
@@ -15,7 +15,7 @@ function wait(milliseconds, signal) {
 }
 
 function failure(code) {
-  const status = code === 'SCHEDULE_CONFLICT' ? 409 : 503
+  const status = code === 'SCHEDULE_CONFLICT' ? 409 : code === 'USER_RATE_LIMITED' ? 429 : 503
   return Object.assign(new Error(code), { response: { status, data: { code } } })
 }
 

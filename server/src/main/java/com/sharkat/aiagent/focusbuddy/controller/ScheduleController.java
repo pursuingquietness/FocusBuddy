@@ -174,6 +174,8 @@ public class ScheduleController {
     private static ResponseEntity<TaskExceptionHandler.ApiError> jobError(ErrorCode code) {
         return switch (code) {
             case SCHEDULE_CONFLICT -> error(HttpStatus.CONFLICT, code.name(), "日程或反馈依据已变化，请刷新后核对。");
+            case USER_RATE_LIMITED ->
+                    error(HttpStatus.TOO_MANY_REQUESTS, code.name(), "每分钟最多发起 5 次新的 AI 生成，请稍后再试，也可以先使用规则排程。");
             case ADMISSION_DENIED -> error(HttpStatus.FORBIDDEN, code.name(), "日程作业未获准执行。");
             case ADMISSION_UNAVAILABLE, ADMISSION_EXPIRED, MODEL_BUSY ->
                     error(HttpStatus.SERVICE_UNAVAILABLE, code.name(), "日程生成暂不可用，可以重新生成。");

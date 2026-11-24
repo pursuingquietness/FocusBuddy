@@ -81,6 +81,7 @@ $groups = @{
         'com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatRequestTest'
         'com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgentConfigurationTest'
         'com.sharkat.aiagent.focusbuddy.controller.FocusBuddyChatControllerTest'
+        'com.sharkat.aiagent.focusbuddy.redis.RedisUserJobRateLimiterTest'
         'com.sharkat.aiagent.focusbuddy.eval.FocusBuddyEvalTest'
     )
     postgres = @(

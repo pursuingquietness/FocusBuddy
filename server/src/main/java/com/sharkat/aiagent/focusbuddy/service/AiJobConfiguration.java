@@ -1,6 +1,8 @@
 package com.sharkat.aiagent.focusbuddy.service;
 
 import com.sharkat.aiagent.focusbuddy.redis.AiJobInflightStore;
+import com.sharkat.aiagent.focusbuddy.redis.RedisMasterClock;
+import com.sharkat.aiagent.focusbuddy.redis.RedisUserJobRateLimiter;
 import com.sharkat.aiagent.focusbuddy.repository.AiJobRepository;
 import com.sharkat.aiagent.focusbuddy.repository.AppUserRepository;
 import org.springframework.beans.factory.ObjectProvider;
@@ -9,6 +11,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -32,8 +35,22 @@ public class AiJobConfiguration {
     }
 
     @Bean
-    AiJobAdmission isolatedAiJobAdmission() {
-        return (userId, jobId) -> AiJobAdmission.Decision.ALLOW;
+    RedisMasterClock redisMasterClock(
+            @Value("${focusbuddy.ai.user-rate-limit.max-clock-skew:5s}") Duration maxClockSkew,
+            @Value("${spring.data.redis.timeout:1s}") Duration commandTimeout) {
+        Duration maxSampleRtt = commandTimeout.compareTo(Duration.ofSeconds(2)) > 0
+                ? commandTimeout : Duration.ofSeconds(2);
+        return new RedisMasterClock(maxClockSkew, maxSampleRtt);
+    }
+
+    @Bean
+    RedisUserJobRateLimiter userJobRateLimiter(
+            ObjectProvider<RedisConnectionFactory> factory,
+            RedisMasterClock clock,
+            @Value("${focusbuddy.ai.user-rate-limit.redis-scope:${focusbuddy.ai.task-suggestion-jobs.redis-scope:local}}") String scope,
+            @Value("${focusbuddy.ai.user-rate-limit.limit:5}") int limit,
+            @Value("${focusbuddy.ai.user-rate-limit.window:60s}") Duration window) {
+        return new RedisUserJobRateLimiter(factory.getIfAvailable(), clock, scope, limit, window);
     }
 
     @Bean
@@ -45,8 +62,9 @@ public class AiJobConfiguration {
 
     @Bean
     AiJobCoordinator aiJobCoordinator(AiJobRepository jobs, AppUserRepository users, AiJobInflightStore inflight,
-                                      AiJobAdmission admission, PlatformTransactionManager manager) {
-        return new AiJobCoordinator(jobs, users, inflight, admission, transactions(manager));
+                                      AiJobAdmission admission, PlatformTransactionManager manager,
+                                      @Value("${focusbuddy.ai.user-rate-limit.claim-ttl:15s}") Duration claimTtl) {
+        return new AiJobCoordinator(jobs, users, inflight, admission, transactions(manager), claimTtl);
     }
 
     public static TransactionTemplate transactions(PlatformTransactionManager manager) {
