@@ -128,11 +128,12 @@ public final class FocusSessionService {
         int settled = 0;
         for (var candidate : due) {
             try {
-                var result = transactions.execute(status -> {
+                var transitioned = transactions.execute(status -> {
                     var current = locked(candidate.userId(), candidate.id());
-                    return expireIfDue(candidate.userId(), current, timing.now());
+                    // The helper returns the locked instance unchanged when no transition occurs.
+                    return expireIfDue(candidate.userId(), current, timing.now()) != current;
                 });
-                if (result != null && result.status() == SessionStatus.ENDED) {
+                if (Boolean.TRUE.equals(transitioned)) {
                     settled++;
                 }
             } catch (RuntimeException failure) {

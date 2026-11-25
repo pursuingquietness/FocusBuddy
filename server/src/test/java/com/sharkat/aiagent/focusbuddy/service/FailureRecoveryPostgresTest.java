@@ -8,7 +8,9 @@ import com.sharkat.aiagent.focusbuddy.dto.CreateTaskCommand;
 import com.sharkat.aiagent.focusbuddy.support.BusinessTestMigrations;
 import com.sharkat.aiagent.focusbuddy.dto.FeedbackRequest;
 import com.sharkat.aiagent.focusbuddy.dto.SessionResponse;
+import com.sharkat.aiagent.focusbuddy.model.FocusSession;
 import com.sharkat.aiagent.focusbuddy.model.Task;
+import com.sharkat.aiagent.focusbuddy.model.TaskEvent;
 import com.sharkat.aiagent.focusbuddy.model.TaskStatus;
 import com.sharkat.aiagent.focusbuddy.repository.AgentTaskConfirmationRepository;
 import com.sharkat.aiagent.focusbuddy.repository.AppUserRepository;
@@ -21,6 +23,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -184,6 +189,61 @@ class FailureRecoveryPostgresTest {
         assertThat(countSessions()).as("the inserted CREATED row must be rolled back").isZero();
         assertThat(countEvents("SESSION_CREATED")).isZero();
         assertThat(countEvents("SESSION_STARTED")).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"end", "cancel", "scan"})
+    void aPostgresFailureAfterWritingTheTerminalEventRollsBackThenAllowsRetry(String action) {
+        var started = service(clock, events).startNew(taskId, stepId, 600, UUID.randomUUID());
+        var processorClock = at(action.equals("scan") ? 611 : 100);
+        var healthy = service(processorClock, events);
+        var failing = new TaskEventRepository(jdbc, schema, json) {
+            @Override
+            public TaskEvent insertSessionEvent(long owner, long task, long id, String type, Object payload) {
+                var inserted = super.insertSessionEvent(owner, task, id, type, payload);
+                jdbc.execute("SELECT 1 / 0");
+                return inserted;
+            }
+
+            @Override
+            public TaskEvent insertSystemSessionEvent(long owner, long task, long id, String type, Object payload) {
+                var inserted = super.insertSystemSessionEvent(owner, task, id, type, payload);
+                // The deferred step FK rejects this only at commit, after the expiry callback returns.
+                assertThat(jdbc.update("UPDATE " + schema + ".focus_session SET step_id=? WHERE id=? AND user_id=?",
+                        -1L, id, owner)).isEqualTo(1);
+                return inserted;
+            }
+        };
+        var broken = service(processorClock, failing);
+        switch (action) {
+            case "end" -> assertThatThrownBy(() -> broken.end(started.id())).isInstanceOf(DataAccessException.class);
+            case "cancel" -> assertThatThrownBy(() -> broken.cancel(started.id())).isInstanceOf(DataAccessException.class);
+            case "scan" -> assertThat(broken.expireDueSessions(1)).isZero();
+            default -> throw new AssertionError(action);
+        }
+        assertThat(healthy.find(started.id())).contains(started);
+        assertThat(countEvents("SESSION_ENDED")).isZero();
+        assertThat(countEvents("SESSION_CANCELLED")).isZero();
+
+        FocusSession retried = switch (action) {
+            case "end" -> healthy.end(started.id());
+            case "cancel" -> healthy.cancel(started.id());
+            case "scan" -> {
+                assertThat(healthy.expireDueSessions(1)).isEqualTo(1);
+                assertThat(healthy.expireDueSessions(1)).isZero();
+                yield healthy.find(started.id()).orElseThrow();
+            }
+            default -> throw new AssertionError(action);
+        };
+        assertThat(retried.version()).isEqualTo(started.version() + 1);
+        assertThat(retried.dueAt()).isNull();
+        assertThat(retried.endReason()).isEqualTo(switch (action) {
+            case "end" -> "USER_ENDED";
+            case "cancel" -> "USER_CANCELLED";
+            default -> "EXPIRED";
+        });
+        assertThat(countEvents("SESSION_ENDED")).isEqualTo(action.equals("cancel") ? 0 : 1);
+        assertThat(countEvents("SESSION_CANCELLED")).isEqualTo(action.equals("cancel") ? 1 : 0);
     }
 
     @Test

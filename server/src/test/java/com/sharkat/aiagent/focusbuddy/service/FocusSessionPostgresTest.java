@@ -5,11 +5,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.sharkat.aiagent.focusbuddy.dto.CreateSessionCommand;
+import com.sharkat.aiagent.focusbuddy.dto.StatisticsRange;
+import com.sharkat.aiagent.focusbuddy.dto.StatisticsResponse;
 import com.sharkat.aiagent.focusbuddy.support.BusinessTestMigrations;
 import com.sharkat.aiagent.focusbuddy.dto.CreateTaskCommand;
 import com.sharkat.aiagent.focusbuddy.controller.SessionController;
 import com.sharkat.aiagent.focusbuddy.controller.SessionExceptionHandler;
 import com.sharkat.aiagent.focusbuddy.controller.TaskSessionController;
+import com.sharkat.aiagent.focusbuddy.model.FocusSession;
 import com.sharkat.aiagent.focusbuddy.model.SessionStatus;
 import com.sharkat.aiagent.focusbuddy.repository.AgentTaskConfirmationRepository;
 import com.sharkat.aiagent.focusbuddy.repository.AppUserRepository;
@@ -18,7 +21,8 @@ import com.sharkat.aiagent.focusbuddy.repository.TaskEventRepository;
 import com.sharkat.aiagent.focusbuddy.repository.TaskRepository;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
-import org.springframework.dao.DuplicateKeyException;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -31,17 +35,22 @@ import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.*;
 import static com.sharkat.aiagent.focusbuddy.model.SessionStatus.*;
+import static com.sharkat.aiagent.focusbuddy.service.BusinessDataException.Reason.CONFLICT;
+import static com.sharkat.aiagent.focusbuddy.service.BusinessDataException.Reason.NOT_FOUND;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -170,6 +179,8 @@ class FocusSessionPostgresTest {
         assertThat(stored.path("scheduled_due_at").asText()).isEqualTo(started.dueAt().toInstant().toString());
         assertThat(stored.path("processed_at").asText()).isEqualTo(clock.instant().toString());
         assertThat(service.active()).isEmpty();
+        assertThat(countEvents("SESSION_PAUSED")).isZero();
+        assertThat(countEvents("SESSION_ENDED")).isEqualTo(1);
     }
 
     @Test
@@ -517,13 +528,12 @@ class FocusSessionPostgresTest {
 
     @Test
     void concurrentConfirmedStartsKeepOnlyOneActiveSession() throws Exception {
-        var gate = new CountDownLatch(1);
+        var gate = new CyclicBarrier(2);
         var pool = Executors.newFixedThreadPool(2);
         try {
             var outcomes = List.of(
                     pool.submit(() -> attemptConfirmedStart(gate)),
                     pool.submit(() -> attemptConfirmedStart(gate)));
-            gate.countDown();
             var results = outcomes.stream().map(future -> {
                 try {
                     return future.get(15, TimeUnit.SECONDS);
@@ -627,6 +637,134 @@ class FocusSessionPostgresTest {
         assertThat(countEvents("SESSION_STARTED")).isEqualTo(2);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"end", "cancel", "scan", "otherScan"})
+    void anOverlappingScanCountsOnlyTheTransitionItCommits(String winner) throws Exception {
+        var started = running(60);
+        var processedAt = started.dueAt().plusSeconds(11);
+        var candidateSelected = new CountDownLatch(1);
+        var finishScan = new CountDownLatch(1);
+        var coordinatedSessions = new FocusSessionRepository(jdbc, schema) {
+            @Override
+            public List<FocusSession> findDueRunning(OffsetDateTime now, int limit) {
+                var found = super.findDueRunning(now, limit);
+                assertThat(found).extracting(FocusSession::id).containsExactly(started.id());
+                candidateSelected.countDown();
+                await(finishScan);
+                return found;
+            }
+        };
+        var scanning = fixedTimer(coordinatedSessions, processedAt.toInstant());
+        var competing = fixedTimer(sessions, processedAt.toInstant());
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var scan = pool.submit(() -> scanning.expireDueSessions(1));
+            try {
+                await(candidateSelected);
+                switch (winner) {
+                    case "end" -> assertThat(competing.end(started.id()).endReason()).isEqualTo("EXPIRED");
+                    case "cancel" -> assertThat(competing.cancel(started.id()).endReason()).isEqualTo("EXPIRED");
+                    case "otherScan" -> assertThat(competing.expireDueSessions(1)).isEqualTo(1);
+                    case "scan" -> { }
+                    default -> throw new AssertionError(winner);
+                }
+            } finally {
+                finishScan.countDown();
+            }
+            int scanCount = scan.get(15, TimeUnit.SECONDS);
+            var terminal = competing.find(started.id()).orElseThrow();
+            assertThat(competing.end(started.id())).isEqualTo(terminal);
+            assertReason(() -> competing.cancel(started.id()), CONFLICT);
+            assertThat(competing.expireDueSessions(1)).isZero();
+            assertThat(terminal.status()).isEqualTo(ENDED);
+            assertThat(terminal.endReason()).isEqualTo("EXPIRED");
+            assertThat(terminal.version()).isEqualTo(started.version() + 1);
+            assertThat(terminal.endedAt()).isEqualTo(started.dueAt());
+            assertThat(terminal.dueAt()).isNull();
+            assertThat(countEvents("SESSION_ENDED")).isEqualTo(1);
+            assertThat(countEvents("SESSION_CANCELLED")).isZero();
+            var event = payload("SESSION_ENDED");
+            assertThat(event.path("scheduled_due_at").asText()).isEqualTo(started.dueAt().toInstant().toString());
+            assertThat(event.path("processed_at").asText()).isEqualTo(processedAt.toInstant().toString());
+            assertThat(sessions.countEnded(userA, new StatisticsRange(started.dueAt(), processedAt)))
+                    .isEqualTo(new StatisticsResponse.Sessions(1, 0));
+            assertThat(sessions.countEnded(userA, new StatisticsRange(processedAt, processedAt.plusSeconds(1))))
+                    .isEqualTo(new StatisticsResponse.Sessions(0, 0));
+            assertTaskAndStepStillOpen();
+            assertThat(scanCount).as("rows settled by this scan").isEqualTo(winner.equals("scan") ? 1 : 0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void competingManualTerminalRequestsKeepTheFirstClassification(boolean endWins) throws Exception {
+        var started = running(60);
+        var processedAt = started.startAt().plusSeconds(30);
+        var winnerHasLock = new CountDownLatch(1);
+        var contenderReady = new CountDownLatch(1);
+        var coordinatedSessions = new FocusSessionRepository(jdbc, schema) {
+            @Override
+            public Optional<FocusSession> findByIdForUpdate(long userId, long sessionId) {
+                var locked = super.findByIdForUpdate(userId, sessionId);
+                winnerHasLock.countDown();
+                await(contenderReady);
+                return locked;
+            }
+        };
+        var first = fixedTimer(coordinatedSessions, processedAt.toInstant());
+        var second = fixedTimer(sessions, processedAt.toInstant());
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var winner = pool.submit(() -> endWins ? first.end(started.id()) : first.cancel(started.id()));
+            var contender = pool.submit(() -> {
+                await(winnerHasLock);
+                contenderReady.countDown();
+                assertReason(() -> {
+                    if (endWins) second.cancel(started.id());
+                    else second.end(started.id());
+                }, CONFLICT);
+            });
+            var settled = winner.get(15, TimeUnit.SECONDS);
+            contender.get(15, TimeUnit.SECONDS);
+            assertThat(second.find(started.id()).orElseThrow()).isEqualTo(settled);
+            assertThat(settled.status()).isEqualTo(endWins ? ENDED : CANCELLED);
+            assertThat(settled.endReason()).isEqualTo(endWins ? "USER_ENDED" : "USER_CANCELLED");
+            assertThat(settled.endedAt()).isEqualTo(processedAt);
+            assertThat(settled.version()).isEqualTo(started.version() + 1);
+            assertThat(countEvents("SESSION_ENDED")).isEqualTo(endWins ? 1 : 0);
+            assertThat(countEvents("SESSION_CANCELLED")).isEqualTo(endWins ? 0 : 1);
+            var event = payload(endWins ? "SESSION_ENDED" : "SESSION_CANCELLED");
+            assertThat(event.path("scheduled_due_at").asText()).isEqualTo(started.dueAt().toInstant().toString());
+            assertThat(event.path("processed_at").asText()).isEqualTo(processedAt.toInstant().toString());
+            assertThat(sessions.countEnded(userA, new StatisticsRange(started.startAt(), started.dueAt())))
+                    .isEqualTo(new StatisticsResponse.Sessions(0, endWins ? 1 : 0));
+            assertTaskAndStepStillOpen();
+        }
+    }
+
+    private FocusSessionService fixedTimer(FocusSessionRepository repository, Instant now) {
+        return new FocusSessionService(() -> users.findById(userA).orElseThrow(), users, tasks, repository, events,
+                new DataSourceTransactionManager(dataSource), Clock.fixed(now, ZoneOffset.UTC));
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).as("concurrent test checkpoint reached").isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+
+    private void assertTaskAndStepStillOpen() {
+        assertThat(jdbc.queryForObject("SELECT status FROM " + schema + ".task WHERE id=?", String.class, taskId))
+                .isEqualTo("TODO");
+        assertThat(jdbc.queryForObject("SELECT completed_at::text FROM " + schema + ".task WHERE id=?",
+                String.class, taskId)).isNull();
+        assertThat(jdbc.queryForObject("SELECT status FROM " + schema + ".task_step WHERE id=?", String.class, stepId))
+                .isEqualTo("TODO");
+        assertThat(countEvents("TASK_COMPLETED")).isZero();
+        assertThat(countEvents("STEP_COMPLETED")).isZero();
+    }
+
     @Test
     void timerHttpOperationsUseRealTransactionsAndReturnTheCorrectBoundaryStates() {
         new WebApplicationContextRunner()
@@ -648,10 +786,41 @@ class FocusSessionPostgresTest {
                             .andReturn();
                     long id = json.readTree(started.getResponse().getContentAsString()).path("id").asLong();
                     String sessionPath = "/api/focusbuddy/sessions/" + id;
+                    String activePath = "/api/focusbuddy/sessions/active";
                     mvc.perform(post(startPath).contextPath("/api")
                                     .header("Idempotency-Key", requestId).contentType(MediaType.APPLICATION_JSON)
                                     .content("{\"durationSeconds\":60}"))
                             .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(id));
+                    mvc.perform(post(startPath).contextPath("/api")
+                                    .header("Idempotency-Key", requestId).contentType(MediaType.APPLICATION_JSON)
+                                    .content("{\"durationSeconds\":61}"))
+                            .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("CONFLICT"));
+                    mvc.perform(get(activePath).contextPath("/api"))
+                            .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(id));
+                    mvc.perform(get(sessionPath).contextPath("/api"))
+                            .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("RUNNING"));
+                    identity.set(userB);
+                    try {
+                        for (String path : List.of(sessionPath, activePath)) {
+                            mvc.perform(get(path).contextPath("/api"))
+                                    .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("NOT_FOUND"));
+                        }
+                        for (String action : List.of("pause", "resume", "end", "cancel")) {
+                            mvc.perform(post(sessionPath + "/" + action).contextPath("/api"))
+                                    .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("NOT_FOUND"));
+                        }
+                        mvc.perform(post(startPath).contextPath("/api")
+                                        .header("Idempotency-Key", requestId).contentType(MediaType.APPLICATION_JSON)
+                                        .content("{\"durationSeconds\":60}"))
+                                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("NOT_FOUND"));
+                    } finally {
+                        identity.set(userA);
+                    }
+                    assertThat(service.find(id)).get().extracting(FocusSession::version).isEqualTo(1L);
+                    assertThat(countAllEvents("SESSION_PAUSED")).isZero();
+                    assertThat(countAllEvents("SESSION_RESUMED")).isZero();
+                    assertThat(countAllEvents("SESSION_ENDED")).isZero();
+                    assertThat(countAllEvents("SESSION_CANCELLED")).isZero();
                     clock.advance(Duration.ofSeconds(60).minusNanos(500_000));
                     mvc.perform(post(sessionPath + "/pause").contextPath("/api"))
                             .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("PAUSED"))
@@ -662,6 +831,7 @@ class FocusSessionPostgresTest {
                     jdbc.update("UPDATE " + schema + ".task SET status='TODO' WHERE id=?", taskId);
                     mvc.perform(post(sessionPath + "/resume").contextPath("/api"))
                             .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("RUNNING"));
+                    var resumedDueAt = service.find(id).orElseThrow().dueAt();
                     clock.advance(Duration.ofSeconds(2));
                     mvc.perform(post(sessionPath + "/cancel").contextPath("/api"))
                             .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("ENDED"))
@@ -669,16 +839,59 @@ class FocusSessionPostgresTest {
                     assertThat(countSessions()).isEqualTo(1);
                     assertThat(countEvents("SESSION_ENDED")).isEqualTo(1);
                     assertThat(countEvents("SESSION_CANCELLED")).isZero();
+                    var cancelEvent = payload("SESSION_ENDED");
+                    assertThat(Instant.parse(cancelEvent.path("scheduled_due_at").asText()))
+                            .isEqualTo(resumedDueAt.toInstant());
+                    assertThat(Instant.parse(cancelEvent.path("processed_at").asText())).isEqualTo(clock.instant());
+                    mvc.perform(get(sessionPath).contextPath("/api"))
+                            .andExpect(status().isOk()).andExpect(jsonPath("$.endReason").value("EXPIRED"));
+                    mvc.perform(get(activePath).contextPath("/api"))
+                            .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("NOT_FOUND"));
+                    identity.set(userB);
+                    try {
+                        mvc.perform(get(sessionPath).contextPath("/api"))
+                                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("NOT_FOUND"));
+                    } finally {
+                        identity.set(userA);
+                    }
+                    mvc.perform(post(startPath).contextPath("/api")
+                                    .header("Idempotency-Key", requestId).contentType(MediaType.APPLICATION_JSON)
+                                    .content("{\"durationSeconds\":60}"))
+                            .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(id))
+                            .andExpect(jsonPath("$.endReason").value("EXPIRED"));
+                    assertThat(countSessions()).isEqualTo(1);
+                    assertThat(countEvents("SESSION_CREATED")).isEqualTo(1);
+                    assertThat(countEvents("SESSION_STARTED")).isEqualTo(1);
+
+                    var manualEnd = running(60);
+                    mvc.perform(post("/api/focusbuddy/sessions/" + manualEnd.id() + "/end").contextPath("/api"))
+                            .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("ENDED"))
+                            .andExpect(jsonPath("$.endReason").value("USER_ENDED"));
+                    var manualCancel = running(60);
+                    mvc.perform(post("/api/focusbuddy/sessions/" + manualCancel.id() + "/cancel").contextPath("/api"))
+                            .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CANCELLED"))
+                            .andExpect(jsonPath("$.endReason").value("USER_CANCELLED"));
+                    var lateEnd = running(60);
+                    clock.advance(Duration.ofSeconds(61));
+                    mvc.perform(post("/api/focusbuddy/sessions/" + lateEnd.id() + "/end").contextPath("/api"))
+                            .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("ENDED"))
+                            .andExpect(jsonPath("$.endReason").value("EXPIRED"));
+                    var endEvent = payload("SESSION_ENDED");
+                    assertThat(Instant.parse(endEvent.path("scheduled_due_at").asText()))
+                            .isEqualTo(lateEnd.dueAt().toInstant());
+                    assertThat(Instant.parse(endEvent.path("processed_at").asText())).isEqualTo(clock.instant());
+                    assertTaskAndStepStillOpen();
                 });
     }
 
-    private String attemptConfirmedStart(CountDownLatch gate) throws Exception {
+    private String attemptConfirmedStart(CyclicBarrier gate) throws Exception {
         identity.set(userA);
         gate.await(10, TimeUnit.SECONDS);
         try {
             service.startNew(taskId, stepId, 600, UUID.randomUUID());
             return "STARTED";
-        } catch (BusinessDataException | DuplicateKeyException rejected) {
+        } catch (BusinessDataException rejected) {
+            assertThat(rejected.reason()).isEqualTo(CONFLICT);
             return "REJECTED";
         }
     }
@@ -733,6 +946,31 @@ class FocusSessionPostgresTest {
         assertThat(service.active().orElseThrow().id()).isEqualTo(started.id());
         assertThat(countSessions()).isEqualTo(1);
         assertThat(countEvents("SESSION_ENDED")).isZero();
+    }
+
+    @Test
+    void aPausedSessionBlocksASecondStartWithoutWriting() {
+        var paused = service.pause(running(600).id());
+        assertReason(() -> service.startNew(taskId, stepId, 300, UUID.randomUUID()), CONFLICT);
+        assertThat(service.active()).contains(paused);
+        assertThat(countSessions()).isEqualTo(1);
+        assertThat(countEvents("SESSION_CREATED")).isEqualTo(1);
+        assertThat(countEvents("SESSION_STARTED")).isEqualTo(1);
+        assertThat(countEvents("SESSION_ENDED")).isZero();
+    }
+
+    @Test
+    void confirmedStartCannotUseAnotherUsersTaskOrStep() {
+        identity.set(userB);
+        var other = data.createTask(new CreateTaskCommand(UUID.randomUUID(), "另一人的任务", null,
+                List.of("写一", "写二")));
+        identity.set(userA);
+        assertReason(() -> service.startNew(other.task().id(), other.steps().getFirst().id(), 60, UUID.randomUUID()),
+                NOT_FOUND);
+        assertReason(() -> service.startNew(taskId, other.steps().getFirst().id(), 60, UUID.randomUUID()), NOT_FOUND);
+        assertThat(countSessions()).isZero();
+        assertThat(countAllEvents("SESSION_CREATED")).isZero();
+        assertThat(countAllEvents("SESSION_STARTED")).isZero();
     }
 
     @Test
