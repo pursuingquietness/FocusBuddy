@@ -29,7 +29,8 @@ export async function readChatEvents(body, onEvent = () => {}) {
             if (!value || typeof value !== 'object' || Array.isArray(value)) throw streamError('INVALID_CHAT_RESPONSE')
             if (type === 'done') return value
             if (type === 'app_error') {
-              throw streamError(typeof value.code === 'string' && /^[A-Z_]{1,40}$/.test(value.code) ? value.code : 'INVALID_CHAT_RESPONSE')
+              const code = typeof value.code === 'string' && /^[A-Z_]{1,40}$/.test(value.code) ? value.code : 'INVALID_CHAT_RESPONSE'
+              throw Object.assign(streamError(code), { data: value })
             }
             if (type !== 'delta' && type !== 'tool') throw streamError('INVALID_CHAT_RESPONSE')
             onEvent({ type, data: value })

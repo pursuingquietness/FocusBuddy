@@ -59,9 +59,30 @@ public final class AiJobUsageService {
         }
     }
 
+    public void observeAgentRoundSafely(long userId, UUID jobId, ModelCallLog.CallSummary call) {
+        try {
+            recordRound(userId, jobId, Operation.AGENT_CHAT, call);
+        } catch (RuntimeException failure) {
+            logAgentUsageFailure(jobId, failure);
+        }
+    }
+
+    public void finalizeAgentSafely(long userId, UUID jobId) {
+        try {
+            finalizeJob(userId, jobId, Operation.AGENT_CHAT);
+        } catch (RuntimeException failure) {
+            logAgentUsageFailure(jobId, failure);
+        }
+    }
+
+    private static void logAgentUsageFailure(UUID jobId, RuntimeException failure) {
+        LOG.warn("event=focusbuddy_ai_job_usage_error jobId={} operation=AGENT_CHAT exceptionType={}",
+                jobId, failure.getClass().getSimpleName());
+    }
+
     public Optional<SummaryRecord> recordRoundAndFinalize(
             long userId, UUID jobId, Operation operation, ModelCallLog.CallSummary call) {
-        RoundRecord round = toRoundRecord(call);
+        RoundRecord round = toRoundRecord(call, operation);
         return tx.execute(status -> {
             if (!repository.lockOwnedJob(userId, jobId, operation)) return Optional.empty();
             repository.upsertRound(userId, jobId, operation, round);
@@ -70,7 +91,7 @@ public final class AiJobUsageService {
     }
 
     public void recordRound(long userId, UUID jobId, Operation operation, ModelCallLog.CallSummary call) {
-        RoundRecord round = toRoundRecord(call);
+        RoundRecord round = toRoundRecord(call, operation);
         tx.executeWithoutResult(status -> {
             if (!repository.lockOwnedJob(userId, jobId, operation)) return;
             repository.upsertRound(userId, jobId, operation, round);
@@ -134,6 +155,10 @@ public final class AiJobUsageService {
     }
 
     static RoundRecord toRoundRecord(ModelCallLog.CallSummary call) {
+        return toRoundRecord(call, null);
+    }
+
+    private static RoundRecord toRoundRecord(ModelCallLog.CallSummary call, Operation operation) {
         if (call == null || call.round() < 1 || call.round() > 20 || call.providerOutcome() == null) {
             throw new IllegalArgumentException("Valid ModelCallLog.CallSummary is required");
         }
@@ -150,7 +175,7 @@ public final class AiJobUsageService {
             return new RoundRecord(call.round(), model, call.providerOutcome(), RoundStatus.ACTUAL,
                     false, prompt, completion, total, failure);
         }
-        boolean estimable = call.providerOutcome() == ProviderOutcome.UNKNOWN
+        boolean estimable = (operation != Operation.AGENT_CHAT && call.providerOutcome() == ProviderOutcome.UNKNOWN)
                 || (call.failure() != null && DISCONNECT_OR_TIMEOUT_FAILURES.contains(call.failure()));
         RoundStatus status = (prompt != null || completion != null || total != null)
                 ? RoundStatus.PARTIAL : RoundStatus.MISSING;

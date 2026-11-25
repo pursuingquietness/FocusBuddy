@@ -140,6 +140,7 @@ class UserJobRateLimitIT {
                 .execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V014__ai_job_global_rate_limit.sql"))
                 .execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V015__agent_chat_jobs.sql")).execute(dataSource);
         assertThat(jdbc.queryForObject(
                 "SELECT user_admission_required FROM focusbuddy.ai_job WHERE id = ?", Boolean.class, legacyJob))
                 .isFalse();

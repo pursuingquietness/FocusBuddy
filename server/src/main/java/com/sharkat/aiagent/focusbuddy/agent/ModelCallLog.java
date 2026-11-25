@@ -77,6 +77,21 @@ public final class ModelCallLog {
         INVALID_RESPONSE, GLOBAL_RATE_LIMITED, GLOBAL_LIMITER_UNAVAILABLE, GLOBAL_PERMIT_EXPIRED
     }
 
+    private volatile java.util.function.ToLongFunction<UUID> beforeSend;
+
+    void beforeSend(java.util.function.ToLongFunction<UUID> fence) {
+        beforeSend = fence;
+    }
+
+    boolean hasSendFence() { return beforeSend != null; }
+
+    void fenceSend(UUID attemptId) {
+        var fence = beforeSend;
+        if (fence != null && !limitSendingUntil(fence.applyAsLong(attemptId))) {
+            throw new java.util.concurrent.CancellationException();
+        }
+    }
+
     private ModelCallLog(EntryPoint entryPoint, String traceId, int round, Mode mode) {
         this.entryPoint = entryPoint;
         this.traceId = traceId;

@@ -112,6 +112,7 @@ class TaskSuggestionJobPostgresIT {
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V012__ai_job_user_admission.sql")).execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V013__ai_job_token_usage.sql")).execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V014__ai_job_global_rate_limit.sql")).execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V015__agent_chat_jobs.sql")).execute(dataSource);
         assertThat(jdbc.queryForObject("SELECT display_name FROM focusbuddy.app_user WHERE id = ?", String.class, oldUser))
                 .isEqualTo("Preexisting user");
 
@@ -587,6 +588,10 @@ class TaskSuggestionJobPostgresIT {
 
         HttpResponse<String> write(String method, String path, String body, String... keys) throws Exception {
             return send(method, path, body, csrf, keys);
+        }
+
+        HttpResponse<java.io.InputStream> openStream(String path, String body, UUID key) throws Exception {
+            return client.send(request("POST", path, body, csrf, key.toString()), HttpResponse.BodyHandlers.ofInputStream());
         }
 
         CompletableFuture<HttpResponse<String>> writeAsync(String path, String body, String key) {

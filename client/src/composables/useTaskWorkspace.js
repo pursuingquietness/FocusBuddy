@@ -12,6 +12,7 @@ export function useTaskWorkspace({ taskId = () => undefined, onSaved = () => {},
     },
     initiallyOnline: navigator.onLine,
     onSaved, deadlineScope, streamChat,
+    chatJobs: streamChat && import.meta.env?.DEV && import.meta.env.VITE_FOCUSBUDDY_AGENT_JOBS_ENABLED === 'true',
     suggestionJobs: import.meta.env?.DEV && import.meta.env.VITE_FOCUSBUDDY_TASK_SUGGESTION_JOBS_ENABLED === 'true'
   })
   const networkChanged = () => workspace.setOnline(navigator.onLine)

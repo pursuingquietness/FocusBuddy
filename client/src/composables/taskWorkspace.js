@@ -9,6 +9,8 @@ const validText = (value, limit) => value.length > 0 && !value.includes('\0') &&
 const emptyDraft = () => ({ title: '', steps: ['', ''] })
 const taskId = value => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
 const activeSuggestionJob = status => status === 'PENDING' || status === 'RUNNING'
+const terminalChatErrors = new Set(['CHAT_RESULT_EXPIRED', 'CHAT_RESULT_UNAVAILABLE'])
+const failedChatJob = status => status === 'FAILED' || status === 'REJECTED'
 const terminalSuggestionErrors = new Set(['USER_RATE_LIMITED', 'ADMISSION_DENIED', 'ADMISSION_UNAVAILABLE', 'ADMISSION_EXPIRED',
   'MODEL_BUSY', 'MODEL_NOT_SENT', 'PROVIDER_OUTCOME_UNKNOWN', 'MODEL_TIMEOUT', 'MODEL_UNAVAILABLE', 'INVALID_MODEL_OUTPUT',
   'RESULT_EXPIRED', 'IDEMPOTENCY_KEY_REUSED'])
@@ -64,7 +66,7 @@ const toolNames = { get_task_status: '任务状态查询', get_user_preferences:
   get_recent_task_records: '历史记录查询', create_micro_task: '任务候选' }
 
 // Project actual tool output, never render raw JSON, provider diagnostics or confirmation context.
-function chatTool(tool) {
+function chatTool(tool, verifiedJob) {
   const known = Object.hasOwn(toolNames, tool?.toolName)
   const name = known ? toolNames[tool.toolName] : '未知工具'
   const result = tool?.result
@@ -75,6 +77,12 @@ function chatTool(tool) {
     if (action?.type !== 'CREATE_MICRO_TASK' || !UUID.test(action.requestId)) return failure('候选格式无法识别，请手动填写任务。')
     try { return { name, kind: 'candidate', summary: '等待你选择、编辑并确认保存，尚未创建任务。', candidate: normalizeDraft(action.candidate) } }
     catch { return failure('候选格式无法识别，请手动填写任务。') }
+  }
+  if (verifiedJob && tool.toolName === 'create_micro_task' && result?.code === 'SAVED') {
+    const task = result.task
+    if (!positiveNumber(task?.id) || !taskStatuses.includes(task.status)
+        || !Number.isInteger(task.stepCount) || task.stepCount < 2 || task.stepCount > 5) invalidChat()
+    return { name: '任务保存', kind: 'saved', summary: '已保存到任务列表。', task }
   }
   if (tool.toolName === 'create_micro_task') return failure('聊天未确认保存任务，请以任务详情或下方确认保存结果为准。')
   if (result?.code !== 'OK') {
@@ -100,7 +108,7 @@ function chatTool(tool) {
   return { name, kind: 'read', summary: '读取到 ' + result.records.length + ' 条候选历史记录；仅下方经服务端复验的引用可作为依据。' }
 }
 
-function chatResponse(response) {
+function chatResponse(response, verifiedJob = false) {
   if (!validText(text(response?.reply), 4000) || !UUID.test(response?.conversationId) || !Array.isArray(response.toolResults) || response.toolResults.length > 4
       || !Array.isArray(response.evidence_record_ids) || !Array.isArray(response.evidence_records)) invalidChat()
   const ids = response.evidence_record_ids
@@ -117,7 +125,12 @@ function chatResponse(response) {
     return { eventId: record.event_id, eventTime: record.event_time, taskId: record.task_id, title: record.task_title,
       status: record.current_task_status, reportedStarted: record.reported_started }
   })
-  return { role: 'assistant', text: response.reply, tools: response.toolResults.map(chatTool), evidence, conversationId: response.conversationId }
+  const tools = response.toolResults.map(tool => chatTool(tool, verifiedJob))
+  const partial = verifiedJob && response.status === 'PARTIALLY_SUCCEEDED'
+  if (partial && (!tools.some(tool => tool.kind === 'saved') || response.summaryFailure?.stage !== 'AGENT_SUMMARY'
+      || !/^[A-Z_]{1,40}$/.test(response.summaryFailure.code))) invalidChat()
+  return { role: 'assistant', text: response.reply, tools, evidence, conversationId: response.conversationId,
+    ...(partial ? { summaryFailure: message(flowError(response.summaryFailure.code)) } : {}) }
 }
 
 function identityId(user) {
@@ -148,6 +161,12 @@ function message(error) {
     STORAGE_UNAVAILABLE: '服务暂时无法读取数据库，请稍后重试。',
     MODEL_UNAVAILABLE: 'AI 暂时不可用，你仍可手动填写并保存任务。',
     INVALID_MODEL_OUTPUT: 'AI 建议格式不合要求，你仍可手动填写并保存任务。',
+    CHAT_JOB_NOT_FOUND: '未找到上次对话作业。可以发送新消息。',
+    CHAT_RESULT_EXPIRED: '这次对话的结果已过期。',
+    CHAT_RESULT_UNAVAILABLE: '这次对话引用的记录已变更或无法访问，历史结果已失效。',
+    MODEL_DISCONNECTED: 'AI 服务连接中断。',
+    CLIENT_DISCONNECTED: '浏览器连接已断开。',
+    AGENT_INTERRUPTED: '生成过程已中断。',
     MODEL_TIMEOUT: 'AI 等待超时，你仍可手动填写任务，或稍后再次生成。',
     MODEL_BUSY: 'AI 正在处理其他请求，请稍后再试，也可以手动填写。',
     USER_RATE_LIMITED: '每分钟最多发起 5 次新的 AI 生成，请稍后再试，也可以先手动填写任务。',
@@ -170,7 +189,7 @@ function message(error) {
 }
 
 export function createTaskWorkspace(api, { storage, createRequestKey = () => crypto.randomUUID(), onSaved = () => {}, initiallyOnline = true,
-  deadlineScope, streamChat = false, suggestionJobs = false, suggestionPollInterval = 2000, suggestionPollLimit = 15 } = {}) {
+  deadlineScope, streamChat = false, chatJobs = false, suggestionJobs = false, suggestionPollInterval = 2000, suggestionPollLimit = 15 } = {}) {
   const state = reactive({ user: null, description: '', draft: emptyDraft(), suggestion: null, savedTask: null,
     items: [], nextBeforeId: null, nextCursor: null, deadlineOrder: 'asc', orderMode: 'deadline',
     taskOrderVersion: null, stepOrdering: null, listLoaded: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
@@ -179,6 +198,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   let sequence = 0
   let controller
   let chatIndex
+  const chatStorageKey = id => `focusbuddy:pending-chat:v1:${id}`
   const storageKey = id => `focusbuddy:pending-task:v1:${id}`
   const current = operation => !disposed && operation.sequence === sequence
   const start = busy => {
@@ -259,6 +279,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
           state.recoveryError = true
           throw flowError('BROKEN_PENDING')
         }
+        if (chatJobs) await restoreChat(owner, operation)
       }
     } catch (error) { report(operation, error) } finally { finish(operation) }
   }
@@ -344,27 +365,118 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     }
   }
 
+  function storeChat(snapshot) {
+    state.chatRetry = snapshot
+    try { storage.setItem(chatStorageKey(snapshot.owner), snapshot.key) }
+    catch { state.notice = '本次对话只能在当前页面恢复。' }
+  }
+
+  function clearChat(snapshot) {
+    if (state.chatRetry?.key !== snapshot.key) return
+    state.chatRetry = null
+    try {
+      const key = chatStorageKey(snapshot.owner)
+      if (storage.getItem(key) === snapshot.key) storage.removeItem(key)
+    } catch { state.notice = '浏览器未能清除本次对话的恢复记录。' }
+  }
+
+  function acceptChat(response, index, snapshot) {
+    if (snapshot && (response?.requestId !== snapshot.key || !UUID.test(response.jobId)
+        || !['SUCCEEDED', 'PARTIALLY_SUCCEEDED'].includes(response.status))) invalidChat()
+    const reply = chatResponse(response, !!snapshot)
+    if (index !== undefined) state.messages[index].status = 'sent'
+    state.messages.push(reply)
+    state.conversationId = reply.conversationId
+    if (snapshot) clearChat(snapshot)
+    else state.chatRetry = null
+    if (index !== undefined && text(state.description) === state.messages[index].text) state.description = ''
+  }
+
+  function readChatJob(job, snapshot) {
+    if (job?.requestId !== snapshot.key || !UUID.test(job.jobId)) invalidChat()
+    if (activeSuggestionJob(job.status)) return null
+    if (job.resultAvailability === 'EXPIRED' || job.resultAvailability === 'INVALIDATED') {
+      throw flowError(job.resultAvailability === 'EXPIRED' ? 'CHAT_RESULT_EXPIRED' : 'CHAT_RESULT_UNAVAILABLE')
+    }
+    if (failedChatJob(job.status)) {
+      throw Object.assign(flowError(job.errorCode || 'INVALID_CHAT_RESPONSE'), { job })
+    }
+    if (!job.result || job.result.jobId !== job.jobId || job.result.status !== job.status) invalidChat()
+    return job.result
+  }
+
+  function handleChatError(error, snapshot) {
+    if (!snapshot) return
+    const data = error.response?.data || error.data || error.job
+    const code = data?.code || error.code
+    if (terminalChatErrors.has(code) || (data?.requestId === snapshot.key && failedChatJob(data.status))
+        || (error.response?.status === 409 && code === 'IDEMPOTENCY_KEY_REUSED')) clearChat(snapshot)
+  }
+
+  async function restoreChat(owner, operation) {
+    let key
+    try { key = storage.getItem(chatStorageKey(owner)) } catch { return }
+    if (!UUID.test(key)) return
+    const snapshot = { key, owner }
+    state.chatRetry = snapshot
+    try {
+      const job = await api.getChatJob(key, { signal: operation.signal })
+      if (!current(operation) || !await checkIdentity(operation)) return
+      const result = readChatJob(job, snapshot)
+      if (result) acceptChat(result, undefined, snapshot)
+    } catch (error) {
+      if (!current(operation)) return
+      handleChatError(error, snapshot)
+      if (error.response?.status !== 404) report(operation, error)
+    }
+  }
+
   async function sendChat({ retry = false } = {}) {
     if (!mayAct() || state.pending) return
     const previous = retry ? state.chatRetry : null
-    if (retry && !previous) return
-    const input = previous?.message || text(state.description)
+    if (retry && !previous || chatJobs && !retry && state.chatRetry) return
+    const input = previous?.request?.message || previous?.message || text(state.description)
     const operation = start('chatting')
     state.notice = ''
     chatIndex = undefined
     let index = previous?.index
+    let snapshot = chatJobs ? previous : null
     try {
       requireOnline()
-      if (!validText(input, 2000)) throw flowError('INVALID_DESCRIPTION')
       if (!await checkIdentity(operation)) return
+      if (chatJobs && snapshot && snapshot.owner !== identityId(state.user)) return
+      if (!chatJobs || !retry) {
+        if (!validText(input, 2000)) throw flowError('INVALID_DESCRIPTION')
+      }
+      const options = { signal: operation.signal }
+      if (snapshot) {
+        try {
+          const job = await api.getChatJob(snapshot.key, options)
+          if (!current(operation) || !await checkIdentity(operation)) return
+          const recovered = readChatJob(job, snapshot)
+          if (recovered) acceptChat(recovered, index, snapshot)
+          else state.notice = '这次对话仍在处理，可稍后查询。'
+          return
+        } catch (error) {
+          if (!current(operation)) return
+          if (error.response?.status !== 404) throw error
+          if (!snapshot.request) {
+            clearChat(snapshot)
+            throw flowError('CHAT_JOB_NOT_FOUND')
+          }
+        }
+      }
       if (index === undefined) {
         state.messages = state.messages.slice(-38)
         index = state.messages.push({ role: 'user', text: input, status: 'pending' }) - 1
       } else state.messages[index].status = 'pending'
       chatIndex = index
-      state.chatRetry = { message: input, index }
-      const request = { message: input, ...(state.conversationId ? { conversationId: state.conversationId } : {}) }
-      const options = { signal: operation.signal }
+      const request = snapshot?.request || { message: input, ...(state.conversationId ? { conversationId: state.conversationId } : {}) }
+      if (chatJobs) {
+        snapshot = snapshot || { owner: identityId(state.user), key: createRequestKey(), index, request: Object.freeze(request) }
+        storeChat(snapshot)
+        options.requestId = snapshot.key
+      } else state.chatRetry = { message: input, index }
       if (streamChat) state.chatPreview = { text: '', tools: [] }
       const response = streamChat
         ? await api.chatStream(request, { ...options, onEvent: event => updateChatPreview(operation, event) })
@@ -372,17 +484,18 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       if (!current(operation)) return
       state.chatPreview = null
       if (!await checkIdentity(operation)) return
-      const reply = chatResponse(response)
-      state.messages[index].status = 'sent'
-      state.messages.push(reply)
-      state.conversationId = reply.conversationId
-      state.chatRetry = null
-      if (text(state.description) === input) state.description = ''
+      if (snapshot && activeSuggestionJob(response?.status)) {
+        readChatJob(response, snapshot)
+        state.notice = '这次对话仍在处理，可稍后查询。'
+        return
+      }
+      acceptChat(response, index, snapshot)
     } catch (error) {
       if (current(operation)) {
         if (index !== undefined && state.messages[index]?.role === 'user') state.messages[index].status = 'failed'
-        if (modelRateLimitMessage(error.response?.data?.code || error.code)) state.chatRetry = null
-        if (error.response?.status === 403 || error.code === 'FORBIDDEN') { clearAssistant(); state.user = null }
+        if (chatJobs) handleChatError(error, snapshot)
+        else if (modelRateLimitMessage(error.response?.data?.code || error.code)) state.chatRetry = null
+        if ((error.response?.status === 403 && error.response?.data?.code !== 'ADMISSION_DENIED') || error.code === 'FORBIDDEN') { clearAssistant(); state.user = null }
         state.error = message(error)
       }
     } finally {
@@ -421,7 +534,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     chatIndex = undefined
     state.chatPreview = null
     state.busy = ''
-    state.notice = offline ? '' : '本次生成已取消。'
+    state.notice = offline ? '' : chatJobs ? '已停止接收，可查询本次对话结果。' : '本次生成已取消。'
     state.error = offline ? message(flowError('OFFLINE')) : ''
   }
 

@@ -12,6 +12,7 @@ import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyAgentOutput;
 import com.sharkat.aiagent.focusbuddy.service.BusinessDataException;
 import com.sharkat.aiagent.focusbuddy.service.EvidenceValidationService;
 import com.sharkat.aiagent.focusbuddy.tool.FocusBuddyTool;
+import com.sharkat.aiagent.focusbuddy.tool.CreateMicroTaskTool.ConfirmedWriter;
 import com.sharkat.aiagent.focusbuddy.tool.RecentTaskRecordsTool;
 import org.springframework.dao.DataAccessException;
 import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatRequest;
@@ -43,7 +44,12 @@ import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
+
+import com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.NotClaimed;
+import org.springframework.transaction.TransactionException;
 
 import static com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgentException.Reason.*;
 
@@ -130,15 +136,19 @@ public final class FocusBuddyAgent {
     }
 
     public Reply chat(FocusBuddyChatRequest request) {
-        return run(request, null);
+        return run(request, null, null);
     }
 
     public Reply chatStream(FocusBuddyChatRequest request, StreamEvents events) {
-        return run(request, Objects.requireNonNull(events));
+        return run(request, Objects.requireNonNull(events), null);
     }
 
-    private Reply run(FocusBuddyChatRequest request, StreamEvents events) {
-        var trace = new RequestTrace();
+    public Reply executeJob(FocusBuddyChatRequest request, StreamEvents events, JobHooks hooks) {
+        return run(request, events, Objects.requireNonNull(hooks));
+    }
+
+    private Reply run(FocusBuddyChatRequest request, StreamEvents events, JobHooks hooks) {
+        var trace = new RequestTrace(hooks);
         String entryPoint = events == null ? "chat" : "chat_stream";
         try {
             return run(request, events, trace, entryPoint);
@@ -175,7 +185,7 @@ public final class FocusBuddyAgent {
         var options = (ToolCallingChatOptions) baseOptions.copy();
         options.setToolCallbacks(tools);
         options.setToolNames(Set.of());
-        options.setToolContext(Map.of());
+        options.setToolContext(toolContext(trace.hooks, start));
         options.setInternalToolExecutionEnabled(false);
         if (events != null && options instanceof DashScopeChatOptions dashScope) dashScope.setIncrementalOutput(true);
         List<Message> messages = new ArrayList<>();
@@ -212,11 +222,16 @@ public final class FocusBuddyAgent {
                     trace.replySource = hasEvidence ? "VERIFIED_FACTS" : "MODEL_TEXT";
                     remaining(start);
                     trace.phase = "DELIVERY";
+                    if (trace.hooks != null) trace.hooks.evidenceShown().accept(List.copyOf(supplied));
                     var reply = complete(new Reply(replyText, outcomes, prepared.conversationId(), output.evidenceRecordIds(),
-                            hasEvidence ? EvidenceStatus.VERIFIED_REFERENCES : EvidenceStatus.GENERAL_ADVICE, verified), events);
+                            hasEvidence ? EvidenceStatus.VERIFIED_REFERENCES : EvidenceStatus.GENERAL_ADVICE, verified), events, trace);
                     trace.outcome = "REPLIED";
                     // Tool-derived replies may contain evidence from other categories; never cache those facts.
-                    if (outcomes.isEmpty() && verified.isEmpty()) context.remember(prepared, input, output.reply());
+                    if (outcomes.isEmpty() && verified.isEmpty() && (trace.hooks == null || supplied.isEmpty())) {
+                        Runnable remember = () -> context.remember(prepared, input, output.reply());
+                        if (trace.hooks == null) remember.run();
+                        else trace.hooks.afterCommit().accept(remember);
+                    }
                     return reply;
                 }
                 var calls = answer.getToolCalls();
@@ -275,19 +290,23 @@ public final class FocusBuddyAgent {
                 }
                 // Return the actual candidate immediately; a later model response cannot erase or invent a pending action.
                 if (outcomes.stream().anyMatch(result -> "PENDING_CONFIRMATION".equals(result.result().path("code").asText()))) {
+                    if (trace.hooks != null) trace.hooks.evidenceShown().accept(List.copyOf(supplied));
                     trace.outcome = "PENDING_CONFIRMATION";
                     return complete(new Reply("候选任务尚未保存，请核对并通过任务确认接口明确保存。", outcomes, prepared.conversationId(),
-                            List.of(), EvidenceStatus.GENERAL_ADVICE, List.of()), events);
+                            List.of(), EvidenceStatus.GENERAL_ADVICE, List.of()), events, trace);
                 }
                 if (outcomes.stream().anyMatch(result -> !Set.of("OK", "SAVED").contains(result.result().path("code").asText()))) {
+                    if (trace.hooks != null) throw new FocusBuddyAgentException(TOOL_FAILURE);
                     trace.phase = trace.toolFailurePhase;
                     trace.outcome = "TOOL_REPORTED_FAILURE";
                     return complete(new Reply("工具未完成请求，请查看结果；仍可使用手动任务和计时接口。", outcomes, prepared.conversationId(),
-                            List.of(), EvidenceStatus.GENERAL_ADVICE, List.of()), events);
+                            List.of(), EvidenceStatus.GENERAL_ADVICE, List.of()), events, trace);
                 }
             }
             trace.phase = "MODEL_ROUND_BUDGET";
             throw new FocusBuddyAgentException(AGENT_LIMIT_REACHED);
+        } catch (NotClaimed | TransactionException failure) {
+            throw failure;
         } catch (UncheckedIOException failure) {
             trace.outcome = "CLIENT_DISCONNECTED";
             throw failure;
@@ -313,6 +332,18 @@ public final class FocusBuddyAgent {
         }
     }
 
+    private Map<String, Object> toolContext(JobHooks hooks, long start) {
+        if (hooks == null) return Map.of();
+        var context = new HashMap<>(hooks.toolContext());
+        if (context.get(ConfirmedWriter.CONTEXT_KEY) instanceof ConfirmedWriter writer) {
+            context.put(ConfirmedWriter.CONTEXT_KEY, (ConfirmedWriter) (id, write) -> writer.save(id, () -> {
+                remaining(start);
+                return write.get();
+            }));
+        }
+        return context;
+    }
+
     private static String verifiedReply(List<RecentTaskRecordsTool.Evidence> verified) {
         return verified.stream().map(record -> "事件 #" + record.eventId() + "（任务 #" + record.taskId()
                 + "）：用户当时自述" + (record.reportedStarted() ? "已启动" : "未启动") + "。")
@@ -331,6 +362,13 @@ public final class FocusBuddyAgent {
         var call = ModelCallLog.start(events == null ? ModelCallLog.EntryPoint.CHAT : ModelCallLog.EntryPoint.CHAT_STREAM,
                 trace.requestId, round, events == null ? ModelCallLog.Mode.SYNC : ModelCallLog.Mode.STREAM);
         call.model(modelName);
+        if (trace.hooks != null) {
+            call.beforeSend(attemptId -> {
+                long fence = trace.hooks.beforeSend().applyAsLong(attemptId);
+                long deadline = start + timeoutNanos;
+                return fence - deadline > 0 ? deadline : fence;
+            });
+        }
         String status = "FAILED";
         boolean complete = false;
         trace.phase = "MODEL_REQUEST";
@@ -369,6 +407,7 @@ public final class FocusBuddyAgent {
         } finally {
             if (call.started()) trace.modelRounds++;
             call.finish(LOG, status, complete);
+            if (trace.hooks != null) trace.hooks.roundFinished().accept(call.summary());
         }
     }
 
@@ -515,7 +554,7 @@ public final class FocusBuddyAgent {
             throw new FocusBuddyAgentException(MODEL_UNAVAILABLE);
         } catch (ExecutionException failure) {
             call.failed(ModelCallLog.classify(failure), failure.getCause());
-            throw modelFailure(failure);
+            throw modelFailure(failure, call);
         }
     }
 
@@ -565,7 +604,7 @@ public final class FocusBuddyAgent {
             throw new FocusBuddyAgentException(MODEL_UNAVAILABLE);
         } catch (ExecutionException failure) {
             call.failed(ModelCallLog.classify(failure), failure.getCause());
-            throw modelFailure(failure);
+            throw modelFailure(failure, call);
         } finally {
             // A stream has its own channel even when the SDK's outer subscription outlives cancellation.
             call.abort();
@@ -573,10 +612,19 @@ public final class FocusBuddyAgent {
         }
     }
 
-    private static FocusBuddyAgentException modelFailure(ExecutionException failure) {
+    private static FocusBuddyAgentException modelFailure(ExecutionException failure, ModelCallLog call) {
         var denied = Denied.find(failure);
         if (denied != null) return new FocusBuddyAgentException(FocusBuddyAgentException.Reason.valueOf(denied.reason().name()));
-        return new FocusBuddyAgentException(ModelCallLog.isTimeout(failure) ? MODEL_TIMEOUT : MODEL_UNAVAILABLE);
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof NotClaimed lost) throw lost;
+            if (cause instanceof DataAccessException storage) throw storage;
+            if (cause instanceof TransactionException storage) throw storage;
+        }
+        if (ModelCallLog.isTimeout(failure)) return new FocusBuddyAgentException(MODEL_TIMEOUT);
+        if (call.hasSendFence() && ModelCallLog.classify(failure) == ModelCallLog.Failure.UPSTREAM_DISCONNECT) {
+            return new FocusBuddyAgentException(MODEL_DISCONNECTED);
+        }
+        return new FocusBuddyAgentException(MODEL_UNAVAILABLE);
     }
 
     private long remaining(long start) {
@@ -585,8 +633,8 @@ public final class FocusBuddyAgent {
         return remaining;
     }
 
-    private static Reply complete(Reply reply, StreamEvents events) {
-        if (events != null) events.done(reply);
+    private static Reply complete(Reply reply, StreamEvents events, RequestTrace trace) {
+        if (events != null && trace.hooks == null) events.done(reply);
         return reply;
     }
 
@@ -602,7 +650,13 @@ public final class FocusBuddyAgent {
 
     private static final class RequestTrace {
         final long start = System.nanoTime();
-        final String requestId = UUID.randomUUID().toString();
+        final JobHooks hooks;
+        final String requestId;
+
+        RequestTrace(JobHooks hooks) {
+            this.hooks = hooks;
+            this.requestId = (hooks == null ? UUID.randomUUID() : hooks.jobId()).toString();
+        }
         final Map<ToolInput, Integer> inputRounds = new HashMap<>();
         long budgetStart;
         int modelRounds;
@@ -621,6 +675,11 @@ public final class FocusBuddyAgent {
     private record ToolBatch(Iterator<ToolCall> calls, Set<ToolInput> seen, Map<ToolInput, String> results) { }
 
     public enum EvidenceStatus { GENERAL_ADVICE, VERIFIED_REFERENCES }
+
+    public record JobHooks(UUID jobId, ToLongFunction<UUID> beforeSend,
+                           Consumer<ModelCallLog.CallSummary> roundFinished,
+                           Consumer<List<RecentTaskRecordsTool.Evidence>> evidenceShown,
+                           Consumer<Runnable> afterCommit, Map<String, Object> toolContext) { }
 
     public interface StreamEvents {
         void delta(String text);

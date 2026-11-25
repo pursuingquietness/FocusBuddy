@@ -25,7 +25,7 @@ import java.time.Duration;
 
 @Configuration(proxyBeanMethods = false)
 @Profile(AiJobConfiguration.PROFILE)
-@ConditionalOnExpression("${focusbuddy.ai.task-suggestion-jobs.enabled:false} or ${focusbuddy.ai.schedule-jobs.enabled:false}")
+@ConditionalOnExpression("${focusbuddy.ai.task-suggestion-jobs.enabled:false} or ${focusbuddy.ai.schedule-jobs.enabled:false} or ${focusbuddy.ai.agent-jobs.enabled:false}")
 public class AiJobConfiguration {
     public static final String PROFILE = "local & !prod & !focusbuddy-dev";
     private static final String FIXTURE_KEY = "focusbuddy-r2a-local-fixture";

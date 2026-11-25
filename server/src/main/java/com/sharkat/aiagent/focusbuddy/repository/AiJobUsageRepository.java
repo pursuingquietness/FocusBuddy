@@ -91,8 +91,11 @@ public final class AiJobUsageRepository {
         return jdbc.query("""
                 WITH recent AS (
                     SELECT actual_total_tokens
-                    FROM %s
+                    FROM %s s
                     WHERE user_id = ? AND operation = ? AND job_id <> ?
+                        AND (s.operation <> 'AGENT_CHAT' OR EXISTS (
+                            SELECT 1 FROM %s j WHERE j.id = s.job_id AND j.status = 'SUCCEEDED'
+                        ))
                         AND usage_status = 'ACTUAL' AND missing_rounds = 0
                         AND actual_rounds > 0 AND actual_rounds = total_rounds
                         AND finalized_at >= clock_timestamp() - make_interval(days => ?)
@@ -102,7 +105,7 @@ public final class AiJobUsageRepository {
                 SELECT ROUND(AVG(actual_total_tokens))::integer AS avg_tokens, COUNT(*)::integer AS sample_count
                 FROM recent
                 HAVING COUNT(*) > 0
-                """.formatted(summaries),
+                """.formatted(summaries, jobs),
                 (row, index) -> new HistoricalAverage(row.getInt("avg_tokens"), row.getInt("sample_count")),
                 userId, operation.name(), excludeJobId, windowDays, limit).stream().findFirst();
     }

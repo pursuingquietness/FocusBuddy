@@ -85,10 +85,16 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
       if (result.status !== 204) throw Object.assign(new Error('Invalid deletion response'), { code: 'INVALID_PREFERENCE_RESPONSE' })
     },
     getMe: async (options = {}) => (await request.get('/focusbuddy/me', options)).data,
-    chat: async ({ message, conversationId, category }, options = {}) => (await request.post('/focusbuddy/chat', {
-      message, ...(conversationId ? { conversationId } : {}), ...(category ? { category } : {})
-    }, { ...options, timeout: 35000 })).data,
-    chatStream: async ({ message, conversationId, category }, { signal, onEvent } = {}) => {
+    chat: async ({ message, conversationId, category }, { requestId, ...options } = {}) => {
+      const response = await request.post('/focusbuddy/chat', {
+        message, ...(conversationId ? { conversationId } : {}), ...(category ? { category } : {})
+      }, { ...options, timeout: 35000,
+        ...(requestId ? { headers: { ...options.headers, 'Idempotency-Key': requestId } } : {}) })
+      return response.data
+    },
+    getChatJob: async (requestId, options = {}) => (await request.get(
+      '/focusbuddy/chat/jobs/' + encodeURIComponent(requestId), { ...options, timeout: 3000 })).data,
+    chatStream: async ({ message, conversationId, category }, { signal, onEvent, requestId } = {}) => {
       const timeout = new AbortController()
       const timer = setTimeout(() => timeout.abort(), 35000)
       const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal
@@ -96,6 +102,7 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
         const headers = new Headers({ Accept: 'text/event-stream, application/json', 'Content-Type': 'application/json' })
         const csrf = await csrfHeader(request, combined, true)
         if (csrf) headers.set(...csrf)
+        if (requestId) headers.set('Idempotency-Key', requestId)
         const response = await fetcher(request.getUri({ url: '/focusbuddy/chat/stream' }), {
           method: 'POST', headers, signal: combined, credentials: request.defaults?.withCredentials ? 'include' : 'same-origin',
           body: JSON.stringify({ message, ...(conversationId ? { conversationId } : {}), ...(category ? { category } : {}) })
@@ -105,7 +112,11 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
           const data = await response.json().catch(() => ({}))
           throw Object.assign(streamError('CHAT_HTTP_ERROR'), { response: { status: response.status, data } })
         }
-        if (!response.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) {
+        const contentType = response.headers.get('content-type')?.toLowerCase()
+        if (requestId && response.status === 202 && contentType?.startsWith('application/json')) {
+          return await response.json()
+        }
+        if (!contentType?.startsWith('text/event-stream')) {
           await response.body?.cancel()
           throw streamError('INVALID_CHAT_RESPONSE')
         }

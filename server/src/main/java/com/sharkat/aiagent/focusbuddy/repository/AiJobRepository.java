@@ -33,6 +33,20 @@ public final class AiJobRepository {
                 scheduleDate, feedbackEventId, userAdmissionRequired);
     }
 
+    public void insertAgent(long userId, UUID jobId, byte[] inputDigest, UUID conversationId) {
+        jdbc.update("""
+                INSERT INTO %s (id, user_id, operation, status, input_digest, user_admission_required,
+                    agent_conversation_id)
+                VALUES (?, ?, 'AGENT_CHAT', 'PENDING', ?, TRUE, ?)
+                """.formatted(jobs), jobId, userId, inputDigest, conversationId);
+    }
+
+    public UUID agentConversation(long userId, UUID jobId) {
+        return jdbc.queryForObject("""
+                SELECT agent_conversation_id FROM %s WHERE user_id = ? AND id = ? AND operation = 'AGENT_CHAT'
+                """.formatted(jobs), UUID.class, userId, jobId);
+    }
+
     public void insertUserAdmissionClaim(long userId, UUID jobId, Operation operation, UUID claimOwner, Duration claimTtl) {
         jdbc.update("""
                 INSERT INTO %s (job_id, user_id, operation, claim_owner, status, expires_at)
@@ -210,6 +224,63 @@ public final class AiJobRepository {
                 """.formatted(jobs), (row, index) -> row.getLong(1), userId, jobId, generation).stream().findFirst();
     }
 
+    /** Each Agent attempt rechecks ownership. A previous intent in this generation is compatible. */
+    public Optional<Long> renewAgentSendIntent(long userId, UUID jobId, long generation) {
+        return jdbc.query("""
+                WITH renewed AS (
+                    UPDATE %s SET send_intent_generation = generation, send_intent_at = clock_timestamp(),
+                        lease_until = clock_timestamp() + INTERVAL '60 seconds', updated_at = clock_timestamp()
+                    WHERE user_id = ? AND id = ? AND operation = 'AGENT_CHAT' AND status = 'RUNNING'
+                        AND generation = ? AND (send_intent_generation IS NULL OR send_intent_generation = generation)
+                        AND lease_until > clock_timestamp()
+                    RETURNING lease_until
+                )
+                SELECT floor(extract(epoch FROM (lease_until - clock_timestamp())) * 1000)::bigint FROM renewed
+                """.formatted(jobs), (row, index) -> row.getLong(1), userId, jobId, generation).stream().findFirst();
+    }
+
+    public Optional<AgentRun> lockAgentRun(long userId, UUID jobId, long generation) {
+        // Read the clock only after acquiring the row lock. The lock wait itself may outlive the lease.
+        String locked = """
+                WITH locked AS MATERIALIZED (
+                    SELECT generation, send_intent_generation, lease_until, agent_tool_checkpoint
+                    FROM %s
+                    WHERE user_id = ? AND id = ? AND operation = 'AGENT_CHAT'
+                        AND status = 'RUNNING' AND generation = ?
+                    FOR UPDATE
+                )
+                SELECT COALESCE(send_intent_generation = generation, FALSE) AS has_intent, lease_until <= clock_timestamp() AS expired,
+                    agent_tool_checkpoint::text AS checkpoint
+                FROM locked
+                """;
+        return jdbc.query(locked.formatted(jobs), (row, index) -> new AgentRun(row.getBoolean("has_intent"),
+                row.getBoolean("expired"), row.getString("checkpoint")), userId, jobId, generation).stream().findFirst();
+    }
+
+    public boolean checkpointAgentTool(long userId, UUID jobId, long generation, String checkpointJson) {
+        return jdbc.update("""
+                UPDATE %s SET agent_tool_checkpoint = CAST(? AS jsonb), updated_at = clock_timestamp()
+                WHERE user_id = ? AND id = ? AND operation = 'AGENT_CHAT' AND status = 'RUNNING'
+                    AND generation = ? AND send_intent_generation = ? AND lease_until > clock_timestamp()
+                """.formatted(jobs), checkpointJson, userId, jobId, generation, generation) == 1;
+    }
+
+    public boolean finishAgent(long userId, UUID jobId, long generation, Status status, ErrorCode error,
+                               String resultJson, boolean abandoned) {
+        return jdbc.update("""
+                UPDATE %s SET status = ?, error_code = ?, result = CAST(? AS jsonb), agent_tool_checkpoint = NULL,
+                    lease_until = NULL, finished_at = clock_timestamp(), updated_at = clock_timestamp(),
+                    result_expires_at = CASE WHEN ? THEN clock_timestamp() + INTERVAL '7 days' END
+                WHERE user_id = ? AND id = ? AND operation = 'AGENT_CHAT' AND status = 'RUNNING' AND generation = ?
+                    AND ((? AND lease_until <= clock_timestamp()) OR (NOT ? AND lease_until > clock_timestamp()))
+                    AND (agent_tool_checkpoint IS NULL OR ? IN ('SUCCEEDED', 'PARTIALLY_SUCCEEDED'))
+                    AND (? <> 'PARTIALLY_SUCCEEDED' OR agent_tool_checkpoint IS NOT NULL)
+                """.formatted(jobs), status.name(), error == null ? null : error.name(), resultJson, resultJson != null,
+                userId, jobId, generation, abandoned, abandoned, status.name(), status.name()) == 1;
+    }
+
+    public record AgentRun(boolean hasSendIntent, boolean expired, String checkpointJson) {}
+
     public boolean failUnsent(long userId, UUID jobId, long generation, ErrorCode error) {
         return jdbc.update("""
                 UPDATE %s SET status = 'FAILED', error_code = ?, lease_until = NULL,
@@ -318,7 +389,7 @@ public final class AiJobRepository {
                 UPDATE %s SET status = 'FAILED', error_code = 'PROVIDER_OUTCOME_UNKNOWN', lease_until = NULL,
                     finished_at = clock_timestamp(), updated_at = clock_timestamp()
                 WHERE user_id = ? AND id = ? AND status = 'RUNNING' AND generation = ?
-                    AND lease_until <= clock_timestamp()
+                    AND operation <> 'AGENT_CHAT' AND lease_until <= clock_timestamp()
                     AND (input_digest IS NULL OR send_intent_generation IS NOT NULL)
                 """.formatted(jobs), userId, job.id(), job.generation());
     }
@@ -328,7 +399,7 @@ public final class AiJobRepository {
         if (limit < 1 || limit > 1000) throw new IllegalArgumentException("Invalid purge batch size");
         return jdbc.update("""
                 WITH expired AS (
-                    SELECT id FROM %1$s WHERE status = 'SUCCEEDED' AND result_purged_at IS NULL
+                    SELECT id FROM %1$s WHERE status IN ('SUCCEEDED', 'PARTIALLY_SUCCEEDED') AND result_purged_at IS NULL
                         AND result_expires_at <= statement_timestamp()
                     ORDER BY result_expires_at, id LIMIT ? FOR UPDATE SKIP LOCKED
                 )
@@ -344,7 +415,7 @@ public final class AiJobRepository {
         }
     }
 
-    public enum Operation { TASK_SUGGESTION, SCHEDULE_GENERATE }
+    public enum Operation { TASK_SUGGESTION, SCHEDULE_GENERATE, AGENT_CHAT }
 
     public record Job(Execution execution, Operation operation, String resultJson, ErrorCode error, byte[] digest,
                       int digestVersion, boolean expired, boolean abandoned, LocalDate scheduleDate,

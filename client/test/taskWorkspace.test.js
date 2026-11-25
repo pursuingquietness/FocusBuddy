@@ -996,3 +996,84 @@ test('disposing a workspace aborts the stream and clears the preview before late
   assert.deepEqual(w.state.messages.map(message => [message.role, message.status]), [['user', 'cancelled']])
   assert.equal(w.state.busy, '')
 })
+
+const chatJobId = 'f07a7698-b485-4cc2-a259-9e1f23aa2bd3'
+const pendingChatStorage = 'focusbuddy:pending-chat:v1:7'
+
+function partialChat(requestId) {
+  return { requestId, jobId: chatJobId, conversationId: key, status: 'PARTIALLY_SUCCEEDED',
+    reply: '任务已保存，AI 总结未完成。', evidence_record_ids: [], evidence_records: [], evidence_status: 'GENERAL_ADVICE',
+    summaryFailure: { stage: 'AGENT_SUMMARY', code: 'GLOBAL_RATE_LIMITED' },
+    toolResults: [{ toolName: 'create_micro_task', result: { code: 'SAVED', task: { id: 70, stepCount: 2, status: 'TODO' } } }] }
+}
+
+test('chat jobs freeze the request UUID and clear it when recovery returns a partial success', async () => {
+  const requests = []
+  const queries = []
+  const result = partialChat(key)
+  const { workspace: w, storage } = fixture({
+    chatStream: async (body, options) => {
+      requests.push([body, options.requestId])
+      if (requests.length === 1) throw new Error('network interrupted')
+      return { requestId: key, jobId: chatJobId, status: 'RUNNING' }
+    },
+    getChatJob: async requestId => {
+      queries.push(requestId)
+      if (queries.length === 1) throw failed(404, 'NOT_FOUND')
+      return { requestId, jobId: chatJobId, status: result.status, resultAvailability: 'AVAILABLE', result }
+    }
+  }, new Map([['focusbuddy:pending-chat:v1:8', chatJobId]]), { streamChat: true, chatJobs: true })
+  await w.open()
+  w.state.description = 'Original idea'
+  await w.sendChat()
+  assert.equal(storage.get(pendingChatStorage), key)
+  w.state.description = 'Edited independently'
+  await w.sendChat({ retry: true })
+  assert.deepEqual(requests, Array.from({ length: 2 }, () => [{ message: 'Original idea' }, key]))
+  await w.sendChat({ retry: true })
+  assert.deepEqual(queries, [key, key])
+  assert.equal(w.state.chatRetry, null)
+  assert.equal(storage.has(pendingChatStorage), false)
+  assert.equal(storage.get('focusbuddy:pending-chat:v1:8'), chatJobId)
+  assert.equal(w.state.messages.length, 2)
+  assert.equal(w.state.messages[1].tools[0].kind, 'saved')
+  assert.equal(w.state.messages[1].tools[0].task.id, 70)
+  assert.match(w.state.messages[1].summaryFailure, /AI 请求较多/)
+  assert.equal(w.state.description, 'Edited independently')
+  w.dispose()
+})
+
+test('410 expired and invalidated chat results clear the per-user key and stop retrying', async () => {
+  for (const code of ['CHAT_RESULT_EXPIRED', 'CHAT_RESULT_UNAVAILABLE']) {
+    const calls = []
+    const { workspace: w, storage } = fixture({
+      chatStream: async (_, { requestId }) => {
+        calls.push(requestId)
+        throw failed(410, code)
+      }
+    }, new Map(), { streamChat: true, chatJobs: true })
+    await w.open()
+    w.state.description = 'Pending'
+    await w.sendChat()
+    await w.sendChat({ retry: true })
+    assert.deepEqual(calls, [key])
+    assert.equal(w.state.chatRetry, null)
+    assert.equal(storage.has(pendingChatStorage), false)
+    w.dispose()
+  }
+})
+
+test('a refreshed workspace queries only the saved UUID and renders its partial result once', async () => {
+  const result = partialChat(key)
+  const { workspace: w, storage } = fixture({
+    chatStream: async () => assert.fail('refresh must not create a new job'),
+    getChatJob: async requestId => ({ requestId, jobId: chatJobId, status: result.status, resultAvailability: 'AVAILABLE', result })
+  }, new Map([[pendingChatStorage, key]]), { streamChat: true, chatJobs: true })
+  await w.open()
+  await w.sendChat({ retry: true })
+  assert.equal(w.state.messages.length, 1)
+  assert.equal(w.state.messages[0].tools[0].kind, 'saved')
+  assert.equal(w.state.chatRetry, null)
+  assert.equal(storage.has(pendingChatStorage), false)
+  w.dispose()
+})

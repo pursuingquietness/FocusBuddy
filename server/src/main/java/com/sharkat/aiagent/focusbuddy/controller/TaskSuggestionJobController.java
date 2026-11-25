@@ -54,6 +54,7 @@ public class TaskSuggestionJobController {
                     .cacheControl(CacheControl.noStore()).body(job);
             case SUCCEEDED -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(job.result());
             case FAILED, REJECTED -> jobError(job.errorCode());
+            case PARTIALLY_SUCCEEDED -> throw new IllegalStateException("Partial result on a suggestion job");
         };
     }
 
@@ -102,7 +103,9 @@ public class TaskSuggestionJobController {
                     error(HttpStatus.BAD_GATEWAY, code.name(), "模型调用结果暂无法确认。");
             case MODEL_UNAVAILABLE, MODEL_NOT_SENT, INVALID_MODEL_OUTPUT ->
                     error(HttpStatus.BAD_GATEWAY, code.name(), "模型暂时无法提供有效建议。");
-            case SCHEDULE_CONFLICT -> throw new IllegalStateException("Schedule failure on a suggestion job");
+            case SCHEDULE_CONFLICT, MODEL_DISCONNECTED, CLIENT_DISCONNECTED, AGENT_INTERRUPTED,
+                 AGENT_LIMIT_REACHED, TOOL_NOT_ALLOWED, TOOL_FAILURE, INVALID_EVIDENCE, EVIDENCE_UNAVAILABLE,
+                 STORAGE_UNAVAILABLE -> throw new IllegalStateException("Schedule failure on a suggestion job");
         };
     }
 

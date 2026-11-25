@@ -23,6 +23,11 @@ public class CorsConfig {
             development.setAllowedMethods(List.of("GET", "HEAD", "POST", "PUT", "DELETE"));
             development.setAllowedHeaders(List.of("Content-Type", "X-CSRF-TOKEN"));
             development.setAllowCredentials(true);
+            var chat = new CorsConfiguration(development);
+            chat.addAllowedHeader("Idempotency-Key");
+            chat.addExposedHeader("Location");
+            source.registerCorsConfiguration("/focusbuddy/chat", chat);
+            source.registerCorsConfiguration("/focusbuddy/chat/**", chat);
             source.registerCorsConfiguration("/focusbuddy/**", development);
             source.registerCorsConfiguration("/health", development);
         }

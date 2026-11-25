@@ -50,6 +50,17 @@ public final class AiJobCoordinator {
 
     /** The caller holds the owner row lock in the registration transaction. */
     public Registration register(Request request, UUID hint) {
+        return register(request, hint, null);
+    }
+
+    public Registration registerAgent(Request request, UUID conversationId) {
+        if (request.operation() != Operation.AGENT_CHAT || !request.forceNew() || conversationId == null) {
+            throw new IllegalArgumentException("Invalid Agent registration");
+        }
+        return register(request, null, conversationId);
+    }
+
+    private Registration register(Request request, UUID hint, UUID conversationId) {
         if (!request.forceNew()) {
             var active = jobs.findActive(request.userId(), request.operation(), request.inputDigest(), hint);
             if (active.isPresent()) {
@@ -63,8 +74,12 @@ public final class AiJobCoordinator {
         }
         UUID job = UUID.randomUUID();
         UUID claimOwner = UUID.randomUUID();
-        jobs.insert(request.userId(), job, request.operation(), request.inputDigest(), !request.forceNew(),
-                request.date(), request.feedbackEventId(), true);
+        if (conversationId == null) {
+            jobs.insert(request.userId(), job, request.operation(), request.inputDigest(), !request.forceNew(),
+                    request.date(), request.feedbackEventId(), true);
+        } else {
+            jobs.insertAgent(request.userId(), job, request.inputDigest(), conversationId);
+        }
         jobs.insertUserAdmissionClaim(request.userId(), job, request.operation(), claimOwner, claimTtl);
         attach(request, job);
         return new Registration(job, 1, Start.NEW, claimOwner);
@@ -159,6 +174,31 @@ public final class AiJobCoordinator {
         long deadline = startedNanos + TimeUnit.MILLISECONDS.toNanos(lease.get() - SEND_MARGIN_MILLIS);
         inflight.renew(attempt.marker());
         return new DispatchPermit(deadline);
+    }
+
+    public void startAgent(long userId, Registration registration, Attempt attempt) {
+        boolean claimed = Boolean.TRUE.equals(tx.execute(status -> {
+            if (users.findActiveByIdForShare(userId).isEmpty()) {
+                jobs.reject(userId, registration.jobId(), ErrorCode.ADMISSION_DENIED);
+                return false;
+            }
+            return jobs.claim(userId, registration.jobId(), 0);
+        }));
+        if (!claimed) throw new NotClaimed();
+        attempt.started().set(true);
+        inflight.tryMark(attempt.marker());
+    }
+
+    public DispatchPermit prepareAgent(long userId, Registration registration) {
+        long startedNanos = System.nanoTime();
+        Optional<Long> lease = tx.execute(status -> {
+            if (users.findActiveByIdForShare(userId).isEmpty()) return Optional.empty();
+            if (jobs.lockAgentRun(userId, registration.jobId(), registration.generation())
+                    .filter(run -> !run.expired()).isEmpty()) return Optional.empty();
+            return jobs.renewAgentSendIntent(userId, registration.jobId(), registration.generation());
+        });
+        if (lease.isEmpty()) throw new NotClaimed();
+        return new DispatchPermit(startedNanos + TimeUnit.MILLISECONDS.toNanos(lease.get() - SEND_MARGIN_MILLIS));
     }
 
     public void release(Attempt attempt) {

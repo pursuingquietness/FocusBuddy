@@ -74,7 +74,7 @@ $env:DOCKER_HOST = docker context inspect desktop-linux --format '{{.Endpoints.d
 
 ### 隔离微任务生成作业
 
-作业专项在独立 PostgreSQL 16 上应用 V001–V014，现有 Compose 初始化仍到 V008。应用启动不执行迁移。手动验证时仅在确认归属的隔离测试库用 `psql -X -v ON_ERROR_STOP=1 -f` 按顺序执行 SQL。
+作业专项在独立 PostgreSQL 16 上应用 V001–V015，现有 Compose 初始化仍到 V008。应用启动不执行迁移。手动验证时仅在确认归属的隔离测试库用 `psql -X -v ON_ERROR_STOP=1 -f` 按顺序执行 SQL。
 
 后端开关 `focusbuddy.ai.task-suggestion-jobs.enabled` 默认关闭。隔离启动使用 `local`、`server.address=127.0.0.1`、`server.forward-headers-strategy=none`。设置 `spring.ai.dashscope.chat.base-url=http://127.0.0.1:<port>` 指向本地 HTTP 替身，并将 `spring.ai.dashscope.chat.api-key` 和 `spring.ai.dashscope.api-key` 均设为测试占位符 `focusbuddy-r2a-local-fixture`。HTTP 接口使用正常登录和 CSRF。Vite dev 通过原有 `/api` 代理访问，在启用后端后设置 `VITE_FOCUSBUDDY_TASK_SUGGESTION_JOBS_ENABLED=true`。使用正式环境和固定开发身份时均不注册新路由。
 
@@ -119,6 +119,15 @@ Agent 和微任务拆分的超限返回 `429 GLOBAL_RATE_LIMITED`，限流器不
 在根目录运行 [JAR 私密资源检查](../../scripts/CheckReleaseJar.java) 时，传入 server/target/ 下的 JAR 路径。后端镜像从仓库根目录构建，以便包含项目级 JAR 检查脚本。
 
 验证入口自身可用 `./scripts/test-verify.ps1` 检查，使用假工具验证失败、跳过及缺少报告时不会误报通过。普通下载 ZIP 可以构建和本机运行；展示版快照导出和带源码版本信息的评测需要 Git 工作树。
+
+
+### 隔离 Agent 聊天作业
+
+默认关闭 `focusbuddy.ai.agent-jobs.enabled` 和 `VITE_FOCUSBUDDY_AGENT_JOBS_ENABLED`。隔离验证沿用上面的 `local` 配置、回环假 Qwen、JDBC 会话和 CSRF，先为隔离库应用 V001–V015，再分别启用两个开关。测试套件使用动态端口的专用数据库和 Redis。现有 Compose 初始化范围保持 V008，`paid_ai_upgrade_ready=false`。
+
+启用后，同步与 SSE 的 POST 共用 `Idempotency-Key` UUID。连接中断后可通过 `GET /api/focusbuddy/chat/jobs/{requestId}` 查询。相同请求键的跨通道复用沿用已保存结果，同键改参数返回 409。一个成功受理的作业占一次用户额度，每次模型发送分别占一次全局额度。
+
+部分成功将已提交的可信工具结果与 `summaryFailure` 一起返回。普通对话仍只产生候选。完整和部分结果均保存 7 天，过期及引用失效的重放返回 JSON 410。Redis 暂时不可用时，手工任务、专注计时、规则排程及已持久作业查询仍走 PostgreSQL。
 
 ## 固定评测
 

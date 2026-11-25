@@ -139,7 +139,14 @@ public final class QwenCallTransport implements AutoCloseable {
     private Dispatch acquire(ModelCallLog call) {
         UUID attemptId = UUID.randomUUID();
         int logicalAttempt = call == null ? 0 : call.beginLogicalAttempt(attemptId);
-        return new Dispatch(call, logicalAttempt, attemptId, limiter.acquire(attemptId));
+        Permit permit = limiter.acquire(attemptId);
+        try {
+            if (call != null) call.fenceSend(attemptId);
+            return new Dispatch(call, logicalAttempt, attemptId, permit);
+        } catch (RuntimeException failure) {
+            permit.close();
+            throw failure;
+        }
     }
 
     private static HttpClient bind(HttpClient client, Dispatch dispatch) {

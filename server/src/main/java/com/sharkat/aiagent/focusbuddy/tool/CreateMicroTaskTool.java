@@ -101,9 +101,11 @@ public final class CreateMicroTaskTool implements FocusBuddyTool {
                         new PendingAction("CREATE_MICRO_TASK", candidate.requestId(), draft), null);
             }
             // Preserve the confirmed key across retries; all writes and event rules stay in the REST-shared service.
-            var saved = tasks.createTask(confirmation.command());
-            return new Result("SAVED", "Confirmed task saved; a retry may return the original task.", null,
-                    new SavedTask(saved.task().id(), saved.task().status(), saved.steps().size()));
+            Object writer = context.getContext().get(ConfirmedWriter.CONTEXT_KEY);
+            if (writer instanceof ConfirmedWriter confirmedWriter) {
+                return confirmedWriter.save(confirmation.command().requestId(), () -> save(confirmation));
+            }
+            return save(confirmation);
         } catch (IllegalArgumentException failure) {
             return invalid();
         } catch (BusinessDataException failure) {
@@ -117,6 +119,19 @@ public final class CreateMicroTaskTool implements FocusBuddyTool {
         } catch (RuntimeException failure) {
             return unavailable(failure);
         }
+    }
+
+    private Result save(TaskCreationConfirmation confirmation) {
+        var saved = tasks.createTask(confirmation.command());
+        return new Result("SAVED", "Confirmed task saved; a retry may return the original task.", null,
+                new SavedTask(saved.task().id(), saved.task().status(), saved.steps().size()));
+    }
+
+    @FunctionalInterface
+    public interface ConfirmedWriter {
+        String CONTEXT_KEY = "focusbuddy.confirmedToolWriter";
+
+        Result save(UUID confirmationId, java.util.function.Supplier<Result> write);
     }
 
     private static Result invalid() {

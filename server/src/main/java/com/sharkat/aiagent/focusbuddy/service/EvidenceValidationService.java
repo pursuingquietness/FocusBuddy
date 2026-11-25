@@ -48,6 +48,12 @@ public final class EvidenceValidationService {
         return List.copyOf(verified);
     }
 
+    public boolean stillVisible(long userId, List<RecentTaskRecordsTool.Evidence> records) {
+        return records.stream().distinct().allMatch(record ->
+                events.findFeedbackEvidence(userId, Long.parseLong(record.eventId()))
+                        .map(RecentTaskRecordsTool.Evidence::from).filter(record::equals).isPresent());
+    }
+
     private BusinessDataException invalid() {
         return new BusinessDataException(BusinessDataException.Reason.NOT_FOUND);
     }

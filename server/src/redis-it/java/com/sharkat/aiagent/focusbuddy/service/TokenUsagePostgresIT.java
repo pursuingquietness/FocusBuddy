@@ -109,7 +109,7 @@ class TokenUsagePostgresIT {
         assertThat(jdbc.queryForObject("SHOW server_version_num", Integer.class)).isBetween(160000, 169999);
 
         var migrations = new PathMatchingResourcePatternResolver().getResources("classpath:db/focusbuddy/V*.sql");
-        assertThat(migrations).hasSize(14);
+        assertThat(migrations).hasSize(15);
         Arrays.sort(migrations, Comparator.comparing(org.springframework.core.io.Resource::getFilename));
         new ResourceDatabasePopulator(migrations).execute(dataSource);
 

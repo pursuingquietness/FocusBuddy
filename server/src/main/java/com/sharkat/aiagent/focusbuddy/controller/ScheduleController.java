@@ -102,6 +102,7 @@ public class ScheduleController {
                     .cacheControl(CacheControl.noStore()).body(job);
             case SUCCEEDED -> response(job);
             case FAILED, REJECTED -> jobError(job.errorCode());
+            case PARTIALLY_SUCCEEDED -> throw new IllegalStateException("Partial result on a schedule job");
         };
     }
 
@@ -185,6 +186,9 @@ public class ScheduleController {
             case MODEL_TIMEOUT -> error(HttpStatus.GATEWAY_TIMEOUT, code.name(), "模型等待超时。");
             case PROVIDER_OUTCOME_UNKNOWN, MODEL_NOT_SENT, MODEL_UNAVAILABLE, INVALID_MODEL_OUTPUT ->
                     error(HttpStatus.BAD_GATEWAY, code.name(), "本次日程模型调用未生成可确认结果。");
+            case MODEL_DISCONNECTED, CLIENT_DISCONNECTED, AGENT_INTERRUPTED, AGENT_LIMIT_REACHED,
+                 TOOL_NOT_ALLOWED, TOOL_FAILURE, INVALID_EVIDENCE, EVIDENCE_UNAVAILABLE, STORAGE_UNAVAILABLE ->
+                    throw new IllegalStateException("Agent failure on a schedule job");
         };
     }
 
