@@ -12,6 +12,7 @@ import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyAgentOutput;
 import com.sharkat.aiagent.focusbuddy.service.BusinessDataException;
 import com.sharkat.aiagent.focusbuddy.service.EvidenceValidationService;
 import com.sharkat.aiagent.focusbuddy.tool.FocusBuddyTool;
+import com.sharkat.aiagent.focusbuddy.tool.CreateMicroTaskTool;
 import com.sharkat.aiagent.focusbuddy.tool.CreateMicroTaskTool.ConfirmedWriter;
 import com.sharkat.aiagent.focusbuddy.tool.RecentTaskRecordsTool;
 import org.springframework.dao.DataAccessException;
@@ -56,6 +57,7 @@ import static com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgentException.Reas
 /** Bounded native tools and isolated short-term memory, without shared logging advisors. */
 public final class FocusBuddyAgent {
     private static final Logger LOG = LoggerFactory.getLogger(FocusBuddyAgent.class);
+    private static final String CANDIDATE_TOOL = "create_micro_task";
     private static final Set<String> ALLOWED_TOOLS = Set.of("get_task_status", "create_micro_task", "get_user_preferences", "get_recent_task_records");
     private static final Set<String> TOOL_RESULT_CODES = Set.of("OK", "SAVED", "PENDING_CONFIRMATION",
             "INVALID_ARGUMENT", "FORBIDDEN", "NOT_FOUND", "UNAVAILABLE", "CONFLICT");
@@ -246,15 +248,21 @@ public final class FocusBuddyAgent {
                 }
                 trace.phase = "TOOL_BUDGET";
                 if (calls.size() > maxToolCalls - trace.toolCallsCharged) throw new FocusBuddyAgentException(AGENT_LIMIT_REACHED);
-                var callIds = new HashSet<String>();
+                var callPositions = new HashMap<String, Integer>();
                 trace.phase = "TOOL_ARGUMENT_VALIDATION";
                 // Validate the entire batch before executing any callback; never resolve unknown names from global beans.
-                for (var call : calls) {
+                for (int callIndex = 0; callIndex < calls.size(); callIndex++) {
+                    var call = calls.get(callIndex);
                     if (call.name() == null || !ALLOWED_TOOLS.contains(call.name())) {
                         logRejectedTool(trace, entryPoint, round + 1, ModelCallLog.UNAVAILABLE, "TOOL_NOT_ALLOWED");
                         throw new FocusBuddyAgentException(TOOL_NOT_ALLOWED);
                     }
-                    if (!"function".equals(call.type()) || call.id() == null || call.id().isBlank() || !callIds.add(call.id())
+                    Integer firstIndex = callPositions.putIfAbsent(call.id(), callIndex);
+                    boolean duplicate = firstIndex != null;
+                    boolean sameCandidateTransmission = duplicate && trace.hooks != null
+                            && CANDIDATE_TOOL.equals(call.name()) && call.equals(calls.get(firstIndex));
+                    if (!"function".equals(call.type()) || call.id() == null || call.id().isBlank()
+                            || duplicate && !sameCandidateTransmission
                             || call.arguments() == null || call.arguments().getBytes(StandardCharsets.UTF_8).length > 16384) {
                         logRejectedTool(trace, entryPoint, round + 1, call.name(), "INVALID_CALL_METADATA");
                         throw new FocusBuddyAgentException(INVALID_MODEL_OUTPUT);
@@ -267,6 +275,7 @@ public final class FocusBuddyAgent {
                 trace.phase = "TOOL_EXECUTION";
                 var toolOptions = (ToolCallingChatOptions) options.copy();
                 var batch = new ToolBatch(calls.iterator(), new HashSet<>(), new HashMap<>());
+                UUID batchId = trace.hooks == null ? null : UUID.randomUUID();
                 int toolRound = round + 1;
                 toolOptions.setToolCallbacks(tools.stream().map(tool -> observeTool(tool, batch, trace, entryPoint, toolRound)).toList());
                 var executed = toolManager.executeToolCalls(new Prompt(messages, toolOptions), response);
@@ -281,7 +290,22 @@ public final class FocusBuddyAgent {
                     }
                     if (events != null) events.tool(result.name(), "finished");
                     var outcome = new ToolResult(result.name(), data);
-                    if ("PENDING_CONFIRMATION".equals(data.path("code").asText()) && outcomes.contains(outcome)) continue;
+                    if ("PENDING_CONFIRMATION".equals(data.path("code").asText())) {
+                        if (outcomes.contains(outcome)) continue;
+                        if (trace.hooks != null) {
+                            Integer callIndex = callPositions.get(result.id());
+                            if (!CANDIDATE_TOOL.equals(result.name()) || callIndex == null) {
+                                throw new FocusBuddyAgentException(TOOL_FAILURE);
+                            }
+                            var action = data.path("pendingAction");
+                            var snapshot = json.createObjectNode();
+                            snapshot.setAll(Map.of("title", action.path("candidate").path("title"),
+                                    "category", action.path("candidate").path("category"),
+                                    "steps", action.path("candidate").path("steps")));
+                            trace.hooks.candidateFound().accept(new PendingCandidate(batchId, callIndex + 1,
+                                    UUID.fromString(action.path("requestId").asText()), snapshot));
+                        }
+                    }
                     outcomes.add(outcome);
                     if ("get_recent_task_records".equals(result.name()) && "OK".equals(data.path("code").asText())) {
                         if (!data.path("records").isArray() || data.path("records").size() > 10) throw new FocusBuddyAgentException(TOOL_FAILURE);
@@ -441,16 +465,29 @@ public final class FocusBuddyAgent {
                 boolean sameBatch = false;
                 boolean reused = false;
                 try {
-                    var invocation = delegate instanceof FocusBuddyTool tool ? tool.prepare(input, context) : null;
+                    // Provider IDs identify retransmission only within this already validated batch.
+                    boolean jobCandidate = trace.hooks != null && CANDIDATE_TOOL.equals(call.name());
+                    var transmission = jobCandidate ? new ToolInput(call.name(), call.id()) : null;
+                    if (jobCandidate && batch.results().containsKey(transmission)) {
+                        String result = batch.results().get(transmission);
+                        status = toolStatus(result);
+                        sameBatch = reused = true;
+                        return result;
+                    }
+                    var invocation = jobCandidate && delegate instanceof CreateMicroTaskTool candidateTool
+                            ? candidateTool.prepare(input, context, UUID.randomUUID())
+                            : delegate instanceof FocusBuddyTool tool ? tool.prepare(input, context) : null;
                     Object key = invocation == null ? argumentsKey(input) : invocation.key();
                     if (invocation != null && key == null) {
                         status = "INVALID_ARGUMENT";
                         trace.toolFailurePhase = "TOOL_ARGUMENT_VALIDATION";
-                        return invocation.result().get();
+                        String result = invocation.result().get();
+                        if (jobCandidate) batch.results().put(transmission, result);
+                        return result;
                     }
                     var signature = key == null ? null : new ToolInput(call.name(), key);
                     // A batch can share its first successful snapshot. Re-read mutable facts after another model round.
-                    String result = invocation == null ? null : batch.results().get(signature);
+                    String result = invocation == null || jobCandidate ? null : batch.results().get(signature);
                     reused = result != null;
                     if (!reused) {
                         executed = true;
@@ -458,6 +495,7 @@ public final class FocusBuddyAgent {
                         result = invocation == null ? execute.get() : invocation.result().get();
                     }
                     status = toolStatus(result);
+                    if (jobCandidate) batch.results().put(transmission, result);
                     if ("INVALID_ARGUMENT".equals(status)) trace.toolFailurePhase = "TOOL_ARGUMENT_VALIDATION";
                     if ("UNAVAILABLE".equals(status)) trace.toolFailurePhase = "TOOL_EXECUTION";
                     if (signature != null && (invocation != null || !"INVALID_ARGUMENT".equals(status))) {
@@ -465,7 +503,7 @@ public final class FocusBuddyAgent {
                         repeated = firstRound != null && firstRound < round;
                         sameBatch = !batch.seen().add(signature);
                         trace.crossRoundRepeat |= repeated;
-                        if (invocation != null && !reused && Set.of("OK", "PENDING_CONFIRMATION").contains(status)) {
+                        if (!jobCandidate && invocation != null && !reused && Set.of("OK", "PENDING_CONFIRMATION").contains(status)) {
                             batch.results().put(signature, result);
                         }
                     }
@@ -679,7 +717,10 @@ public final class FocusBuddyAgent {
     public record JobHooks(UUID jobId, ToLongFunction<UUID> beforeSend,
                            Consumer<ModelCallLog.CallSummary> roundFinished,
                            Consumer<List<RecentTaskRecordsTool.Evidence>> evidenceShown,
-                           Consumer<Runnable> afterCommit, Map<String, Object> toolContext) { }
+                           Consumer<Runnable> afterCommit, Map<String, Object> toolContext,
+                           Consumer<PendingCandidate> candidateFound) { }
+
+    public record PendingCandidate(UUID batchId, int callIndex, UUID candidateId, JsonNode snapshot) { }
 
     public interface StreamEvents {
         void delta(String text);

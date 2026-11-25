@@ -50,10 +50,7 @@ public class FocusBuddyBrowserFixture {
         if (!"sharkat".equals(jdbc.queryForObject("SELECT current_database()", String.class))) throw new IllegalStateException("Unexpected connected database");
         if (!SCHEMA.matches("focusbuddy_ui_it_[0-9a-f]{32}")) throw new IllegalStateException("Unsafe schema name");
         try {
-            for (String migration : List.of("V001__create_core_tables.sql", "V002__create_user_preference.sql",
-                    "V005__task_deadlines.sql", "V006__persistent_task_order.sql")) {
-                jdbc.execute(Files.readString(Path.of("src/main/resources/db/focusbuddy", migration)).replace("focusbuddy", SCHEMA));
-            }
+            BusinessTestMigrations.apply(jdbc, SCHEMA);
             userId = jdbc.queryForObject("INSERT INTO " + SCHEMA + ".app_user(display_name) VALUES ('Browser fixture user') RETURNING id", Long.class);
             try (var context = new AnnotationConfigServletWebServerApplicationContext()) {
                 context.getEnvironment().setActiveProfiles("focusbuddy-dev");

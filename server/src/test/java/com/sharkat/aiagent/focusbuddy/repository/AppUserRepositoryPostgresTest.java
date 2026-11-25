@@ -1,6 +1,7 @@
 package com.sharkat.aiagent.focusbuddy.repository;
 
 import com.sharkat.aiagent.focusbuddy.model.UserStatus;
+import com.sharkat.aiagent.focusbuddy.support.BusinessTestMigrations;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -32,7 +33,7 @@ class AppUserRepositoryPostgresTest {
                 System.getenv("FOCUSBUDDY_TEST_JDBC_PASSWORD"));
         jdbc = new JdbcTemplate(dataSource);
         assertThat(jdbc.queryForObject("SELECT current_database()", String.class)).isEqualTo("sharkat");
-        executeScript("V001__create_core_tables.sql");
+        BusinessTestMigrations.apply(jdbc, schema);
     }
 
     private void executeScript(String filename) throws Exception {

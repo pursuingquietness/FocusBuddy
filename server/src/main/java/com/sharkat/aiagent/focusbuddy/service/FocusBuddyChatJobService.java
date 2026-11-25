@@ -3,7 +3,9 @@ package com.sharkat.aiagent.focusbuddy.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent;
+import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent.PendingCandidate;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent.Reply;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent.StreamEvents;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent.ToolResult;
@@ -112,11 +114,13 @@ public final class FocusBuddyChatJobService {
         var execution = new AgentExecution(userId, registration.jobId(), registration.generation(), input.conversationId());
         List<Evidence> shown = new ArrayList<>();
         List<Runnable> afterCommit = new ArrayList<>();
+        List<PendingCandidate> candidates = new ArrayList<>();
         var hooks = new FocusBuddyAgent.JobHooks(execution.jobId(),
                 attemptId -> coordinator.prepareAgent(userId, registration).sendBeforeNanos(),
                 round -> usage.observeAgentRoundSafely(userId, execution.jobId(), round),
                 shown::addAll, afterCommit::add, Map.of(CreateMicroTaskTool.ConfirmedWriter.CONTEXT_KEY,
-                        (CreateMicroTaskTool.ConfirmedWriter) (id, write) -> commitConfirmed(execution, id, write)));
+                        (CreateMicroTaskTool.ConfirmedWriter) (id, write) -> commitConfirmed(execution, id, write)),
+                candidates::add);
         StoredResult complete = null;
         ErrorCode error = null;
         boolean terminal = false;
@@ -125,7 +129,10 @@ public final class FocusBuddyChatJobService {
             try {
                 if (events != null) events.heartbeat();
                 Reply reply = agent.executeJob(input, events, hooks);
-                complete = new StoredResult(1, reply, List.copyOf(shown));
+                if (reply.toolResults().stream().filter(FocusBuddyChatJobService::isCandidate).count() != candidates.size()) {
+                    throw new FocusBuddyAgentException(FocusBuddyAgentException.Reason.TOOL_FAILURE);
+                }
+                complete = new StoredResult(candidates.isEmpty() ? 1 : 2, reply, List.copyOf(shown));
             } catch (UncheckedIOException disconnected) {
                 error = ErrorCode.CLIENT_DISCONNECTED;
             } catch (FocusBuddyAgentException failure) {
@@ -137,7 +144,7 @@ public final class FocusBuddyChatJobService {
             } catch (DataAccessException | TransactionException failure) {
                 error = ErrorCode.STORAGE_UNAVAILABLE;
             }
-            terminal = finish(execution, complete, error, false);
+            terminal = finish(execution, complete, candidates, error, false);
         } catch (NotClaimed ignored) {
             // The caller reads the durable state. It cannot start the same key a second time.
         } catch (DataAccessException | TransactionException failure) {
@@ -161,7 +168,7 @@ public final class FocusBuddyChatJobService {
         UUID conversation = jobs.agentConversation(userId, jobId);
         if (current.execution().status() == RUNNING && current.abandoned()) {
             var execution = new AgentExecution(userId, jobId, current.execution().generation(), conversation);
-            if (finish(execution, null, null, true)) usage.finalizeAgentSafely(userId, jobId);
+            if (finish(execution, null, List.of(), null, true)) usage.finalizeAgentSafely(userId, jobId);
             current = jobs.find(userId, requestId).orElseThrow(FocusBuddyChatJobService::notFound);
         }
         var status = current.execution().status();
@@ -171,18 +178,26 @@ public final class FocusBuddyChatJobService {
         Delivery delivery = null;
         var result = decode(current.resultJson(), StoredResult.class);
         if (result != null) {
-            boolean visible = Boolean.TRUE.equals(tx.execute(transaction -> {
+            Reply visible = tx.execute(transaction -> {
                 if (users.findActiveByIdForShare(userId).isEmpty()) throw forbidden();
-                return stillVisible(userId, result);
-            }));
-            availability = visible ? Availability.AVAILABLE : Availability.INVALIDATED;
-            if (visible) delivery = new Delivery(requestId, jobId, status, failure, result.reply());
+                if (!stillVisible(userId, result)) return null;
+                return result.version() == 2 ? restoreCandidates(userId, jobId, result.reply()) : result.reply();
+            });
+            if (visible != null) {
+                availability = Availability.AVAILABLE;
+                delivery = new Delivery(requestId, jobId, status, failure, visible);
+            } else {
+                availability = result.version() == 2 && jobs.find(userId, requestId).filter(Job::expired).isPresent()
+                        ? Availability.EXPIRED : Availability.INVALIDATED;
+            }
         }
         return new FocusBuddyChatJobResponse(requestId, jobId, conversation, status, availability, delivery, error, failure);
     }
 
     private boolean stillVisible(long userId, StoredResult stored) {
-        if (stored.version() != 1 || !evidence.stillVisible(userId, stored.evidenceShown())
+        // A pre-V016 job can contain a provisional UUID with no corresponding durable slot.
+        if (stored.version() == 1 && stored.reply().toolResults().stream().anyMatch(FocusBuddyChatJobService::isCandidate)) return false;
+        if ((stored.version() != 1 && stored.version() != 2) || !evidence.stillVisible(userId, stored.evidenceShown())
                 || !evidence.stillVisible(userId, stored.reply().evidenceRecords())) return false;
         for (ToolResult tool : stored.reply().toolResults()) {
             var task = tool.result().path("task");
@@ -199,6 +214,30 @@ public final class FocusBuddyChatJobService {
             }
         }
         return true;
+    }
+
+    private Reply restoreCandidates(long userId, UUID jobId, Reply reply) {
+        var slots = jobs.findAgentCandidateSlots(userId, jobId);
+        int nextSlot = 0;
+        for (ToolResult tool : reply.toolResults()) {
+            if (!isCandidate(tool)) continue;
+            if (nextSlot == slots.size() || !(tool.result().path("pendingAction") instanceof ObjectNode action)) return null;
+            var slot = slots.get(nextSlot++);
+            if (slot.snapshotJson() == null || !matches(action, slot.confirmationKey())) return null;
+            // Match the legacy wire fields, including the optional deadline fields.
+            var snapshot = decode(slot.snapshotJson(), ObjectNode.class);
+            snapshot.putNull("deadlineAt").putNull("stepDeadlines");
+            action.set("candidate", snapshot);
+        }
+        return nextSlot > 0 && nextSlot == slots.size() ? reply : null;
+    }
+
+    private static boolean isCandidate(ToolResult tool) {
+        return CONFIRMED_TOOL.equals(tool.toolName()) && "PENDING_CONFIRMATION".equals(tool.result().path("code").asText());
+    }
+
+    private static boolean matches(ObjectNode action, UUID key) {
+        return "CREATE_MICRO_TASK".equals(action.path("type").asText()) && key.toString().equals(action.path("requestId").asText());
     }
 
     CreateMicroTaskTool.Result commitConfirmed(AgentExecution execution, UUID confirmationId,
@@ -231,15 +270,22 @@ public final class FocusBuddyChatJobService {
         }
     }
 
-    private boolean finish(AgentExecution execution, StoredResult complete, ErrorCode error, boolean abandoned) {
+    private boolean finish(AgentExecution execution, StoredResult complete, List<PendingCandidate> candidates,
+                           ErrorCode error, boolean abandoned) {
         return Boolean.TRUE.equals(tx.execute(transaction -> {
+            boolean savingCandidates = complete != null && !candidates.isEmpty();
+            if (savingCandidates && users.findActiveByIdForShare(execution.userId()).isEmpty()) throw forbidden();
             var run = jobs.lockAgentRun(execution.userId(), execution.jobId(), execution.generation());
             if (run.isEmpty() || run.get().expired() != abandoned) return false;
             var row = run.get();
             var committed = findCommitted(row.checkpointJson());
             if (complete != null) {
-                return jobs.finishAgent(execution.userId(), execution.jobId(), execution.generation(),
-                        SUCCEEDED, null, encode(complete), abandoned);
+                if (savingCandidates && !row.hasSendIntent()) return false;
+                String result = savingCandidates ? storeCandidateReferences(execution, complete, candidates) : encode(complete);
+                boolean finished = jobs.finishAgent(execution.userId(), execution.jobId(), execution.generation(),
+                        SUCCEEDED, null, result, abandoned);
+                if (savingCandidates && !finished) throw new NotClaimed();
+                return finished;
             }
             if (!committed.isEmpty()) {
                 var tools = committed.stream()
@@ -255,6 +301,23 @@ public final class FocusBuddyChatJobService {
             return jobs.finishAgent(execution.userId(), execution.jobId(), execution.generation(),
                     FAILED, reason, null, abandoned);
         }));
+    }
+
+    private String storeCandidateReferences(AgentExecution execution, StoredResult complete, List<PendingCandidate> candidates) {
+        var stored = (ObjectNode) json.valueToTree(complete);
+        var tools = stored.path("reply").path("toolResults");
+        int nextSlot = 0;
+        for (int index = 0; index < complete.reply().toolResults().size(); index++) {
+            if (!isCandidate(complete.reply().toolResults().get(index))) continue;
+            var candidate = candidates.get(nextSlot++);
+            var action = (ObjectNode) tools.get(index).path("result").path("pendingAction");
+            if (!matches(action, candidate.candidateId())) throw new IllegalStateException("Invalid Agent candidate mapping");
+            action.remove("candidate");
+            jobs.insertAgentCandidateSlot(execution.userId(), execution.jobId(), execution.generation(), nextSlot,
+                    candidate.batchId(), candidate.callIndex(), candidate.candidateId(), encode(candidate.snapshot()));
+        }
+        if (nextSlot != candidates.size()) throw new IllegalStateException("Missing Agent candidate reference");
+        return encode(stored);
     }
 
     private static boolean terminal(Job job) {

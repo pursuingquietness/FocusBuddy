@@ -1,6 +1,7 @@
 package com.sharkat.aiagent.focusbuddy.repository;
 
 import com.sharkat.aiagent.focusbuddy.model.UserPreference;
+import com.sharkat.aiagent.focusbuddy.support.BusinessTestMigrations;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -31,6 +32,7 @@ import static org.assertj.core.api.Assertions.*;
 class UserPreferenceRepositoryPostgresTest {
     private static final String MIGRATION = "V002__create_user_preference.sql";
     private static final List<String> CORE_TABLES = List.of("app_user", "task", "task_step", "focus_session", "task_event");
+    private List<String> originalTables;
     private final String schema = "focusbuddy_pref_it_" + UUID.randomUUID().toString().replace("-", "");
     private DriverManagerDataSource dataSource;
     private JdbcTemplate jdbc;
@@ -45,7 +47,7 @@ class UserPreferenceRepositoryPostgresTest {
                 System.getenv("FOCUSBUDDY_TEST_JDBC_PASSWORD"));
         jdbc = new JdbcTemplate(dataSource);
         assertThat(jdbc.queryForObject("SELECT current_database()", String.class)).isEqualTo("sharkat");
-        executeScript("V001__create_core_tables.sql");
+        BusinessTestMigrations.apply(jdbc, schema, MIGRATION);
         originalUser = newUser();
         long task = jdbc.queryForObject("INSERT INTO " + schema + ".task(user_id,client_request_id,request_fingerprint,title)"
                         + " VALUES (?,?,?,?) RETURNING id", Long.class, originalUser, UUID.randomUUID(), "a".repeat(64), "Existing task");
@@ -56,6 +58,7 @@ class UserPreferenceRepositoryPostgresTest {
         jdbc.update("INSERT INTO " + schema + ".task_event(task_id,user_id,event_type,actor_type,payload_json)"
                 + " VALUES (?,?,'TASK_CREATED','USER','{}'::jsonb)", task, originalUser);
         originalCoreData = coreData();
+        originalTables = tableNames();
         Path migration = Path.of("src/main/resources/db/focusbuddy", MIGRATION);
         assertThat(migration).as("independent preference migration").isRegularFile();
         executeScript(MIGRATION);
@@ -64,11 +67,15 @@ class UserPreferenceRepositoryPostgresTest {
     @Test
     void migrationAddsOnlyPreferencesAndPreservesAllFivePopulatedCoreTables() {
         assertThat(coreData()).isEqualTo(originalCoreData);
-        assertThat(jdbc.queryForList("SELECT table_name FROM information_schema.tables WHERE table_schema=?"
-                        + " AND table_type='BASE TABLE'", String.class, schema))
-                .containsExactlyInAnyOrder("app_user", "task", "task_step", "focus_session", "task_event", "user_preference");
+        assertThat(originalTables).containsAll(CORE_TABLES).contains("agent_candidate_slot").doesNotContain("user_preference");
+        assertThat(tableNames()).containsAll(originalTables).contains("user_preference").hasSize(originalTables.size() + 1);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM " + schema + ".user_preference WHERE user_id=?",
                 Long.class, originalUser)).isZero();
+    }
+
+    private List<String> tableNames() {
+        return jdbc.queryForList("SELECT table_name FROM information_schema.tables WHERE table_schema=?"
+                + " AND table_type='BASE TABLE'", String.class, schema);
     }
 
     @Test

@@ -55,6 +55,24 @@ class BusinessInputTest {
     }
 
     @Test
+    void editedTaskAndStepDeadlinesNormalizeToUtcMillisecondsAndKeepStepOrder() {
+        var taskDeadline = OffsetDateTime.parse("2026-11-25T11:04:05.987654+08:00");
+        var stepDeadline = OffsetDateTime.parse("2026-11-25T09:04:05.123456+08:00");
+        var taskUtc = OffsetDateTime.parse("2026-11-25T03:04:05.987Z");
+        var stepUtc = OffsetDateTime.parse("2026-11-25T01:04:05.123Z");
+        var edited = new CreateTaskCommand(key, " Plan ", " study ", List.of(" Read ", "Open"), taskDeadline,
+                Arrays.asList(stepDeadline, null));
+        assertThat(edited.deadlineAt()).isEqualTo(taskUtc);
+        assertThat(edited.steps()).containsExactly("Read", "Open");
+        assertThat(edited.stepDeadlines()).containsExactly(stepUtc, null);
+        var replay = new CreateTaskCommand(key, "Plan", "study", List.of("Read", "Open"), taskUtc,
+                Arrays.asList(stepUtc, null));
+        var reordered = new CreateTaskCommand(key, replay.title(), replay.category(), List.of("Open", "Read"), taskUtc,
+                Arrays.asList(null, stepUtc));
+        assertThat(edited.fingerprint()).isEqualTo(replay.fingerprint()).isNotEqualTo(reordered.fingerprint());
+    }
+
+    @Test
     void exactlyTwoToFiveStepsAreAccepted() {
         for (int count : new int[]{0, 1, 6}) {
             assertThatIllegalArgumentException().isThrownBy(() -> new CreateTaskCommand(key, "Task", null,

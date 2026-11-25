@@ -75,7 +75,8 @@ function chatTool(tool, verifiedJob) {
   if (result?.code === 'PENDING_CONFIRMATION' && tool.toolName === 'create_micro_task') {
     const action = result.pendingAction
     if (action?.type !== 'CREATE_MICRO_TASK' || !UUID.test(action.requestId)) return failure('候选格式无法识别，请手动填写任务。')
-    try { return { name, kind: 'candidate', summary: '等待你选择、编辑并确认保存，尚未创建任务。', candidate: normalizeDraft(action.candidate) } }
+    try { return { name, kind: 'candidate', requestId: action.requestId,
+      summary: '等待你选择、编辑并确认保存，尚未创建任务。', candidate: normalizeDraft(action.candidate) } }
     catch { return failure('候选格式无法识别，请手动填写任务。') }
   }
   if (verifiedJob && tool.toolName === 'create_micro_task' && result?.code === 'SAVED') {
@@ -190,7 +191,7 @@ function message(error) {
 
 export function createTaskWorkspace(api, { storage, createRequestKey = () => crypto.randomUUID(), onSaved = () => {}, initiallyOnline = true,
   deadlineScope, streamChat = false, chatJobs = false, suggestionJobs = false, suggestionPollInterval = 2000, suggestionPollLimit = 15 } = {}) {
-  const state = reactive({ user: null, description: '', draft: emptyDraft(), suggestion: null, savedTask: null,
+  const state = reactive({ user: null, description: '', draft: emptyDraft(), selectedCandidateId: null, suggestion: null, savedTask: null,
     items: [], nextBeforeId: null, nextCursor: null, deadlineOrder: 'asc', orderMode: 'deadline',
     taskOrderVersion: null, stepOrdering: null, listLoaded: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
     pending: null, suggestionRequest: null, suggestionSettled: false, busy: '', error: '', notice: '', online: initiallyOnline, recoveryError: false })
@@ -240,7 +241,9 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   async function open(id) {
     if (disposed) return
     const operation = start('loading')
-    Object.assign(state, { user: null, description: '', savedTask: null, stepOrdering: null, draft: emptyDraft(), suggestion: null, pending: null, suggestionRequest: null, suggestionSettled: false, notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null })
+    Object.assign(state, { user: null, description: '', savedTask: null, stepOrdering: null, draft: emptyDraft(),
+      selectedCandidateId: null, suggestion: null, pending: null, suggestionRequest: null, suggestionSettled: false,
+      notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null })
     try {
       requireOnline()
       const user = await api.getMe({ signal: operation.signal })
@@ -307,6 +310,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       if (!current(operation) || operation.signal.aborted || suggestion === undefined) return
       const draft = normalizeDraft(suggestion)
       state.draft = draft
+      state.selectedCandidateId = null
       state.suggestion = suggestion
       state.notice = '建议已生成。可以修改标题和步骤，再确认保存。'
     } catch (error) {
@@ -538,22 +542,32 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     state.error = offline ? message(flowError('OFFLINE')) : ''
   }
 
-  async function useChatCandidate(messageIndex, toolIndex) {
+  async function useChatCandidate(requestId) {
     if (!mayAct() || state.pending) return
-    const tool = state.messages[messageIndex]?.tools?.[toolIndex]
-    if (tool?.kind !== 'candidate') return
+    const tool = state.messages.flatMap(entry => entry.tools || [])
+      .find(item => item.kind === 'candidate' && item.requestId === requestId)
+    if (!tool) return
     const operation = start('reading')
     try {
       requireOnline()
       if (!await checkIdentity(operation)) return
       state.draft = normalizeDraft(tool.candidate)
+      state.selectedCandidateId = requestId
       state.suggestion = null
       state.notice = '候选已放入编辑区，尚未保存。请核对后点击“确认保存任务”。'
     } catch (error) { report(operation, error) } finally { finish(operation) }
   }
 
+  function discardChatCandidate() {
+    if (!mayAct() || state.pending || !state.selectedCandidateId) return
+    state.draft = emptyDraft()
+    state.selectedCandidateId = null
+    state.notice = '已放弃候选草稿。'
+  }
+
   function clearAssistant() {
-    Object.assign(state, { messages: [], conversationId: null, chatRetry: null, chatPreview: null, draft: emptyDraft(), suggestion: null,
+    Object.assign(state, { messages: [], conversationId: null, chatRetry: null, chatPreview: null, draft: emptyDraft(),
+      selectedCandidateId: null, suggestion: null,
       suggestionRequest: null, suggestionSettled: false, description: '' })
   }
 
@@ -583,6 +597,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       if (!Number.isSafeInteger(saved?.id) || saved.id <= 0 || !Array.isArray(saved.steps)) throw flowError('INVALID_RESPONSE')
       state.savedTask = saved
       clearPending()
+      state.selectedCandidateId = null
       state.notice = '任务已保存。刷新此链接会重新从服务器读取。'
       try { await onSaved(String(saved.id)) } catch { state.notice = '任务已保存，请保留下方任务链接；地址栏暂未更新。' }
     } catch (error) {
@@ -833,7 +848,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       state.busy = ''
     }
   }
-  return { state, open, generate, sendChat, cancelChat, useChatCandidate, confirm, addStep, removeStep, setOnline, dispose, loadTasks, selectTask,
+  return { state, open, generate, sendChat, cancelChat, useChatCandidate, discardChatCandidate, confirm, addStep, removeStep, setOnline, dispose, loadTasks, selectTask,
     setDraftStepDeadline, setSort, setDeadlineOrder: setSort, reorder, updateDeadline,
     completeStep: stepId => changeTask('completeStep', stepId),
     completeTask: () => changeTask('completeTask'), cancelTask: () => changeTask('cancelTask') }

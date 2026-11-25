@@ -114,7 +114,11 @@ Agent 同步与流式、微任务拆分、普通日程和 AI 反馈补排的每�
 
 Agent 和微任务拆分的超限返回 `429 GLOBAL_RATE_LIMITED`，限流器不可用或发送许可过期返回 `503 GLOBAL_LIMITER_UNAVAILABLE` 或 `503 GLOBAL_PERMIT_EXPIRED`。流式 Agent 在 `app_error` 中返回错误码。微任务作业记录 `FAILED` 与未发送观测。日程作业经业务复验后可保存 `RULES` 草稿，并记录 `fallbackReason` 和 `NOT_SENT`。全局拒发保留已受理作业占用的用户层额度。公网付费升级仍处于关闭状态。
 
-真实 PostgreSQL 和 Redis 专项复用上面的 Docker 上下文与 Maven profile。把测试类参数替换为 `"-Dtest=GlobalModelRateLimitIT,TokenUsagePostgresIT,UserJobRateLimitIT,ScheduleGenerationJobIT,TaskSuggestionJobCoordinationIT,TaskSuggestionJobPostgresIT,RedisInfrastructureIT"`，保留 Windows 的 `"-Dapi.version=1.44"`。测试启动两个本地应用和可单独终止的测试执行进程，使用回环 HTTP 替身，并逐类检查本轮 Surefire XML。
+真实 PostgreSQL、Redis 和 Toxiproxy 专项复用上面的 Docker 上下文与 Maven profile。完整白名单使用 `"-Dtest=FocusBuddyChatCandidateIT,FocusBuddyChatJobIT,GlobalModelRateLimitIT,TokenUsagePostgresIT,UserJobRateLimitIT,ScheduleGenerationJobIT,TaskSuggestionJobCoordinationIT,TaskSuggestionJobPostgresIT,RedisInfrastructureIT"`，保留 Windows 的 `"-Dapi.version=1.44"`。使用回环 HTTP 模型替身，并逐类检查本轮 Surefire XML。
+
+### Agent 候选持久身份（R4-A）
+
+在启用本机 Agent 作业测试前按顺序应用业务迁移至 V016。候选槽与作业成功结果同事务提交，且按现有 `PendingAction.requestId` 返回候选 UUID。V016 之前带临时候选 UUID 的作业保留历史记录，重放时返回 `CHAT_RESULT_UNAVAILABLE`。已过期作业的 POST 重放返回 `410 CHAT_RESULT_EXPIRED`，GET 查询返回 `resultAvailability=EXPIRED`。清理作业结果时同步清除候选快照，保留槽位和调用映射。正式任务保存继续走现有接口，前端在编辑区保留候选 UUID。
 
 在根目录运行 [JAR 私密资源检查](../../scripts/CheckReleaseJar.java) 时，传入 server/target/ 下的 JAR 路径。后端镜像从仓库根目录构建，以便包含项目级 JAR 检查脚本。
 

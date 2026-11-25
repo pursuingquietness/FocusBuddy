@@ -1,6 +1,7 @@
 package com.sharkat.aiagent.focusbuddy.auth;
 
 import com.sharkat.aiagent.focusbuddy.controller.AccountController;
+import com.sharkat.aiagent.focusbuddy.support.BusinessTestMigrations;
 import com.sharkat.aiagent.focusbuddy.controller.AuthErrors;
 import com.sharkat.aiagent.focusbuddy.controller.WeChatController;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -55,8 +56,6 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.Clock;
@@ -102,12 +101,7 @@ class AuthenticationPostgresTest {
         source = new DriverManagerDataSource(System.getenv("FOCUSBUDDY_AUTH_IT_URL"), "fb_auth_test", "");
         var jdbc = new JdbcTemplate(source);
         assertThat(jdbc.queryForObject("SELECT current_database()", String.class)).isEqualTo("fb_auth_test");
-        try (var scripts = Files.list(Path.of("src/main/resources/db/focusbuddy"))) {
-            for (var script : scripts.filter(path -> path.getFileName().toString().matches("V00[1-8]__.*\\.sql"))
-                    .sorted().toList()) {
-                jdbc.execute(Files.readString(script).replace("focusbuddy", SCHEMA));
-            }
-        }
+        BusinessTestMigrations.apply(jdbc, SCHEMA);
         properties.add("focusbuddy.database.schema", () -> SCHEMA);
         properties.add("spring.session.jdbc.table-name", () -> SCHEMA + ".spring_session");
     }

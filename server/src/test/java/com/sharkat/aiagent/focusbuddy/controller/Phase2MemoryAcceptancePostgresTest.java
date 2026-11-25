@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent;
+import com.sharkat.aiagent.focusbuddy.support.BusinessTestMigrations;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyPromptContext;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
 import com.sharkat.aiagent.focusbuddy.repository.*;
@@ -70,16 +71,7 @@ class Phase2MemoryAcceptancePostgresTest {
         dataSource = new DriverManagerDataSource(url, System.getenv("FOCUSBUDDY_TEST_JDBC_USERNAME"), System.getenv("FOCUSBUDDY_TEST_JDBC_PASSWORD"));
         jdbc = new JdbcTemplate(dataSource);
         assertThat(jdbc.queryForObject("SELECT current_database()", String.class)).isEqualTo("sharkat");
-        for (String name : List.of("V001__create_core_tables.sql", "V002__create_user_preference.sql", "V005__task_deadlines.sql")) {
-            try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
-                try {
-                    statement.execute(Files.readString(Path.of("src/main/resources/db/focusbuddy", name)).replace("focusbuddy", schema));
-                } catch (Exception failure) {
-                    statement.execute("ROLLBACK");
-                    throw failure;
-                }
-            }
-        }
+        BusinessTestMigrations.apply(jdbc, schema);
         userA = jdbc.queryForObject("INSERT INTO " + schema + ".app_user(display_name) VALUES ('Acceptance A') RETURNING id", Long.class);
         userB = jdbc.queryForObject("INSERT INTO " + schema + ".app_user(display_name) VALUES ('Acceptance B') RETURNING id", Long.class);
         receipt.put("schema", schema);

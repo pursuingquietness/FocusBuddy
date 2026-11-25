@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.sharkat.aiagent.focusbuddy.dto.CreateSessionCommand;
+import com.sharkat.aiagent.focusbuddy.support.BusinessTestMigrations;
 import com.sharkat.aiagent.focusbuddy.dto.CreateTaskCommand;
 import com.sharkat.aiagent.focusbuddy.controller.SessionController;
 import com.sharkat.aiagent.focusbuddy.controller.SessionExceptionHandler;
@@ -26,8 +27,6 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -74,17 +73,7 @@ class FocusSessionPostgresTest {
                 System.getenv("FOCUSBUDDY_TEST_JDBC_PASSWORD"));
         jdbc = new JdbcTemplate(dataSource);
         assertThat(jdbc.queryForObject("SELECT current_database()", String.class)).isEqualTo("sharkat");
-        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
-            try {
-                statement.execute(Files.readString(Path.of("src/main/resources/db/focusbuddy/V001__create_core_tables.sql"))
-                        .replace("focusbuddy", schema));
-                statement.execute(Files.readString(Path.of("src/main/resources/db/focusbuddy/V005__task_deadlines.sql"))
-                        .replace("focusbuddy", schema));
-            } catch (Exception failure) {
-                statement.execute("ROLLBACK");
-                throw failure;
-            }
-        }
+        BusinessTestMigrations.apply(jdbc, schema);
         users = new AppUserRepository(jdbc, schema);
         tasks = new TaskRepository(jdbc, schema);
         sessions = new FocusSessionRepository(jdbc, schema);

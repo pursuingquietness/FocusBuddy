@@ -7,6 +7,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.time.Duration;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -15,12 +16,14 @@ public final class AiJobRepository {
     private final String jobs;
     private final String requests;
     private final String admissions;
+    private final String candidateSlots;
 
     public AiJobRepository(JdbcTemplate jdbc, String schema) {
         this.jdbc = jdbc;
         jobs = FocusBuddySql.table(schema, "ai_job");
         requests = FocusBuddySql.table(schema, "ai_job_request");
         admissions = FocusBuddySql.table(schema, "ai_job_user_admission");
+        candidateSlots = FocusBuddySql.table(schema, "agent_candidate_slot");
     }
 
     public void insert(long userId, UUID jobId, Operation operation, byte[] inputDigest, boolean coalescible,
@@ -281,6 +284,26 @@ public final class AiJobRepository {
 
     public record AgentRun(boolean hasSendIntent, boolean expired, String checkpointJson) {}
 
+    public void insertAgentCandidateSlot(long userId, UUID jobId, long generation, int slotNo, UUID batchId,
+                                         int callIndex, UUID confirmationKey, String snapshotJson) {
+        jdbc.update("""
+                INSERT INTO %s (user_id, job_id, source_generation, slot_no, source_batch_id, source_call_index,
+                    confirmation_key, candidate_snapshot)
+                VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb))
+                """.formatted(candidateSlots), userId, jobId, generation, slotNo, batchId, callIndex,
+                confirmationKey, snapshotJson);
+    }
+
+    public List<AgentCandidateSlot> findAgentCandidateSlots(long userId, UUID jobId) {
+        return jdbc.query("""
+                SELECT confirmation_key, candidate_snapshot::text FROM %s
+                WHERE user_id = ? AND job_id = ? ORDER BY slot_no
+                """.formatted(candidateSlots), (row, index) -> new AgentCandidateSlot(row.getObject(1, UUID.class),
+                row.getString(2)), userId, jobId);
+    }
+
+    public record AgentCandidateSlot(UUID confirmationKey, String snapshotJson) {}
+
     public boolean failUnsent(long userId, UUID jobId, long generation, ErrorCode error) {
         return jdbc.update("""
                 UPDATE %s SET status = 'FAILED', error_code = ?, lease_until = NULL,
@@ -397,15 +420,21 @@ public final class AiJobRepository {
     /** Explicit maintenance batches preserve the row and every idempotency mapping. */
     public int purgeExpiredResults(int limit) {
         if (limit < 1 || limit > 1000) throw new IllegalArgumentException("Invalid purge batch size");
-        return jdbc.update("""
+        return jdbc.queryForObject("""
                 WITH expired AS (
                     SELECT id FROM %1$s WHERE status IN ('SUCCEEDED', 'PARTIALLY_SUCCEEDED') AND result_purged_at IS NULL
                         AND result_expires_at <= statement_timestamp()
                     ORDER BY result_expires_at, id LIMIT ? FOR UPDATE SKIP LOCKED
+                ), purged AS (
+                    UPDATE %1$s j SET result = NULL, result_purged_at = clock_timestamp(), updated_at = clock_timestamp()
+                    FROM expired WHERE j.id = expired.id
+                    RETURNING j.user_id, j.id, j.result_purged_at
+                ), cleared AS (
+                    UPDATE %2$s s SET candidate_snapshot = NULL, snapshot_purged_at = p.result_purged_at
+                    FROM purged p WHERE s.user_id = p.user_id AND s.job_id = p.id AND s.candidate_snapshot IS NOT NULL
                 )
-                UPDATE %1$s j SET result = NULL, result_purged_at = clock_timestamp(), updated_at = clock_timestamp()
-                FROM expired WHERE j.id = expired.id
-                """.formatted(jobs), limit);
+                SELECT count(*)::integer FROM purged
+                """.formatted(jobs, candidateSlots), Integer.class, limit);
     }
 
     public record Execution(UUID id, Status status, long generation, byte[] inputDigest,

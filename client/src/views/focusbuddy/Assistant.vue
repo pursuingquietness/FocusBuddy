@@ -55,12 +55,19 @@ watch([() => state.messages.length, () => state.chatPreview?.text, () => state.c
             <article v-for="(entry, messageIndex) in state.messages" :key="messageIndex" class="fp-message" :class="{ 'fp-message-user': entry.role === 'user' }">
               <div class="fp-message-label"><WorkspaceIcon :name="entry.role === 'user' ? 'tasks' : 'spark'" />{{ entry.role === 'user' ? '你' : entry.evidence?.length ? '服务端回复 · 已核验事实' : 'AI 回复 · 建议' }}<span v-if="entry.status === 'pending'"> · 等待答复</span><span v-if="entry.status === 'failed'"> · 未获得有效答复</span><span v-if="entry.status === 'cancelled'"> · 已取消</span></div>
               <p v-if="!entry.evidence?.length" class="fp-message-text">{{ entry.text }}</p>
-              <div v-for="(tool, toolIndex) in entry.tools" :key="toolIndex" class="fp-quiet-note fp-tool-result" :class="{ 'fp-tool-error': tool.kind === 'error' }">
+              <div v-for="(tool, toolIndex) in entry.tools" :key="tool.requestId ?? toolIndex" class="fp-quiet-note fp-tool-result" :class="{ 'fp-tool-error': tool.kind === 'error' }">
                 <h3>{{ tool.name }} · {{ tool.kind === 'candidate' ? '待确认动作' : tool.kind === 'error' ? '未完成' : tool.kind === 'saved' ? '已保存' : '工具读取结果' }}</h3><p>{{ tool.summary }}</p>
                 <template v-if="tool.kind === 'saved'"><p>任务 #{{ tool.task.id }} · {{ statusLabels[tool.task.status] }} · {{ tool.task.stepCount }} 个步骤</p><RouterLink :to="{ name: 'focusbuddy-task', params: { taskId: String(tool.task.id) } }">查看已保存任务</RouterLink></template>
                 <template v-else-if="tool.task"><p>任务 #{{ tool.task.id }} · {{ statusLabels[tool.task.status] }} · 步骤 {{ tool.task.completedStepCount }} / {{ tool.task.stepCount }}</p><p v-if="tool.session">关联专注 #{{ tool.session.id }} · {{ ({ RUNNING: '运行中', PAUSED: '已暂停', ENDED: '已结束', CANCELLED: '已取消' })[tool.session.status] }} · 读取时剩余 {{ tool.session.remainingSeconds }} 秒</p><p v-else>此任务没有当前活跃专注。</p><RouterLink :to="{ name: 'focusbuddy-task', params: { taskId: String(tool.task.id) } }">查看真实任务详情</RouterLink></template>
                 <p v-for="(preference, index) in tool.preferences" :key="index">回复风格：{{ preference.value }}</p>
-                <template v-if="tool.candidate"><p><strong>{{ tool.candidate.title }}</strong></p><p v-if="tool.candidate.category">类别：{{ tool.candidate.category }}</p><ol class="fp-candidate-steps"><li v-for="(step, index) in tool.candidate.steps" :key="index">{{ step }}</li></ol><button class="fb-button fb-button-secondary" :disabled="locked || !state.online" @click="workspace.useChatCandidate(messageIndex, toolIndex)">用此候选替换右侧草稿</button></template>
+                <template v-if="tool.candidate">
+                  <p><strong>{{ tool.candidate.title }}</strong></p><p v-if="tool.candidate.category">类别：{{ tool.candidate.category }}</p>
+                  <ol class="fp-candidate-steps"><li v-for="(step, index) in tool.candidate.steps" :key="index">{{ step }}</li></ol>
+                  <button class="fb-button fb-button-secondary" type="button" :disabled="locked || !state.online || !!state.pending"
+                    :aria-pressed="state.selectedCandidateId === tool.requestId" @click="workspace.useChatCandidate(tool.requestId)">
+                    {{ state.selectedCandidateId === tool.requestId ? '当前编辑的候选' : '用此候选替换右侧草稿' }}
+                  </button>
+                </template>
               </div>
               <p v-if="entry.summaryFailure" class="fp-caption">总结未完成 · {{ entry.summaryFailure }}</p>
               <section v-if="entry.evidence?.length" class="fp-quiet-note" aria-label="服务端已验证的历史引用"><h3>已核验的历史记录</h3><div v-for="record in entry.evidence" :key="record.eventId" class="fp-evidence-record"><p>事件 #{{ record.eventId }} · {{ formatTaskDate(record.eventTime) }}</p><RouterLink :to="{ name: 'focusbuddy-history', query: { taskId: String(record.taskId), eventId: record.eventId } }">读取此事件的真实详情</RouterLink><p>{{ record.title }} · 当前{{ statusLabels[record.status] }} · 用户自述{{ record.reportedStarted ? '已启动' : '未启动' }}</p></div></section>
@@ -116,6 +123,8 @@ watch([() => state.messages.length, () => state.chatPreview?.text, () => state.c
           </fieldset>
           <div v-if="state.suggestion && !state.pending" class="fp-advice"><span>建议先尝试</span><strong>{{ Math.ceil(state.suggestion.suggestedTimeboxSeconds / 60) }} 分钟</strong><p>{{ state.suggestion.reason }}</p></div>
           <p v-if="state.pending" class="fp-live-help">内容已锁定。重试使用上次的原始内容和请求键，不会生成重复任务。</p>
+          <button v-if="state.selectedCandidateId && !state.pending" class="fb-button fb-button-secondary" :disabled="locked"
+            type="button" @click="workspace.discardChatCandidate()">放弃候选草稿</button>
           <button class="fb-button fb-button-primary fp-full" :disabled="!maySave" type="submit">{{ state.busy === 'saving' ? '正在保存…' : state.pending ? '重试确认保存' : '确认保存任务' }}</button>
           <p class="fp-live-help">保存成功后进入真实任务详情。保存不会启动专注。</p>
         </form>

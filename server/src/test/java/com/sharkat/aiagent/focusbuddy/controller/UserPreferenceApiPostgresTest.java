@@ -2,6 +2,7 @@ package com.sharkat.aiagent.focusbuddy.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sharkat.aiagent.focusbuddy.identity.LocalIdentityConfiguration;
+import com.sharkat.aiagent.focusbuddy.support.BusinessTestMigrations;
 import com.sharkat.aiagent.focusbuddy.repository.AppUserRepository;
 import com.sharkat.aiagent.focusbuddy.repository.UserPreferenceRepository;
 import com.sharkat.aiagent.focusbuddy.service.UserPreferenceService;
@@ -24,8 +25,6 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.LinkedHashMap;
@@ -63,16 +62,7 @@ class UserPreferenceApiPostgresTest {
                 System.getenv("FOCUSBUDDY_TEST_JDBC_PASSWORD"));
         jdbc = new JdbcTemplate(dataSource);
         assertThat(jdbc.queryForObject("SELECT current_database()", String.class)).isEqualTo("sharkat");
-        for (String file : List.of("V001__create_core_tables.sql", "V002__create_user_preference.sql")) {
-            try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
-                try {
-                    statement.execute(Files.readString(Path.of("src/main/resources/db/focusbuddy", file)).replace("focusbuddy", schema));
-                } catch (Exception failure) {
-                    statement.execute("ROLLBACK");
-                    throw failure;
-                }
-            }
-        }
+        BusinessTestMigrations.apply(jdbc, schema);
         preferences = new UserPreferenceRepository(jdbc, schema);
     }
 

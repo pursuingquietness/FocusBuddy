@@ -3,6 +3,7 @@ package com.sharkat.aiagent.focusbuddy.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.sharkat.aiagent.focusbuddy.dto.CreateTaskCommand;
+import com.sharkat.aiagent.focusbuddy.support.BusinessTestMigrations;
 import com.sharkat.aiagent.focusbuddy.dto.FeedbackRequest;
 import com.sharkat.aiagent.focusbuddy.dto.TaskDetails;
 import com.sharkat.aiagent.focusbuddy.dto.CreateSessionCommand;
@@ -23,8 +24,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -75,17 +74,7 @@ class TaskHistoryPostgresTest {
         assertThat(fixtureJdbc.queryForObject("SELECT current_database()", String.class))
                 .isEqualTo(localDefault ? "sharkat" : "fb_history_test");
         jdbc = fixtureJdbc;
-        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
-            try {
-                statement.execute(Files.readString(Path.of("src/main/resources/db/focusbuddy/V001__create_core_tables.sql"))
-                        .replace("focusbuddy", schema));
-                statement.execute(Files.readString(Path.of("src/main/resources/db/focusbuddy/V005__task_deadlines.sql"))
-                        .replace("focusbuddy", schema));
-            } catch (Exception failure) {
-                statement.execute("ROLLBACK");
-                throw failure;
-            }
-        }
+        BusinessTestMigrations.apply(jdbc, schema);
         users = new AppUserRepository(jdbc, schema);
         tasks = new TaskRepository(jdbc, schema);
         sessions = new FocusSessionRepository(jdbc, schema);

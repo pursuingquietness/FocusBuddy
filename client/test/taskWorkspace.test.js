@@ -633,8 +633,9 @@ test('identity change blocks task mutations and discards visible data from the f
 const conversation = '65b420cf-75fb-4c8d-9c9f-67c02bb30b28'
 const chatReply = (toolResults = [], extra = {}) => ({ reply: '请核对结果。', toolResults, conversationId: conversation,
   evidence_record_ids: [], evidence_status: 'GENERAL_ADVICE', evidence_records: [], ...extra })
-const pendingTool = () => ({ toolName: 'create_micro_task', result: { code: 'PENDING_CONFIRMATION',
-  pendingAction: { type: 'CREATE_MICRO_TASK', requestId: key,
+const candidateKey = '35235885-162c-4cdd-9a1a-e5d3867f3591'
+const pendingTool = (requestId = candidateKey) => ({ toolName: 'create_micro_task', result: { code: 'PENDING_CONFIRMATION',
+  pendingAction: { type: 'CREATE_MICRO_TASK', requestId,
     candidate: { title: 'Agent task', category: 'study', steps: ['Open paper', 'Write a question'] } }, task: null } })
 
 test('chat posts only a message then continues the returned conversation, never saving or starting', async () => {
@@ -661,13 +662,50 @@ test('pending action needs explicit adoption and the original edited confirmatio
   assert.equal(w.state.pending, null)
   assert.equal(storage.size, 0)
   assert.equal(calls.length, 0)
-  await w.useChatCandidate(1, 0)
+  await w.useChatCandidate(candidateKey)
   assert.equal(w.state.draft.title, 'Agent task')
   assert.equal(w.state.draft.category, 'study')
   w.state.draft.title = 'Edited agent task'
   await w.confirm()
   assert.deepEqual(calls, [['create', { title: 'Edited agent task', category: 'study', steps: ['Open paper', 'Write a question'] }, key]])
   assert.equal(w.state.savedTask.id, 70)
+})
+
+test('identical persisted cards select by UUID and discard or edit independently before an ordinary save', async () => {
+  const secondKey = '35235885-162c-4cdd-9a1a-e5d3867f3592'
+  const jobId = '35235885-162c-4cdd-9a1a-e5d3867f3593'
+  const saveKey = '35235885-162c-4cdd-9a1a-e5d3867f3594'
+  const keys = [key, saveKey]
+  const { workspace: w, calls } = fixture({ chat: async () => chatReply([pendingTool(), pendingTool(secondKey)], {
+    requestId: key, jobId, status: 'SUCCEEDED'
+  }) }, new Map(), { chatJobs: true, createRequestKey: () => keys.shift() })
+  await w.open()
+  w.state.description = 'Give me two options'
+  await w.sendChat()
+  const cards = w.state.messages[1].tools
+  assert.deepEqual(cards.map(card => card.requestId), [candidateKey, secondKey])
+  assert.deepEqual(cards[0].candidate, cards[1].candidate)
+  await w.useChatCandidate(candidateKey)
+  assert.equal(w.state.selectedCandidateId, candidateKey)
+  w.state.draft.steps[0] = 'Edited only in the first draft'
+  w.state.draft.deadlineAt = '2026-11-25T03:04:05Z'
+  w.discardChatCandidate()
+  assert.equal(w.state.selectedCandidateId, null)
+  assert.deepEqual(w.state.draft, { title: '', steps: ['', ''] })
+  assert.deepEqual(calls, [])
+  await w.useChatCandidate(secondKey)
+  assert.equal(w.state.selectedCandidateId, secondKey)
+  assert.deepEqual(w.state.draft.steps, ['Open paper', 'Write a question'])
+  assert.equal(w.state.draft.deadlineAt, undefined)
+  w.state.draft.title = ' Edited title '
+  w.state.draft.deadlineAt = '2026-11-25T03:04:05Z'
+  w.setDraftStepDeadline(1, '2026-11-25T01:04:05.1234Z')
+  await w.confirm()
+  assert.deepEqual(calls, [['create', { title: 'Edited title', category: 'study', steps: ['Open paper', 'Write a question'],
+    deadlineAt: '2026-11-25T03:04:05.000Z', stepDeadlines: [null, '2026-11-25T01:04:05.123Z'] }, saveKey]])
+  assert.equal(w.state.selectedCandidateId, null)
+  assert.equal(cards[0].candidate.title, 'Agent task')
+  assert.equal(cards[1].candidate.title, 'Agent task')
 })
 
 test('chat read results expose only allowed fields and do not treat raw history as verified evidence', async () => {
@@ -766,11 +804,11 @@ test('identity changes during chat discard the reply, transcript and candidate b
 
 test('a restored unknown save cannot be replaced by chat or an old candidate', async () => {
   const { workspace: w, api, calls } = fixture({ chat: async () => chatReply([pendingTool()]) })
-  await w.open(); w.state.description = 'Create'; await w.sendChat(); await w.useChatCandidate(1, 0)
+  await w.open(); w.state.description = 'Create'; await w.sendChat(); await w.useChatCandidate(candidateKey)
   api.createTask = async () => { throw new Error('lost response') }
   await w.confirm()
   const payload = JSON.stringify(w.state.pending)
-  w.state.description = 'Other'; await w.sendChat(); await w.useChatCandidate(1, 0)
+  w.state.description = 'Other'; await w.sendChat(); await w.useChatCandidate(candidateKey)
   assert.equal(JSON.stringify(w.state.pending), payload)
   assert.equal(calls.length, 0)
 })
@@ -779,7 +817,7 @@ test('agent category survives unknown-save reload and retry with the same reques
   const storage = new Map()
   const first = fixture({ chat: async () => chatReply([pendingTool()]), createTask: async () => { throw new Error('lost') } }, storage)
   await first.workspace.open(); first.workspace.state.description = 'Create'; await first.workspace.sendChat()
-  await first.workspace.useChatCandidate(1, 0); await first.workspace.confirm()
+  await first.workspace.useChatCandidate(candidateKey); await first.workspace.confirm()
   const second = fixture({}, storage); await second.workspace.open(); await second.workspace.confirm()
   assert.deepEqual(second.calls[0], ['create', { title: 'Agent task', category: 'study', steps: ['Open paper', 'Write a question'] }, key])
 })
@@ -798,7 +836,7 @@ test('candidate adoption rechecks identity and hides old chat when identity is n
   const { workspace: w, api, calls } = fixture({ chat: async () => chatReply([pendingTool()]) })
   await w.open(); w.state.description = 'Create'; await w.sendChat()
   api.getMe = async () => { throw failed(403, 'FORBIDDEN') }
-  await w.useChatCandidate(1, 0)
+  await w.useChatCandidate(candidateKey)
   assert.equal(w.state.messages.length, 0)
   assert.equal(w.state.draft.title, '')
   assert.equal(w.state.user, null)

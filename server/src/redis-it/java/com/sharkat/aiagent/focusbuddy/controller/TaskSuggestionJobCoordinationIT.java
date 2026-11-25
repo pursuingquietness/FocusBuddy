@@ -161,7 +161,8 @@ public class TaskSuggestionJobCoordinationIT {
                 .execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V014__ai_job_global_rate_limit.sql"))
                 .execute(dataSource);
-        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V015__agent_chat_jobs.sql")).execute(dataSource);
+        new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V015__agent_chat_jobs.sql"),
+                new ClassPathResource("db/focusbuddy/V016__agent_candidate_slots.sql")).execute(dataSource);
         assertThat(jdbc.queryForObject("SELECT status FROM focusbuddy.ai_job WHERE id = ?", String.class, v010Job))
                 .isEqualTo("SUCCEEDED");
     }

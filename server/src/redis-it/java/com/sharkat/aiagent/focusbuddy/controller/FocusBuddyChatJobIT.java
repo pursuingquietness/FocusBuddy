@@ -106,7 +106,7 @@ class FocusBuddyChatJobIT {
         assertThat(jdbc.queryForObject("show server_version_num", Integer.class)).isBetween(160000, 169999);
         var ddl = new PathMatchingResourcePatternResolver().getResources("classpath:db/focusbuddy/V*.sql");
         Arrays.sort(ddl, Comparator.comparing(Resource::getFilename));
-        assertThat(ddl).hasSize(15);
+        assertThat(ddl).hasSize(16);
         new ResourceDatabasePopulator(Arrays.copyOf(ddl, 14)).execute(source);
         long legacy = jdbc.queryForObject("INSERT INTO focusbuddy.app_user(display_name) VALUES ('Legacy') RETURNING id", Long.class);
         UUID legacyJob = UUID.randomUUID();
@@ -118,7 +118,7 @@ class FocusBuddyChatJobIT {
                 INSERT INTO focusbuddy.ai_job_user_admission(job_id,user_id,operation,claim_owner,status,expires_at)
                 VALUES (?,?,'TASK_SUGGESTION',?,'CLAIMED',clock_timestamp() + interval '1 minute')
                 """, legacyJob, legacy, UUID.randomUUID());
-        new ResourceDatabasePopulator(ddl[14]).execute(source);
+        new ResourceDatabasePopulator(ddl[14], ddl[15]).execute(source);
         assertThat(jdbc.queryForObject("SELECT status FROM focusbuddy.ai_job_user_admission WHERE job_id = ?", String.class, legacyJob))
                 .isEqualTo("CLAIMED");
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(redis("PING")).isEqualTo("PONG"));
@@ -498,7 +498,7 @@ class FocusBuddyChatJobIT {
                 return saved;
             });
             return agent.executeJob(input, events, new FocusBuddyAgent.JobHooks(hooks.jobId(), hooks.beforeSend(),
-                    hooks.roundFinished(), hooks.evidenceShown(), hooks.afterCommit(), context));
+                    hooks.roundFinished(), hooks.evidenceShown(), hooks.afterCommit(), context, hooks.candidateFound()));
         }).when(agent).executeJob(any(), nullable(FocusBuddyAgent.StreamEvents.class),
                 argThat(hooks -> hooks != null && !hooks.toolContext().containsKey(TaskCreationConfirmation.CONTEXT_KEY)));
         return confirmation;

@@ -69,12 +69,16 @@ public final class CreateMicroTaskTool implements FocusBuddyTool {
 
     @Override
     public Invocation prepare(String input, ToolContext context) {
-        var candidate = readCandidate(input);
+        return prepare(input, context, UUID.randomUUID());
+    }
+
+    public Invocation prepare(String input, ToolContext context, UUID candidateId) {
+        var candidate = readCandidate(input, candidateId);
         return new Invocation(candidate == null ? null : candidate.fingerprint(),
                 () -> RESULTS.convert(candidate == null ? invalid() : execute(candidate, context), Result.class));
     }
 
-    private CreateTaskCommand readCandidate(String input) {
+    private CreateTaskCommand readCandidate(String input, UUID candidateId) {
         try {
             if (input == null || input.length() > MAX_INPUT_BYTES
                     || input.getBytes(StandardCharsets.UTF_8).length > MAX_INPUT_BYTES) {
@@ -84,7 +88,7 @@ public final class CreateMicroTaskTool implements FocusBuddyTool {
             if (body == null || !body.isObject()
                     || body.properties().stream().anyMatch(field -> !CANDIDATE_FIELDS.contains(field.getKey()))) return null;
             // The existing command owns normalization and all business length / step-count checks.
-            return TaskCreateRequest.from(body).command(UUID.randomUUID());
+            return TaskCreateRequest.from(body).command(candidateId);
         } catch (IOException | IllegalArgumentException failure) {
             return null;
         }
