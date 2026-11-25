@@ -82,6 +82,7 @@ class TaskApiPostgresTest {
                 .withBean(ExecutorService.class, () -> suggestionWorkers, definition -> definition.setDestroyMethodName(""))
                 .withBean(AppUserRepository.class, () -> new AppUserRepository(jdbc, schema))
                 .withBean(TaskRepository.class, () -> new TaskRepository(jdbc, schema))
+                .withBean(AgentTaskConfirmationRepository.class, () -> new AgentTaskConfirmationRepository(jdbc, schema))
                 .withBean(FocusSessionRepository.class, () -> new FocusSessionRepository(jdbc, schema))
                 .withBean(TaskEventRepository.class, () -> new TaskEventRepository(jdbc, schema, json))
                 .withBean(PlatformTransactionManager.class, () -> new DataSourceTransactionManager(dataSource))

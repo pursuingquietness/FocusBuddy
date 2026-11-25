@@ -11,6 +11,7 @@ import com.sharkat.aiagent.focusbuddy.controller.SessionController;
 import com.sharkat.aiagent.focusbuddy.controller.SessionExceptionHandler;
 import com.sharkat.aiagent.focusbuddy.controller.TaskSessionController;
 import com.sharkat.aiagent.focusbuddy.model.SessionStatus;
+import com.sharkat.aiagent.focusbuddy.repository.AgentTaskConfirmationRepository;
 import com.sharkat.aiagent.focusbuddy.repository.AppUserRepository;
 import com.sharkat.aiagent.focusbuddy.repository.FocusSessionRepository;
 import com.sharkat.aiagent.focusbuddy.repository.TaskEventRepository;
@@ -96,7 +97,8 @@ class FocusSessionPostgresTest {
         // The schema requires start_at >= created_at, so the controllable clock starts ahead of real time.
         clock = new MutableClock(Instant.now().plus(Duration.ofHours(1)).truncatedTo(ChronoUnit.SECONDS));
         data = new BusinessDataService(() -> users.findById(identity.get()).orElseThrow(),
-                users, tasks, sessions, events, new DataSourceTransactionManager(dataSource));
+                users, tasks, sessions, events, new DataSourceTransactionManager(dataSource),
+                new AgentTaskConfirmationRepository(jdbc, schema));
         service = new FocusSessionService(() -> users.findById(identity.get()).orElseThrow(),
                 users, tasks, sessions, events, new DataSourceTransactionManager(dataSource), clock);
         var created = data.createTask(new CreateTaskCommand(UUID.randomUUID(), "整理周报", null,

@@ -10,6 +10,7 @@ import com.sharkat.aiagent.focusbuddy.dto.FeedbackRequest;
 import com.sharkat.aiagent.focusbuddy.dto.SessionResponse;
 import com.sharkat.aiagent.focusbuddy.model.Task;
 import com.sharkat.aiagent.focusbuddy.model.TaskStatus;
+import com.sharkat.aiagent.focusbuddy.repository.AgentTaskConfirmationRepository;
 import com.sharkat.aiagent.focusbuddy.repository.AppUserRepository;
 import com.sharkat.aiagent.focusbuddy.repository.FocusSessionRepository;
 import com.sharkat.aiagent.focusbuddy.repository.TaskEventRepository;
@@ -190,7 +191,7 @@ class FailureRecoveryPostgresTest {
         TaskEventRepository failing = mock(TaskEventRepository.class);
         when(failing.insertTaskCompleted(anyLong(), anyLong(), any()))
                 .thenThrow(new IllegalStateException("event store unavailable"));
-        var broken = new BusinessDataService(identity(), users, tasks, sessions, failing, transactions);
+        var broken = new BusinessDataService(identity(), users, tasks, sessions, failing, transactions, new AgentTaskConfirmationRepository(jdbc, schema));
 
         assertThatThrownBy(() -> broken.completeTask(taskId)).isInstanceOf(IllegalStateException.class);
 
@@ -222,7 +223,7 @@ class FailureRecoveryPostgresTest {
     }
 
     private BusinessDataService data() {
-        return new BusinessDataService(identity(), users, tasks, sessions, events, transactions);
+        return new BusinessDataService(identity(), users, tasks, sessions, events, transactions, new AgentTaskConfirmationRepository(jdbc, schema));
     }
 
     private com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider identity() {

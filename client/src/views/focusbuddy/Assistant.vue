@@ -18,7 +18,7 @@ const canRecoverChat = import.meta.env?.DEV && import.meta.env.VITE_FOCUSBUDDY_A
 const canRegenerateSuggestion = computed(() => !!state.suggestionRequest || state.suggestionSettled)
 if (typeof route.query.description === 'string') state.description = route.query.description
 const locked = computed(() => !state.user || !!state.busy || !!state.pending || state.recoveryError)
-const maySave = computed(() => !!state.user && !state.busy && state.online && !state.recoveryError)
+const maySave = computed(() => !!state.user && !state.busy && state.online && !state.recoveryError && !state.savedCandidateTaskId)
 const conversation = ref(null)
 let followTail = true
 function trackScroll() {
@@ -99,7 +99,7 @@ watch([() => state.messages.length, () => state.chatPreview?.text, () => state.c
       </section>
 
       <section class="fp-panel fp-draft" aria-labelledby="candidate-heading">
-        <div class="fp-panel-heading"><h2 id="candidate-heading">候选任务</h2><span class="fb-badge">{{ state.pending ? '保存结果待确认' : '尚未保存' }}</span></div>
+        <div class="fp-panel-heading"><h2 id="candidate-heading">候选任务</h2><span class="fb-badge">{{ state.savedCandidateTaskId ? '已保存' : state.pending ? '保存结果待确认' : '尚未保存' }}</span></div>
         <p class="fp-muted">保留 2–5 个具体动作，确认前可以调整。</p>
         <form @submit.prevent="workspace.confirm()">
           <p v-if="state.draft.category" class="fp-caption">任务类别：{{ state.draft.category }}</p>
@@ -128,7 +128,8 @@ watch([() => state.messages.length, () => state.chatPreview?.text, () => state.c
           <button class="fb-button fb-button-primary fp-full" :disabled="!maySave" type="submit">{{ state.busy === 'saving' ? '正在保存…' : state.pending ? '重试确认保存' : '确认保存任务' }}</button>
           <p class="fp-live-help">保存成功后进入真实任务详情。保存不会启动专注。</p>
         </form>
-        <RouterLink v-if="state.savedTask" class="fp-next-link" :to="{ name: 'focusbuddy-task', params: { taskId: String(state.savedTask.id) } }">查看已保存任务<WorkspaceIcon name="arrow" /></RouterLink>
+        <RouterLink v-if="state.savedTask || state.savedCandidateTaskId" class="fp-next-link"
+          :to="{ name: 'focusbuddy-task', params: { taskId: state.savedCandidateTaskId ?? String(state.savedTask.id) } }">查看已保存任务<WorkspaceIcon name="arrow" /></RouterLink>
       </section>
     </div>
   </div>

@@ -81,7 +81,8 @@ class TaskHistoryPostgresTest {
         events = new TaskEventRepository(jdbc, schema, json);
         CurrentUserProvider identity = () -> users.findById(owner.get()).orElse(null);
         transactions = new DataSourceTransactionManager(dataSource);
-        business = new BusinessDataService(identity, users, tasks, sessions, events, transactions);
+        business = new BusinessDataService(identity, users, tasks, sessions, events, transactions,
+                new AgentTaskConfirmationRepository(jdbc, schema));
         timing = new FocusSessionService(identity, users, tasks, sessions, events, transactions, Clock.systemUTC());
         history = new TaskHistoryService(identity, users, events);
         evidence = new EvidenceValidationService(identity, users, events);

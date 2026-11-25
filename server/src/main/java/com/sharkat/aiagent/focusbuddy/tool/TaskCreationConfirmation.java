@@ -36,7 +36,8 @@ public final class TaskCreationConfirmation {
         return userId == currentUserId && command.fingerprint().equals(candidate.fingerprint());
     }
 
-    CreateTaskCommand command() {
+    public CreateTaskCommand commandFor(long currentUserId) {
+        if (userId != currentUserId) throw new BusinessDataException(BusinessDataException.Reason.FORBIDDEN);
         return command;
     }
 }

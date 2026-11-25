@@ -360,10 +360,10 @@ public final class FocusBuddyAgent {
         if (hooks == null) return Map.of();
         var context = new HashMap<>(hooks.toolContext());
         if (context.get(ConfirmedWriter.CONTEXT_KEY) instanceof ConfirmedWriter writer) {
-            context.put(ConfirmedWriter.CONTEXT_KEY, (ConfirmedWriter) (id, write) -> writer.save(id, () -> {
+            context.put(ConfirmedWriter.CONTEXT_KEY, (ConfirmedWriter) confirmation -> {
                 remaining(start);
-                return write.get();
-            }));
+                return writer.save(confirmation);
+            });
         }
         return context;
     }

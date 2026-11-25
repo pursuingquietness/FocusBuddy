@@ -1458,6 +1458,7 @@ class AuthenticationPostgresTest {
             AuthLimits.class, AuthRepository.class, AppUserRepository.class, LocalIdentityConfiguration.class,
             LocalIdentityController.class, TaskController.class, TaskExceptionHandler.class, TaskEventController.class,
             TaskEventExceptionHandler.class, TaskEventService.class, TaskHistoryService.class, BusinessDataConfiguration.class, TaskRepository.class,
+            AgentTaskConfirmationRepository.class,
             TaskEventRepository.class, FocusSessionRepository.class, WeChatController.class, WeChatTickets.class,
             WeChatRepository.class, UserPreferenceController.class, UserPreferenceExceptionHandler.class,
             UserPreferenceService.class, UserPreferenceRepository.class, ScheduleController.class, ScheduleService.class,

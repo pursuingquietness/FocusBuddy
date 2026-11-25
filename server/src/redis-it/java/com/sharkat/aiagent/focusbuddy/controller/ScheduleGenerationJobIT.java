@@ -103,7 +103,7 @@ class ScheduleGenerationJobIT {
         assertThat(jdbc.queryForObject("select current_database()", String.class)).isEqualTo("focusbuddy_schedule_jobs_it");
         assertThat(jdbc.queryForObject("show server_version_num", Integer.class)).isBetween(160000, 169999);
         var migrations = new PathMatchingResourcePatternResolver().getResources("classpath:db/focusbuddy/V*.sql");
-        assertThat(migrations).hasSize(16);
+        assertThat(migrations).hasSize(17);
         Arrays.sort(migrations, Comparator.comparing(resource -> resource.getFilename()));
         new ResourceDatabasePopulator(migrations).execute(dataSource);
         assertThat(REDIS.isRunning()).isTrue();

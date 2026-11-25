@@ -113,7 +113,8 @@ class TaskSuggestionJobPostgresIT {
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V013__ai_job_token_usage.sql")).execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V014__ai_job_global_rate_limit.sql")).execute(dataSource);
         new ResourceDatabasePopulator(new ClassPathResource("db/focusbuddy/V015__agent_chat_jobs.sql"),
-                new ClassPathResource("db/focusbuddy/V016__agent_candidate_slots.sql")).execute(dataSource);
+                new ClassPathResource("db/focusbuddy/V016__agent_candidate_slots.sql"),
+                new ClassPathResource("db/focusbuddy/V017__agent_task_confirmation_ledger.sql")).execute(dataSource);
         assertThat(jdbc.queryForObject("SELECT display_name FROM focusbuddy.app_user WHERE id = ?", String.class, oldUser))
                 .isEqualTo("Preexisting user");
 
@@ -599,6 +600,13 @@ class TaskSuggestionJobPostgresIT {
             return client.sendAsync(request("POST", path, body, csrf, key), HttpResponse.BodyHandlers.ofString());
         }
 
+        CompletableFuture<HttpResponse<String>> confirmTask(String body, UUID key) {
+            var request = requestBuilder("/tasks", body, csrf, key.toString())
+                    .header("FocusBuddy-Task-Confirmation", "CREATE_MICRO_TASK")
+                    .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+            return client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        }
+
         CompletableFuture<HttpResponse<String>> submitAsync(String description, UUID request) {
             return client.sendAsync(request("POST", PATH, JSON.createObjectNode().put("description", description).toString(),
                     csrf, request.toString()), HttpResponse.BodyHandlers.ofString());
@@ -615,13 +623,17 @@ class TaskSuggestionJobPostgresIT {
         }
 
         private HttpRequest request(String method, String path, String body, String token, String... keys) {
+            return requestBuilder(path, body, token, keys).method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+                    : HttpRequest.BodyPublishers.ofString(body)).build();
+        }
+
+        private HttpRequest.Builder requestBuilder(String path, String body, String token, String... keys) {
             var request = HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofSeconds(35));
             if (cookie != null) request.header("Cookie", cookie);
             if (token != null) request.header("X-CSRF-TOKEN", token);
             if (body != null) request.header("Content-Type", "application/json");
             for (String key : keys) request.header("Idempotency-Key", key);
-            return request.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
-                    : HttpRequest.BodyPublishers.ofString(body)).build();
+            return request;
         }
     }
 }

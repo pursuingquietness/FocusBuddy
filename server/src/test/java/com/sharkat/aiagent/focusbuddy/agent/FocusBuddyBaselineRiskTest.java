@@ -64,7 +64,7 @@ class FocusBuddyBaselineRiskTest {
         when(model.getDefaultOptions()).thenReturn(DashScopeChatOptions.builder().withModel("offline-eval-model")
                 .withInternalToolExecutionEnabled(false).build());
         var tools = new ToolCallback[]{new TaskStatusTool(tasks, sessions, Clock.systemUTC(), json),
-                new CreateMicroTaskTool(tasks, () -> user, json), new UserPreferenceTool(preferences, json),
+                new CreateMicroTaskTool(() -> user, json), new UserPreferenceTool(preferences, json),
                 new RecentTaskRecordsTool(history, json)};
         agent = new FocusBuddyAgent(model, tools, () -> user, json, workers, Duration.ofSeconds(5), 3, 4,
                 new FocusBuddyPromptContext(preferences, history, json, 6, 3, 64),

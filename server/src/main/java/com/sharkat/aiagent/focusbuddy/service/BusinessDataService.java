@@ -1,14 +1,18 @@
 package com.sharkat.aiagent.focusbuddy.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sharkat.aiagent.focusbuddy.dto.*;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
 import com.sharkat.aiagent.focusbuddy.model.*;
 import com.sharkat.aiagent.focusbuddy.repository.*;
+import com.sharkat.aiagent.focusbuddy.tool.CreateMicroTaskTool;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -57,16 +61,19 @@ public final class BusinessDataService {
     private final TaskRepository tasks;
     private final FocusSessionRepository sessions;
     private final TaskEventRepository events;
+    private final AgentTaskConfirmationRepository confirmations;
     private final TransactionTemplate transactions;
+    private static final ObjectMapper CONFIRMATION_JSON = new ObjectMapper();
 
     public BusinessDataService(CurrentUserProvider identity, AppUserRepository users, TaskRepository tasks,
                                FocusSessionRepository sessions, TaskEventRepository events,
-                               PlatformTransactionManager transactionManager) {
+                               PlatformTransactionManager transactionManager, AgentTaskConfirmationRepository confirmations) {
         this.identity = identity;
         this.users = users;
         this.tasks = tasks;
         this.sessions = sessions;
         this.events = events;
+        this.confirmations = confirmations;
         transactions = new TransactionTemplate(transactionManager);
     }
 
@@ -75,23 +82,82 @@ public final class BusinessDataService {
         return transactions.execute(status -> {
             long userId = activeUser(true);
             String fingerprint = command.fingerprint();
+            if (confirmations.reserves(userId, command.requestId())) {
+                throw new ConfirmationFailure(ConfirmationFailure.Reason.CONFLICT);
+            }
             var inserted = tasks.insertIfAbsent(userId, command, fingerprint);
             if (inserted.isEmpty()) {
                 var original = tasks.findByRequestId(userId, command.requestId())
                         .orElseThrow(() -> new BusinessDataException(CONFLICT));
-                if (!fingerprint.equals(original.requestFingerprint())) throw new BusinessDataException(CONFLICT);
-                return new TaskDetails(original, tasks.findSteps(userId, original.id()));
+                return replayManual(userId, original, fingerprint);
             }
-            var task = inserted.get();
-            var steps = new ArrayList<TaskStep>();
-            for (int index = 0; index < command.steps().size(); index++) {
-                steps.add(tasks.insertStep(userId, task.id(), index + 1, command.steps().get(index),
-                        command.stepDeadlines().get(index)));
-            }
-            events.insertTaskCreated(userId, new CreationEventPayload.TaskCreated(1, "TODO", "USER_CONFIRMATION",
-                    task.id(), steps.stream().map(TaskStep::id).toList()));
-            return new TaskDetails(task, steps);
+            return finishTaskCreation(userId, inserted.get(), command);
         });
+    }
+
+    public TaskConfirmationResponse confirmCandidate(CreateTaskCommand command) {
+        return transactions.execute(status -> confirmCandidateLocked(lockConfirmationUser(), command));
+    }
+
+    long lockConfirmationUser() {
+        var current = identity.currentUser();
+        if (current == null || current.status() != UserStatus.ACTIVE) throw new BusinessDataException(FORBIDDEN);
+        confirmations.boundLockWait();
+        return users.findActiveByIdForNoKeyUpdate(current.id()).orElseThrow(() -> new BusinessDataException(FORBIDDEN)).id();
+    }
+
+    TaskConfirmationResponse confirmCandidateLocked(long userId, CreateTaskCommand command) {
+        var key = command.requestId();
+        String fingerprint = command.fingerprint();
+        var prior = confirmations.find(userId, key);
+        if (prior.isPresent()) {
+            var saved = prior.get();
+            if (!fingerprint.equals(saved.fingerprint())) throw new ConfirmationFailure(ConfirmationFailure.Reason.CONFLICT);
+            if (saved.liveTaskId() == null || tasks.findByIdForShare(userId, saved.liveTaskId()).isEmpty()) {
+                throw new ConfirmationFailure(ConfirmationFailure.Reason.INVALIDATED);
+            }
+            try {
+                return new TaskConfirmationResponse(saved.operationId(), CONFIRMATION_JSON.readTree(saved.toolResultJson()));
+            } catch (JsonProcessingException failure) {
+                throw new IllegalStateException("Invalid committed ToolResult", failure);
+            }
+        }
+        var slot = confirmations.lockSource(userId, key)
+                .orElseThrow(() -> new ConfirmationFailure(ConfirmationFailure.Reason.NOT_FOUND));
+        if (!slot.available()) throw new ConfirmationFailure(ConfirmationFailure.Reason.INVALIDATED);
+        var task = tasks.insertIfAbsent(userId, command, fingerprint)
+                .orElseThrow(() -> new ConfirmationFailure(ConfirmationFailure.Reason.CONFLICT));
+        var saved = finishTaskCreation(userId, task, command);
+        var operationInput = CONFIRMATION_JSON.createArrayNode()
+                .add("create_micro_task:v1").add(Long.toString(userId)).add(key.toString()).add(fingerprint);
+        var operationId = HexFormat.of().formatHex(AiJobCoordinator.sha256(operationInput.toString()));
+        var toolResult = CONFIRMATION_JSON.createObjectNode().put("toolName", "create_micro_task");
+        toolResult.set("result", CONFIRMATION_JSON.valueToTree(CreateMicroTaskTool.Result.saved(saved)));
+        confirmations.insert(userId, key, slot, fingerprint, operationId, task.id(), toolResult.toString());
+        return new TaskConfirmationResponse(operationId, toolResult);
+    }
+
+    private TaskDetails replayManual(long userId, Task original, String fingerprint) {
+        if (!fingerprint.equals(original.requestFingerprint())) throw new BusinessDataException(CONFLICT);
+        return new TaskDetails(original, tasks.findSteps(userId, original.id()));
+    }
+
+    private TaskDetails finishTaskCreation(long userId, Task task, CreateTaskCommand command) {
+        var steps = new ArrayList<TaskStep>();
+        for (int index = 0; index < command.steps().size(); index++) {
+            steps.add(tasks.insertStep(userId, task.id(), index + 1, command.steps().get(index),
+                    command.stepDeadlines().get(index)));
+        }
+        events.insertTaskCreated(userId, new CreationEventPayload.TaskCreated(1, "TODO", "USER_CONFIRMATION",
+                task.id(), steps.stream().map(TaskStep::id).toList()));
+        return new TaskDetails(task, steps);
+    }
+
+    public static final class ConfirmationFailure extends RuntimeException {
+        public enum Reason { CONFLICT, NOT_FOUND, INVALIDATED }
+        private final Reason reason;
+        ConfirmationFailure(Reason reason) { this.reason = reason; }
+        public Reason reason() { return reason; }
     }
 
     public FocusSession createSession(CreateSessionCommand command) {

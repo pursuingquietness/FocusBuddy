@@ -114,11 +114,17 @@ Agent 同步与流式、微任务拆分、普通日程和 AI 反馈补排的每�
 
 Agent 和微任务拆分的超限返回 `429 GLOBAL_RATE_LIMITED`，限流器不可用或发送许可过期返回 `503 GLOBAL_LIMITER_UNAVAILABLE` 或 `503 GLOBAL_PERMIT_EXPIRED`。流式 Agent 在 `app_error` 中返回错误码。微任务作业记录 `FAILED` 与未发送观测。日程作业经业务复验后可保存 `RULES` 草稿，并记录 `fallbackReason` 和 `NOT_SENT`。全局拒发保留已受理作业占用的用户层额度。公网付费升级仍处于关闭状态。
 
-真实 PostgreSQL、Redis 和 Toxiproxy 专项复用上面的 Docker 上下文与 Maven profile。完整白名单使用 `"-Dtest=FocusBuddyChatCandidateIT,FocusBuddyChatJobIT,GlobalModelRateLimitIT,TokenUsagePostgresIT,UserJobRateLimitIT,ScheduleGenerationJobIT,TaskSuggestionJobCoordinationIT,TaskSuggestionJobPostgresIT,RedisInfrastructureIT"`，保留 Windows 的 `"-Dapi.version=1.44"`。使用回环 HTTP 模型替身，并逐类检查本轮 Surefire XML。
+真实 PostgreSQL、Redis 和 Toxiproxy 专项复用上面的 Docker 上下文与 Maven profile。在 `server/` 使用 `.\mvnw.cmd -B -s .mvn/settings.xml` 和 `-Pfocusbuddy-redis-it`，完整白名单为 `"-Dtest=AgentTaskConfirmationIT,FocusBuddyChatCandidateIT,FocusBuddyChatJobIT,GlobalModelRateLimitIT,TokenUsagePostgresIT,UserJobRateLimitIT,ScheduleGenerationJobIT,TaskSuggestionJobCoordinationIT,TaskSuggestionJobPostgresIT,RedisInfrastructureIT"`。Windows 保留 `"-Dapi.version=1.44"`。使用回环 HTTP 模型替身和唯一 Surefire 报告后缀，逐类确认本轮用例数大于零且失败、错误、跳过均为零。
 
 ### Agent 候选持久身份（R4-A）
 
-在启用本机 Agent 作业测试前按顺序应用业务迁移至 V016。候选槽与作业成功结果同事务提交，且按现有 `PendingAction.requestId` 返回候选 UUID。V016 之前带临时候选 UUID 的作业保留历史记录，重放时返回 `CHAT_RESULT_UNAVAILABLE`。已过期作业的 POST 重放返回 `410 CHAT_RESULT_EXPIRED`，GET 查询返回 `resultAvailability=EXPIRED`。清理作业结果时同步清除候选快照，保留槽位和调用映射。正式任务保存继续走现有接口，前端在编辑区保留候选 UUID。
+V016 将候选槽与作业成功结果同事务提交，且按现有 `PendingAction.requestId` 返回候选 UUID。V016 之前带临时候选 UUID 的作业保留历史记录，重放时返回 `CHAT_RESULT_UNAVAILABLE`。已过期作业的 POST 重放返回 `410 CHAT_RESULT_EXPIRED`，GET 查询返回 `resultAvailability=EXPIRED`。清理作业结果时同步清除候选快照，保留槽位和调用映射。
+
+### Agent 候选确认和结果恢复（R4-B）
+
+本机隔离 Agent 作业验证先按顺序应用 V001–V017。确认候选时调用 `POST /api/focusbuddy/tasks`，使用 `FocusBuddy-Task-Confirmation: CREATE_MICRO_TASK` 和槽位 UUID 作为 `Idempotency-Key`，请求体是用户编辑后的最终任务。成功返回 `operationId` 和持久化的 `toolResult`。断线后重发相同请求。摘要冲突返回 `409 CONFIRMATION_CONFLICT`，候选过期或原任务删除返回 `410 CONFIRMATION_INVALIDATED`，未找到自己可确认的槽返回 `404 CONFIRMATION_NOT_FOUND`。普通手工保存继续用原请求键规则和任务响应。
+
+验收使用 `AgentTaskConfirmationIT`，覆盖真实任务写入、删除后结果失效、HTTP 响应丢失和聊天部分成功恢复。确认事务只使用 PostgreSQL。部署初始化范围、默认关闭的 Agent 作业开关与 PostgreSQL 登录会话保持现状。
 
 在根目录运行 [JAR 私密资源检查](../../scripts/CheckReleaseJar.java) 时，传入 server/target/ 下的 JAR 路径。后端镜像从仓库根目录构建，以便包含项目级 JAR 检查脚本。
 
@@ -127,7 +133,7 @@ Agent 和微任务拆分的超限返回 `429 GLOBAL_RATE_LIMITED`，限流器不
 
 ### 隔离 Agent 聊天作业
 
-默认关闭 `focusbuddy.ai.agent-jobs.enabled` 和 `VITE_FOCUSBUDDY_AGENT_JOBS_ENABLED`。隔离验证沿用上面的 `local` 配置、回环假 Qwen、JDBC 会话和 CSRF，先为隔离库应用 V001–V015，再分别启用两个开关。测试套件使用动态端口的专用数据库和 Redis。现有 Compose 初始化范围保持 V008，`paid_ai_upgrade_ready=false`。
+默认关闭 `focusbuddy.ai.agent-jobs.enabled` 和 `VITE_FOCUSBUDDY_AGENT_JOBS_ENABLED`。隔离验证沿用上面的 `local` 配置、回环假 Qwen、JDBC 会话和 CSRF，先为隔离库应用 V001–V017，再分别启用两个开关。测试套件使用动态端口的专用数据库和 Redis。现有 Compose 初始化范围保持 V008，`paid_ai_upgrade_ready=false`。
 
 启用后，同步与 SSE 的 POST 共用 `Idempotency-Key` UUID。连接中断后可通过 `GET /api/focusbuddy/chat/jobs/{requestId}` 查询。相同请求键的跨通道复用沿用已保存结果，同键改参数返回 409。一个成功受理的作业占一次用户额度，每次模型发送分别占一次全局额度。
 

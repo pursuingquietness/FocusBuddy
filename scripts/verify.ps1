@@ -239,13 +239,15 @@ try {
         $result.steps += 'Frontend Vite build passed'
     } else {
         if (-not $MavenCommand) {
-            $installed = Get-Command 'mvn.cmd' -ErrorAction SilentlyContinue
-            $MavenCommand = if ($installed) { $installed.Source } else { Join-Path $serverRoot 'mvnw.cmd' }
+            $MavenCommand = Join-Path $serverRoot 'mvnw.cmd'
         }
         $MavenCommand = Resolve-Tool $MavenCommand
         if (-not $MavenRepository) { $MavenRepository = Join-Path $projectRoot 'tmp/build-check/repository' }
         $arguments = @('--batch-mode', '--no-transfer-progress', "-Dmaven.repo.local=$MavenRepository",
             ('-Dtest=' + ($groups[$Mode] -join ',')), "-Dsurefire.reportNameSuffix=$runId", 'test')
+        if ((Split-Path -Leaf $MavenCommand) -eq 'mvnw.cmd') {
+            $arguments = @('-s', '.mvn/settings.xml', '-Dapi.version=1.44') + $arguments
+        }
         if ($Offline) { $arguments = @('--offline') + $arguments }
         $exitCode = 1
         Set-Location $serverRoot

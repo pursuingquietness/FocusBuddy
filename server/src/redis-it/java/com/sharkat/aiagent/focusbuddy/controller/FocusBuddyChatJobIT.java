@@ -106,7 +106,7 @@ class FocusBuddyChatJobIT {
         assertThat(jdbc.queryForObject("show server_version_num", Integer.class)).isBetween(160000, 169999);
         var ddl = new PathMatchingResourcePatternResolver().getResources("classpath:db/focusbuddy/V*.sql");
         Arrays.sort(ddl, Comparator.comparing(Resource::getFilename));
-        assertThat(ddl).hasSize(16);
+        assertThat(ddl).hasSize(17);
         new ResourceDatabasePopulator(Arrays.copyOf(ddl, 14)).execute(source);
         long legacy = jdbc.queryForObject("INSERT INTO focusbuddy.app_user(display_name) VALUES ('Legacy') RETURNING id", Long.class);
         UUID legacyJob = UUID.randomUUID();
@@ -118,7 +118,7 @@ class FocusBuddyChatJobIT {
                 INSERT INTO focusbuddy.ai_job_user_admission(job_id,user_id,operation,claim_owner,status,expires_at)
                 VALUES (?,?,'TASK_SUGGESTION',?,'CLAIMED',clock_timestamp() + interval '1 minute')
                 """, legacyJob, legacy, UUID.randomUUID());
-        new ResourceDatabasePopulator(ddl[14], ddl[15]).execute(source);
+        new ResourceDatabasePopulator(ddl[14], ddl[15], ddl[16]).execute(source);
         assertThat(jdbc.queryForObject("SELECT status FROM focusbuddy.ai_job_user_admission WHERE job_id = ?", String.class, legacyJob))
                 .isEqualTo("CLAIMED");
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(redis("PING")).isEqualTo("PONG"));
@@ -319,7 +319,7 @@ class FocusBuddyChatJobIT {
             else finalReply(exchange, FINAL);
         });
         ok(post(browser, CHAT, INPUT, UUID.randomUUID()));
-        UUID confirmation = confirmTask(null, null);
+        UUID confirmation = confirmTask(browser, null, null);
         SCRIPT.set((exchange, round) -> {
             if (round == 4) tool(exchange, "create_micro_task", TASK, round);
             else exchange.getRequestBody().readAllBytes(); // Close without a response.
@@ -480,8 +480,28 @@ class FocusBuddyChatJobIT {
     }
 
     private static UUID confirmTask(Hook before, Hook after) throws Exception {
+        return confirmTask(ownerA, before, after);
+    }
+
+    private static UUID confirmTask(Browser owner, Hook before, Hook after) throws Exception {
         UUID confirmation = UUID.randomUUID();
         var command = TaskCreateRequest.from(JSON.readTree(TASK)).command(confirmation);
+        // These R3-B2 cases measure exact quota counts of the executing job. Seed its separate source slot.
+        UUID sourceJob = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO focusbuddy.ai_job(id,user_id,operation,status,input_digest,user_admission_required,
+                    user_admission_approved_at,agent_conversation_id,generation,send_intent_generation,send_intent_at,
+                    finished_at,result,result_expires_at)
+                VALUES (?,?,'AGENT_CHAT','SUCCEEDED',?,TRUE,clock_timestamp(),?,1,1,clock_timestamp(),
+                    clock_timestamp(),'{}',clock_timestamp()+interval '1 day')
+                """, sourceJob, owner.userId(), new byte[32], UUID.randomUUID());
+        jdbc.update("""
+                INSERT INTO focusbuddy.agent_candidate_slot(user_id,job_id,slot_no,source_generation,
+                    source_batch_id,source_call_index,confirmation_key,candidate_snapshot)
+                VALUES (?,?,1,1,?,1,?,CAST(? AS jsonb))
+                """, owner.userId(), sourceJob, UUID.randomUUID(), confirmation,
+                JSON.createObjectNode().put("title", command.title()).put("category", command.category())
+                        .set("steps", JSON.valueToTree(command.steps())).toString());
         var agent = appA.getBean(FocusBuddyAgent.class);
         doAnswer(invocation -> {
             FocusBuddyChatRequest input = invocation.getArgument(0);
@@ -491,9 +511,9 @@ class FocusBuddyChatJobIT {
             context.put(TaskCreationConfirmation.CONTEXT_KEY,
                     TaskCreationConfirmation.afterExplicitUserConfirmation(appA.getBean(CurrentUserProvider.class), command));
             var writer = (CreateMicroTaskTool.ConfirmedWriter) context.get(CreateMicroTaskTool.ConfirmedWriter.CONTEXT_KEY);
-            context.put(CreateMicroTaskTool.ConfirmedWriter.CONTEXT_KEY, (CreateMicroTaskTool.ConfirmedWriter) (id, save) -> {
+            context.put(CreateMicroTaskTool.ConfirmedWriter.CONTEXT_KEY, (CreateMicroTaskTool.ConfirmedWriter) proof -> {
                 runHook(before);
-                var saved = writer.save(id, save);
+                var saved = writer.save(proof);
                 runHook(after);
                 return saved;
             });

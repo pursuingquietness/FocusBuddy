@@ -123,7 +123,7 @@ class FocusBuddyChatCandidateIT {
         assertThat(jdbc.queryForObject("show server_version_num", Integer.class)).isBetween(160000, 169999);
         var migrations = new PathMatchingResourcePatternResolver().getResources("classpath:db/focusbuddy/V*.sql");
         Arrays.sort(migrations, Comparator.comparing(Resource::getFilename));
-        assertThat(migrations).hasSize(16);
+        assertThat(migrations).hasSize(17);
         assertThat(migrations[15].getFilename()).isEqualTo("V016__agent_candidate_slots.sql");
         new ResourceDatabasePopulator(Arrays.copyOf(migrations, 15)).execute(direct);
 
@@ -142,8 +142,14 @@ class FocusBuddyChatCandidateIT {
         Browser.register(app, "r4a_other");
         owner = Browser.signIn(app, OWNER);
         other = Browser.signIn(app, "r4a_other");
+        // Before V016 exists, the upgraded binary must still support manual save and replay.
+        UUID manualKey = UUID.randomUUID();
+        var manual = json(owner.write("POST", "/tasks", CANDIDATE, manualKey.toString()), 200);
+        assertThat(json(owner.write("POST", "/tasks", CANDIDATE, manualKey.toString()), 200)).isEqualTo(manual);
+        assertThat(jdbc.update("DELETE FROM focusbuddy.task WHERE user_id = ? AND client_request_id = ?",
+                owner.userId(), manualKey)).isEqualTo(1);
         seedV015Candidate();
-        new ResourceDatabasePopulator(migrations[15]).execute(direct);
+        new ResourceDatabasePopulator(migrations[15], migrations[16]).execute(direct);
     }
 
     @BeforeEach

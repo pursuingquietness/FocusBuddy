@@ -31,6 +31,8 @@ import java.util.regex.Pattern;
 @Profile("focusbuddy | (focusbuddy-dev & !prod)")
 @RequestMapping(value = "/focusbuddy/tasks", produces = MediaType.APPLICATION_JSON_VALUE)
 public class TaskController {
+    static final String CONFIRMATION_HEADER = "FocusBuddy-Task-Confirmation";
+    static final String CREATE_MICRO_TASK = "CREATE_MICRO_TASK";
     private static final int MAX_BODY_BYTES = 16 * 1024;
     private static final Pattern UUID_KEY = Pattern.compile("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
     private final BusinessDataService service;
@@ -44,13 +46,18 @@ public class TaskController {
     }
 
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<TaskResponse> create(@RequestHeader(value = "Idempotency-Key", required = false) String key,
-                                                HttpServletRequest request) throws IOException {
+    public ResponseEntity<?> create(@RequestHeader(value = "Idempotency-Key", required = false) String key,
+                                    @RequestHeader(value = CONFIRMATION_HEADER, required = false) String confirmation,
+                                    HttpServletRequest request) throws IOException {
         LocalRequestGuard.requireLocalHostAndOrigin(request);
         if (key == null || !UUID_KEY.matcher(key).matches()) throw new IllegalArgumentException("Invalid request key");
         byte[] body = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
         if (body.length > MAX_BODY_BYTES) throw new IllegalArgumentException("Task request is too large");
         var command = TaskCreateRequest.from(json.readTree(body)).command(UUID.fromString(key));
+        if (confirmation != null) {
+            if (!CREATE_MICRO_TASK.equals(confirmation)) throw new IllegalArgumentException("Invalid confirmation type");
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.confirmCandidate(command));
+        }
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(TaskResponse.from(service.createTask(command)));
     }
 

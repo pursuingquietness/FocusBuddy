@@ -70,7 +70,7 @@ class FocusBuddyChatControllerTest {
 
     private ToolCallback[] tools() {
         return new ToolCallback[]{new TaskStatusTool(tasks, sessions, Clock.systemUTC(), json),
-                new CreateMicroTaskTool(tasks, identity, json),
+                new CreateMicroTaskTool(identity, json),
                 new UserPreferenceTool(mock(UserPreferenceService.class), json),
                 new RecentTaskRecordsTool(mock(TaskHistoryService.class), json)};
     }

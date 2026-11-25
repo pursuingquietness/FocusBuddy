@@ -59,7 +59,7 @@ class BusinessDataPostgresTest {
 
     private BusinessDataService service(TaskRepository taskRepository, TaskEventRepository eventRepository) {
         return new BusinessDataService(() -> users.findById(identity.get() == null ? userA : identity.get()).orElseThrow(),
-                users, taskRepository, sessions, eventRepository, new DataSourceTransactionManager(dataSource));
+                users, taskRepository, sessions, eventRepository, new DataSourceTransactionManager(dataSource), new AgentTaskConfirmationRepository(jdbc, schema));
     }
 
     private CreateTaskCommand command(UUID key) {
@@ -438,12 +438,12 @@ class BusinessDataPostgresTest {
     @Test
     void staleOrMissingTrustedIdentityIsRecheckedAgainstTheDatabase() {
         var stale = new BusinessDataService(() -> new AppUser(userA, "Stale", UserStatus.ACTIVE),
-                users, tasks, sessions, events, new DataSourceTransactionManager(dataSource));
+                users, tasks, sessions, events, new DataSourceTransactionManager(dataSource), new AgentTaskConfirmationRepository(jdbc, schema));
         jdbc.update("UPDATE " + schema + ".app_user SET status='DISABLED' WHERE id=?", userA);
         assertReason(() -> stale.createTask(command(UUID.randomUUID())), BusinessDataException.Reason.FORBIDDEN);
         assertReason(() -> stale.getTask(Long.MAX_VALUE), BusinessDataException.Reason.FORBIDDEN);
         var missing = new BusinessDataService(() -> new AppUser(Long.MAX_VALUE, "Missing", UserStatus.ACTIVE),
-                users, tasks, sessions, events, new DataSourceTransactionManager(dataSource));
+                users, tasks, sessions, events, new DataSourceTransactionManager(dataSource), new AgentTaskConfirmationRepository(jdbc, schema));
         assertReason(() -> missing.createTask(command(UUID.randomUUID())), BusinessDataException.Reason.FORBIDDEN);
         assertThat(count("task", userA)).isZero();
     }

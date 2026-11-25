@@ -165,6 +165,20 @@ class LocalCorsTest extends ReleaseSecurityHttpTest {
     @MockitoBean AuthLimits limits;
 
     @Test
+    void localTaskPreflightAllowsTheConfirmationAndIdempotencyHeaders() throws Exception {
+        String origin = "http://127.0.0.1:3000";
+        var response = send(request("/focusbuddy/tasks").header("Origin", origin)
+                .header("Access-Control-Request-Method", "POST")
+                .header("Access-Control-Request-Headers", "Content-Type, X-CSRF-TOKEN, Idempotency-Key, FocusBuddy-Task-Confirmation")
+                .method("OPTIONS", HttpRequest.BodyPublishers.noBody()));
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.headers().firstValue("Access-Control-Allow-Headers"))
+                .hasValueSatisfying(headers -> assertThat(headers).containsIgnoringCase("FocusBuddy-Task-Confirmation")
+                        .containsIgnoringCase("Idempotency-Key"));
+        assertThat(response.headers().firstValue("Access-Control-Allow-Origin")).contains(origin);
+    }
+
+    @Test
     void localChatPreflightAllowsItsIdempotencyHeader() throws Exception {
         String origin = "http://127.0.0.1:3000";
         var response = send(request("/focusbuddy/chat/stream").header("Origin", origin)

@@ -22,7 +22,7 @@ public class FocusBuddyToolConfiguration {
                                   CurrentUserProvider identity, ObjectMapper mapper, UserPreferenceService preferences,
                                   TaskHistoryService history) {
         // Keep callbacks inside the named array: individual callback beans can enter legacy array injection.
-        return new ToolCallback[]{new TaskStatusTool(tasks, sessions, clock, mapper), new CreateMicroTaskTool(tasks, identity, mapper),
+        return new ToolCallback[]{new TaskStatusTool(tasks, sessions, clock, mapper), new CreateMicroTaskTool(identity, mapper),
                 new UserPreferenceTool(preferences, mapper), new RecentTaskRecordsTool(history, mapper)};
     }
 }

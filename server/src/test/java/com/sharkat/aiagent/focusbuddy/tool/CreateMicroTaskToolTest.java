@@ -53,11 +53,14 @@ class CreateMicroTaskToolTest {
     private final TaskRepository tasks = mock(TaskRepository.class);
     private final FocusSessionRepository sessions = mock(FocusSessionRepository.class);
     private final TaskEventRepository events = mock(TaskEventRepository.class);
+    private final AgentTaskConfirmationRepository confirmations = mock(AgentTaskConfirmationRepository.class);
     private final PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
 
     private ApplicationContextRunner enabled() {
         when(identity.currentUser()).thenReturn(new AppUser(7, "private user", UserStatus.ACTIVE));
-        when(users.findActiveByIdForShare(7)).thenReturn(Optional.of(new AppUser(7, "private user", UserStatus.ACTIVE)));
+        when(users.findActiveByIdForNoKeyUpdate(7)).thenReturn(Optional.of(new AppUser(7, "private user", UserStatus.ACTIVE)));
+        when(confirmations.lockSource(eq(7L), any())).thenReturn(Optional.of(
+                new AgentTaskConfirmationRepository.Slot(UUID.randomUUID(), 1, 1, true)));
         when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
         return new ApplicationContextRunner()
                 .withInitializer(ctx -> new ClassPathBeanDefinitionScanner((BeanDefinitionRegistry) ctx)
@@ -70,7 +73,7 @@ class CreateMicroTaskToolTest {
                 .withBean(Clock.class, Clock::systemUTC)
                 .withBean(FocusSessionService.class, () -> mock(FocusSessionService.class))
                 .withBean(BusinessDataService.class, () -> new BusinessDataService(identity, users, tasks,
-                        sessions, events, transactions));
+                        sessions, events, transactions, confirmations));
     }
 
     private ToolCallback callback(org.springframework.context.ApplicationContext context) {
@@ -100,6 +103,14 @@ class CreateMicroTaskToolTest {
 
     private ToolContext context(Object proof) {
         return new ToolContext(Map.of(CONTEXT_KEY, proof));
+    }
+
+    private ToolContext trustedContext(org.springframework.context.ApplicationContext context, CreateTaskCommand command) {
+        return new ToolContext(Map.of(CONTEXT_KEY, confirmed(command),
+                CreateMicroTaskTool.ConfirmedWriter.CONTEXT_KEY, (CreateMicroTaskTool.ConfirmedWriter) proof -> {
+                    var outcome = context.getBean(BusinessDataService.class).confirmCandidate(proof.commandFor(7));
+                    return json.convertValue(outcome.toolResult().path("result"), CreateMicroTaskTool.Result.class);
+                }));
     }
 
     private Task original(CreateTaskCommand command) {
@@ -200,7 +211,7 @@ class CreateMicroTaskToolTest {
         successfulInsert();
         enabled().run(ctx -> {
             var tool = callback(ctx);
-            var result = read(tool.call(INPUT, context(confirmed(command()))));
+            var result = read(tool.call(INPUT, trustedContext(ctx, command())));
             assertThat(result.path("code").asText()).isEqualTo("SAVED");
             assertThat(result.path("pendingAction").isNull()).isTrue();
             assertThat(result.path("task").path("id").asLong()).isEqualTo(41);
@@ -211,6 +222,13 @@ class CreateMicroTaskToolTest {
         verify(tasks).insertIfAbsent(7, command(), command().fingerprint());
         verify(events).insertTaskCreated(eq(7L), eq(new CreationEventPayload.TaskCreated(1, "TODO", "USER_CONFIRMATION", 41, List.of(11L, 12L))));
         verifyNoInteractions(sessions);
+    }
+
+    @Test
+    void proofWithoutTheExecutionWriterCannotSave() {
+        enabled().run(ctx -> assertThat(read(callback(ctx).call(INPUT, context(confirmed(command())))).path("code").asText())
+                .isEqualTo("FORBIDDEN"));
+        verifyNoInteractions(users, tasks, sessions, events, transactions);
     }
 
     @ParameterizedTest
@@ -242,20 +260,22 @@ class CreateMicroTaskToolTest {
     @Test
     void retryReusesTheConfirmedKeyAndDoesNotCreateAnotherEvent() {
         successfulInsert();
-        when(tasks.insertIfAbsent(7, command(), command().fingerprint()))
-                .thenReturn(Optional.of(original(command())), Optional.empty());
-        when(tasks.findByRequestId(7, KEY)).thenReturn(Optional.of(original(command())));
-        when(tasks.findSteps(7, 41)).thenReturn(List.of(
-                new TaskStep(11, 41, 7, 1, "Read notes", StepStatus.TODO, null, TIME, TIME),
-                new TaskStep(12, 41, 7, 2, "Write slides", StepStatus.TODO, null, TIME, TIME)));
+        var ledger = new java.util.concurrent.atomic.AtomicReference<AgentTaskConfirmationRepository.Committed>();
+        when(confirmations.find(7, KEY)).thenAnswer(call -> Optional.ofNullable(ledger.get()));
+        doAnswer(call -> {
+            ledger.set(new AgentTaskConfirmationRepository.Committed(KEY, call.getArgument(3), call.getArgument(4),
+                    41, 41L, call.getArgument(6)));
+            return null;
+        }).when(confirmations).insert(eq(7L), eq(KEY), any(), anyString(), anyString(), eq(41L), anyString());
+        when(tasks.findByIdForShare(7, 41)).thenReturn(Optional.of(original(command())));
         enabled().run(ctx -> {
             var tool = callback(ctx);
-            var proof = context(confirmed(command()));
+            var proof = trustedContext(ctx, command());
             var first = read(tool.call(INPUT, proof));
             assertThat(first.path("code").asText()).isEqualTo("SAVED");
             assertThat(read(tool.call(INPUT, proof))).isEqualTo(first);
         });
-        verify(tasks, times(2)).insertIfAbsent(7, command(), command().fingerprint());
+        verify(tasks).insertIfAbsent(7, command(), command().fingerprint());
         verify(events, times(1)).insertTaskCreated(eq(7L), any());
         verify(tasks, times(2)).insertStep(eq(7L), eq(41L), anyInt(), anyString(), isNull());
         verifyNoInteractions(sessions);
@@ -264,12 +284,12 @@ class CreateMicroTaskToolTest {
     @Test
     void sameKeyWithDifferentConfirmedContentStillUsesTheServiceConflictRule() {
         var changed = new CreateTaskCommand(KEY, "Other", null, command().steps());
-        when(tasks.insertIfAbsent(7, changed, changed.fingerprint())).thenReturn(Optional.empty());
-        when(tasks.findByRequestId(7, KEY)).thenReturn(Optional.of(original(command())));
+        when(confirmations.find(7, KEY)).thenReturn(Optional.of(
+                new AgentTaskConfirmationRepository.Committed(KEY, command().fingerprint(), "original", 41, null, null)));
         enabled().run(ctx -> {
             var tool = callback(ctx);
             var result = read(tool.call("{\"title\":\"Other\",\"steps\":[\"Read notes\",\"Write slides\"]}",
-                    context(confirmed(changed))));
+                    trustedContext(ctx, changed)));
             assertThat(result.path("code").asText()).isEqualTo("CONFLICT");
             assertThat(result.path("task").isNull()).isTrue();
         });
@@ -279,10 +299,10 @@ class CreateMicroTaskToolTest {
     @Test
     void disablingTheStoredUserAfterConfirmationStillPreventsCreation() {
         var runner = enabled();
-        when(users.findActiveByIdForShare(7)).thenReturn(Optional.empty());
+        when(users.findActiveByIdForNoKeyUpdate(7)).thenReturn(Optional.empty());
         runner.run(ctx -> {
             var tool = callback(ctx);
-            var result = read(tool.call(INPUT, context(confirmed(command()))));
+            var result = read(tool.call(INPUT, trustedContext(ctx, command())));
             assertThat(result.path("code").asText()).isEqualTo("FORBIDDEN");
         });
         verifyNoInteractions(tasks, events, sessions);
@@ -301,7 +321,7 @@ class CreateMicroTaskToolTest {
         when(tasks.insertIfAbsent(eq(7L), any(), anyString())).thenThrow(new DataAccessResourceFailureException("private SQL password=secret"));
         enabled().run(ctx -> {
             var tool = callback(ctx);
-            var output = tool.call(INPUT, context(confirmed(command())));
+            var output = tool.call(INPUT, trustedContext(ctx, command()));
             var result = read(output);
             assertThat(result.path("code").asText()).isEqualTo("UNAVAILABLE");
             assertThat(result.path("task").isNull()).isTrue();
@@ -325,7 +345,7 @@ class CreateMicroTaskToolTest {
             var pendingData = ((ToolResponseMessage) pending.conversationHistory().getLast()).getResponses().getFirst().responseData();
             assertThat(read(pendingData).path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
             verifyNoInteractions(users, tasks, sessions, events, transactions);
-            options.setToolContext(Map.of(CONTEXT_KEY, confirmed(command())));
+            options.setToolContext(trustedContext(ctx, command()).getContext());
             var saved = manager.executeToolCalls(new Prompt("Save the confirmed task", options), request);
             assertThat(saved.returnDirect()).isFalse();
             var savedData = ((ToolResponseMessage) saved.conversationHistory().getLast()).getResponses().getFirst().responseData();

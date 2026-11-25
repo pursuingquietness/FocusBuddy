@@ -5,6 +5,7 @@ import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeConnectionPropertie
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
+import com.sharkat.aiagent.focusbuddy.repository.AgentTaskConfirmationRepository;
 import com.sharkat.aiagent.focusbuddy.repository.AiJobRepository;
 import com.sharkat.aiagent.focusbuddy.repository.AppUserRepository;
 import com.sharkat.aiagent.focusbuddy.repository.FocusSessionRepository;
@@ -25,7 +26,8 @@ public class FocusBuddyChatJobConfiguration {
     FocusBuddyChatJobService focusBuddyChatJobService(FocusBuddyAgent agent, CurrentUserProvider identity,
             AppUserRepository users, AiJobRepository jobs, AiJobCoordinator coordinator, AiJobUsageService usage,
             EvidenceValidationService evidence, TaskRepository tasks, FocusSessionRepository sessions,
-            UserPreferenceService preferences, ObjectMapper json, PlatformTransactionManager transactions,
+            UserPreferenceService preferences, BusinessDataService business, AgentTaskConfirmationRepository confirmations,
+            ObjectMapper json, PlatformTransactionManager transactions,
             DashScopeConnectionProperties connection, DashScopeChatProperties chat,
             @Value("${server.address:}") String serverAddress,
             @Value("${server.forward-headers-strategy:none}") String forwardedHeaders) {
@@ -36,6 +38,6 @@ public class FocusBuddyChatJobConfiguration {
             throw new IllegalArgumentException("Agent jobs require a local Qwen fixture");
         }
         return new FocusBuddyChatJobService(agent, identity, users, jobs, coordinator, usage, evidence, tasks,
-                sessions, preferences, json, AiJobConfiguration.transactions(transactions));
+                sessions, preferences, business, confirmations, json, AiJobConfiguration.transactions(transactions));
     }
 }

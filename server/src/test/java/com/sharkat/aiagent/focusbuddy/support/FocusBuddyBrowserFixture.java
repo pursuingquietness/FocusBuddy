@@ -113,6 +113,7 @@ public class FocusBuddyBrowserFixture {
         @Bean ObjectMapper objectMapper() { return JSON; }
         @Bean AppUserRepository users() { return new AppUserRepository(jdbc, SCHEMA); }
         @Bean TaskRepository tasks() { return new TaskRepository(jdbc, SCHEMA); }
+        @Bean AgentTaskConfirmationRepository confirmations() { return new AgentTaskConfirmationRepository(jdbc, SCHEMA); }
         @Bean FocusSessionRepository sessions() { return new FocusSessionRepository(jdbc, SCHEMA); }
         @Bean TaskEventRepository events() { return new TaskEventRepository(jdbc, SCHEMA, JSON); }
         @Bean UserPreferenceRepository preferences() { return new UserPreferenceRepository(jdbc, SCHEMA); }

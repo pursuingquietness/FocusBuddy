@@ -95,6 +95,7 @@ class Phase2MemoryAcceptancePostgresTest {
                 .withBean(CurrentUserProvider.class, () -> () -> users.findById(owner.get()).orElse(null))
                 .withBean(AppUserRepository.class, () -> users)
                 .withBean(TaskRepository.class, () -> new TaskRepository(jdbc, schema))
+                .withBean(AgentTaskConfirmationRepository.class, () -> new AgentTaskConfirmationRepository(jdbc, schema))
                 .withBean(FocusSessionRepository.class, () -> new FocusSessionRepository(jdbc, schema))
                 .withBean(TaskEventRepository.class, () -> new TaskEventRepository(jdbc, schema, json))
                 .withBean(UserPreferenceRepository.class, () -> new UserPreferenceRepository(jdbc, schema))

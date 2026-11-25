@@ -72,7 +72,7 @@ class TaskStatusToolTest {
                 .withBean(TaskHistoryService.class, () -> mock(TaskHistoryService.class))
                 .withBean(UserPreferenceService.class, () -> mock(UserPreferenceService.class))
                 .withBean(BusinessDataService.class, () -> new BusinessDataService(identity, users, tasks,
-                        sessions, events, transactions))
+                        sessions, events, transactions, mock(AgentTaskConfirmationRepository.class)))
                 .withBean(FocusSessionService.class, () -> new FocusSessionService(identity, users, tasks,
                         sessions, events, transactions, clock))
                 .withBean(Clock.class, () -> clock);

@@ -1,6 +1,8 @@
 package com.sharkat.aiagent.focusbuddy.controller;
 
 import com.sharkat.aiagent.focusbuddy.service.BusinessDataException;
+import com.sharkat.aiagent.focusbuddy.service.BusinessDataService.ConfirmationFailure;
+import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.TypeMismatchException;
@@ -14,7 +16,7 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.server.ResponseStatusException;
-import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionException;
 
 import java.io.IOException;
 import java.sql.SQLException;
@@ -45,12 +47,23 @@ public class TaskExceptionHandler {
         return error(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "暂时无法处理请求。");
     }
 
-    @ExceptionHandler({DataAccessException.class, CannotCreateTransactionException.class})
-    public ResponseEntity<ApiError> storageFailure(NestedRuntimeException failure) {
+    @ExceptionHandler(ConfirmationFailure.class)
+    public ResponseEntity<ApiError> confirmationFailure(ConfirmationFailure failure) {
+        return switch (failure.reason()) {
+            case CONFLICT -> error(HttpStatus.CONFLICT, "CONFIRMATION_CONFLICT", "此确认编号已被占用，请核对原候选。");
+            case NOT_FOUND -> error(HttpStatus.NOT_FOUND, "CONFIRMATION_NOT_FOUND", "未找到可确认的候选。");
+            case INVALIDATED -> error(HttpStatus.GONE, "CONFIRMATION_INVALIDATED", "候选已过期或原任务已不可访问。");
+        };
+    }
+
+    @ExceptionHandler({DataAccessException.class, TransactionException.class})
+    public ResponseEntity<ApiError> storageFailure(NestedRuntimeException failure, HttpServletRequest request) {
         Throwable cause = failure.getMostSpecificCause();
         LOG.warn("Task storage failure: type={}, sqlState={}", failure.getClass().getSimpleName(),
                 cause instanceof SQLException sql ? sql.getSQLState() : "unavailable");
-        return error(HttpStatus.SERVICE_UNAVAILABLE, "STORAGE_UNAVAILABLE", "存储服务暂时不可用，请稍后重试。");
+        String code = TaskController.CREATE_MICRO_TASK.equals(request.getHeader(TaskController.CONFIRMATION_HEADER))
+                ? "CONFIRMATION_UNAVAILABLE" : "STORAGE_UNAVAILABLE";
+        return error(HttpStatus.SERVICE_UNAVAILABLE, code, "存储服务暂时不可用，请稍后重试。");
     }
 
     @ExceptionHandler(Exception.class)

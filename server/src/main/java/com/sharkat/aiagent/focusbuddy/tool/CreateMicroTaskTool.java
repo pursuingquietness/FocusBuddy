@@ -10,7 +10,8 @@ import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
 import com.sharkat.aiagent.focusbuddy.model.TaskStatus;
 import com.sharkat.aiagent.focusbuddy.model.UserStatus;
 import com.sharkat.aiagent.focusbuddy.service.BusinessDataException;
-import com.sharkat.aiagent.focusbuddy.service.BusinessDataService;
+import com.sharkat.aiagent.focusbuddy.dto.TaskDetails;
+import com.sharkat.aiagent.focusbuddy.service.BusinessDataService.ConfirmationFailure;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.model.ToolContext;
@@ -51,12 +52,10 @@ public final class CreateMicroTaskTool implements FocusBuddyTool {
                                "description":"2-5 ordered nonblank actions, each at most 500 Unicode code points"}
                     },"required":["title","steps"],"additionalProperties":false}
                     """).build();
-    private final BusinessDataService tasks;
     private final CurrentUserProvider identity;
     private final ObjectReader json;
 
-    public CreateMicroTaskTool(BusinessDataService tasks, CurrentUserProvider identity, ObjectMapper mapper) {
-        this.tasks = tasks;
+    public CreateMicroTaskTool(CurrentUserProvider identity, ObjectMapper mapper) {
         this.identity = identity;
         json = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
@@ -104,12 +103,11 @@ public final class CreateMicroTaskTool implements FocusBuddyTool {
                 return new Result("PENDING_CONFIRMATION", "Ask the user to confirm this exact candidate before saving.",
                         new PendingAction("CREATE_MICRO_TASK", candidate.requestId(), draft), null);
             }
-            // Preserve the confirmed key across retries; all writes and event rules stay in the REST-shared service.
             Object writer = context.getContext().get(ConfirmedWriter.CONTEXT_KEY);
             if (writer instanceof ConfirmedWriter confirmedWriter) {
-                return confirmedWriter.save(confirmation.command().requestId(), () -> save(confirmation));
+                return confirmedWriter.save(confirmation);
             }
-            return save(confirmation);
+            return forbidden();
         } catch (IllegalArgumentException failure) {
             return invalid();
         } catch (BusinessDataException failure) {
@@ -118,6 +116,11 @@ public final class CreateMicroTaskTool implements FocusBuddyTool {
                 case CONFLICT -> new Result("CONFLICT", "Confirmed request key conflicts with an existing task.", null, null);
                 case NOT_FOUND -> unavailable(failure);
             };
+        } catch (ConfirmationFailure failure) {
+            return switch (failure.reason()) {
+                case CONFLICT -> new Result("CONFLICT", "Confirmed request key conflicts with an existing task.", null, null);
+                case NOT_FOUND, INVALIDATED -> new Result("INVALIDATED", "The confirmed action is no longer available.", null, null);
+            };
         } catch (ResponseStatusException failure) {
             return failure.getStatusCode().value() == HttpStatus.FORBIDDEN.value() ? forbidden() : unavailable(failure);
         } catch (RuntimeException failure) {
@@ -125,17 +128,11 @@ public final class CreateMicroTaskTool implements FocusBuddyTool {
         }
     }
 
-    private Result save(TaskCreationConfirmation confirmation) {
-        var saved = tasks.createTask(confirmation.command());
-        return new Result("SAVED", "Confirmed task saved; a retry may return the original task.", null,
-                new SavedTask(saved.task().id(), saved.task().status(), saved.steps().size()));
-    }
-
     @FunctionalInterface
     public interface ConfirmedWriter {
         String CONTEXT_KEY = "focusbuddy.confirmedToolWriter";
 
-        Result save(UUID confirmationId, java.util.function.Supplier<Result> write);
+        Result save(TaskCreationConfirmation confirmation);
     }
 
     private static Result invalid() {
@@ -151,7 +148,12 @@ public final class CreateMicroTaskTool implements FocusBuddyTool {
         return new Result("UNAVAILABLE", "Task could not be saved. Retry the same confirmed action later.", null, null);
     }
 
-    public record Result(String code, String message, PendingAction pendingAction, SavedTask task) { }
+    public record Result(String code, String message, PendingAction pendingAction, SavedTask task) {
+        public static Result saved(TaskDetails task) {
+            return new Result("SAVED", "Confirmed task saved; a retry may return the original task.", null,
+                    new SavedTask(task.task().id(), task.task().status(), task.steps().size()));
+        }
+    }
 
     public record PendingAction(String type, UUID requestId, TaskCreateRequest candidate) { }
 

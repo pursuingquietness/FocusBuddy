@@ -133,7 +133,7 @@ class GlobalModelRateLimitIT {
         assertThat(jdbc.queryForObject("show server_version_num", Integer.class)).isBetween(160000, 169999);
         var migrations = new PathMatchingResourcePatternResolver().getResources("classpath:db/focusbuddy/V*.sql");
         Arrays.sort(migrations, Comparator.comparing(Resource::getFilename));
-        assertThat(migrations).hasSize(16);
+        assertThat(migrations).hasSize(17);
         new ResourceDatabasePopulator(Arrays.copyOfRange(migrations, 0, 11)).execute(dataSource);
         long legacyUser = jdbc.queryForObject("INSERT INTO focusbuddy.app_user (display_name) VALUES ('Legacy owner') RETURNING id",
                 Long.class);
@@ -148,7 +148,7 @@ class GlobalModelRateLimitIT {
                 INSERT INTO focusbuddy.ai_job (id, user_id, operation, status, generation, error_code, finished_at, user_admission_required)
                 VALUES (?, ?, 'TASK_SUGGESTION', 'REJECTED', 0, 'USER_RATE_LIMITED', clock_timestamp(), TRUE)
                 """, fromV012, legacyUser);
-        new ResourceDatabasePopulator(migrations[13], migrations[14], migrations[15]).execute(dataSource);
+        new ResourceDatabasePopulator(migrations[13], migrations[14], migrations[15], migrations[16]).execute(dataSource);
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(redis("PING")).isEqualTo("PONG"));
         if (REDIS_IMAGE.equals("redis:7.4.12-bookworm")) assertThat(redis("INFO", "server")).contains("redis_version:7.4.12");
         proxy = new ToxiproxyClient(TOXIPROXY.getHost(), TOXIPROXY.getMappedPort(8474))

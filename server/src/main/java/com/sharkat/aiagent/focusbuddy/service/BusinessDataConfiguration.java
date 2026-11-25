@@ -16,8 +16,9 @@ public class BusinessDataConfiguration {
     @Bean
     BusinessDataService businessDataService(CurrentUserProvider identity, AppUserRepository users, TaskRepository tasks,
                                            FocusSessionRepository sessions, TaskEventRepository events,
-                                           PlatformTransactionManager transactionManager) {
-        return new BusinessDataService(identity, users, tasks, sessions, events, transactionManager);
+                                           PlatformTransactionManager transactionManager,
+                                           AgentTaskConfirmationRepository confirmations) {
+        return new BusinessDataService(identity, users, tasks, sessions, events, transactionManager, confirmations);
     }
 
     // Server time is the only timer authority; tests replace this bean with a fixed clock.

@@ -93,6 +93,21 @@ test('uses the existing routes, keeps the supplied request key and sends no call
 })
 
 
+test('candidate confirmation sends its dedicated header and the supplied slot key', async () => {
+  const calls = []
+  const api = createFocusBuddyApi({ post: async (...args) => { calls.push(args); return { data: { operationId: 'fixture' } } } })
+  const payload = { title: 'Edited', steps: ['a', 'b'] }
+  const signal = new AbortController().signal
+  await api.createTask(payload, 'slot-uuid', { candidate: true, signal })
+  await api.createTask(payload, 'manual-uuid', { signal })
+  assert.deepEqual(calls, [
+    ['/focusbuddy/tasks', payload, { signal, headers: {
+      'Idempotency-Key': 'slot-uuid', 'FocusBuddy-Task-Confirmation': 'CREATE_MICRO_TASK'
+    } }],
+    ['/focusbuddy/tasks', payload, { signal, headers: { 'Idempotency-Key': 'manual-uuid' } }]
+  ])
+})
+
 test('task management uses cursor pagination and deterministic state endpoints', async () => {
   const calls = []
   const transport = {

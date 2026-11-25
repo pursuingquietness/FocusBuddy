@@ -75,7 +75,7 @@ function chatTool(tool, verifiedJob) {
   if (result?.code === 'PENDING_CONFIRMATION' && tool.toolName === 'create_micro_task') {
     const action = result.pendingAction
     if (action?.type !== 'CREATE_MICRO_TASK' || !UUID.test(action.requestId)) return failure('候选格式无法识别，请手动填写任务。')
-    try { return { name, kind: 'candidate', requestId: action.requestId,
+    try { return { name, kind: 'candidate', requestId: action.requestId, durable: verifiedJob,
       summary: '等待你选择、编辑并确认保存，尚未创建任务。', candidate: normalizeDraft(action.candidate) } }
     catch { return failure('候选格式无法识别，请手动填写任务。') }
   }
@@ -179,6 +179,10 @@ function message(error) {
     RESULT_EXPIRED: '生成结果已过期，可以重新生成。',
     IDEMPOTENCY_KEY_REUSED: '生成请求与原输入不一致，请重新生成。',
     CONFLICT: '保存请求发生冲突，已保留原请求，请核对后重试。',
+    CONFIRMATION_CONFLICT: '此候选已用另一份内容确认，请查看任务列表。',
+    CONFIRMATION_NOT_FOUND: '此候选已不可确认，请选择新的候选。',
+    CONFIRMATION_INVALIDATED: '此候选已过期，或原任务已不可访问。',
+    CONFIRMATION_UNAVAILABLE: '暂时无法确认结果。请重试原请求。',
     OFFLINE: '当前网络已断开，内容已保留；恢复连接后请手动重试。',
     LOCAL_STORAGE: '浏览器无法暂存本次保存请求，请检查浏览器存储设置后重试。',
     BROKEN_PENDING: '浏览器中的待确认请求无法读取，已停止保存以免重复创建。'
@@ -191,7 +195,7 @@ function message(error) {
 
 export function createTaskWorkspace(api, { storage, createRequestKey = () => crypto.randomUUID(), onSaved = () => {}, initiallyOnline = true,
   deadlineScope, streamChat = false, chatJobs = false, suggestionJobs = false, suggestionPollInterval = 2000, suggestionPollLimit = 15 } = {}) {
-  const state = reactive({ user: null, description: '', draft: emptyDraft(), selectedCandidateId: null, suggestion: null, savedTask: null,
+  const state = reactive({ user: null, description: '', draft: emptyDraft(), selectedCandidateId: null, suggestion: null, savedTask: null, savedCandidateTaskId: null,
     items: [], nextBeforeId: null, nextCursor: null, deadlineOrder: 'asc', orderMode: 'deadline',
     taskOrderVersion: null, stepOrdering: null, listLoaded: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
     pending: null, suggestionRequest: null, suggestionSettled: false, busy: '', error: '', notice: '', online: initiallyOnline, recoveryError: false })
@@ -199,6 +203,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   let sequence = 0
   let controller
   let chatIndex
+  let selectedCandidateIsDurable = false
   const chatStorageKey = id => `focusbuddy:pending-chat:v1:${id}`
   const storageKey = id => `focusbuddy:pending-task:v1:${id}`
   const current = operation => !disposed && operation.sequence === sequence
@@ -212,9 +217,9 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   }
   const finish = operation => { if (current(operation)) state.busy = '' }
   const report = (operation, error) => { if (current(operation)) state.error = message(error) }
-  const mayAct = () => !disposed && !!state.user && !state.busy && !state.savedTask && !state.recoveryError
+  const mayAct = () => !disposed && !!state.user && !state.busy && !state.savedTask && !state.savedCandidateTaskId && !state.recoveryError
   const requireOnline = () => { if (!state.online) throw flowError('OFFLINE') }
-  const freezePending = (id, key, payload) => Object.freeze({ userId: id, key,
+  const freezePending = (id, key, payload, candidate = false) => Object.freeze({ userId: id, key, ...(candidate ? { candidate: true } : {}),
     payload: Object.freeze({ ...payload, steps: Object.freeze([...payload.steps]),
       ...(payload.stepDeadlines ? { stepDeadlines: Object.freeze([...payload.stepDeadlines]) } : {}) }) })
   const stopWatchingDescription = suggestionJobs ? watch(() => state.description, () => {
@@ -241,7 +246,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   async function open(id) {
     if (disposed) return
     const operation = start('loading')
-    Object.assign(state, { user: null, description: '', savedTask: null, stepOrdering: null, draft: emptyDraft(),
+    Object.assign(state, { user: null, description: '', savedTask: null, savedCandidateTaskId: null, stepOrdering: null, draft: emptyDraft(),
       selectedCandidateId: null, suggestion: null, pending: null, suggestionRequest: null, suggestionSettled: false,
       notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null })
     try {
@@ -272,9 +277,10 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
           const raw = storage.getItem(storageKey(owner))
           if (raw !== null) {
             const restored = JSON.parse(raw)
-            if (restored.userId !== owner || !UUID.test(restored.key)) throw flowError('BROKEN_PENDING')
+            if (restored.userId !== owner || !UUID.test(restored.key)
+                || (restored.candidate !== undefined && restored.candidate !== true)) throw flowError('BROKEN_PENDING')
             const payload = normalizeDraft(restored.payload)
-            state.pending = freezePending(owner, restored.key, payload)
+            state.pending = freezePending(owner, restored.key, payload, restored.candidate)
             state.draft = { ...payload, steps: [...payload.steps] }
             state.notice = '上次保存的结果尚待确认。重试会核对同一次请求，不会新建一份重复任务。'
           }
@@ -553,6 +559,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       if (!await checkIdentity(operation)) return
       state.draft = normalizeDraft(tool.candidate)
       state.selectedCandidateId = requestId
+      selectedCandidateIsDurable = tool.durable
       state.suggestion = null
       state.notice = '候选已放入编辑区，尚未保存。请核对后点击“确认保存任务”。'
     } catch (error) { report(operation, error) } finally { finish(operation) }
@@ -584,25 +591,50 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       const owner = identityId(state.user)
       if (identityId(latest) !== owner) { clearAssistant(); state.user = null; throw flowError('IDENTITY_CHANGED') }
       if (!state.pending) {
-        const key = createRequestKey()
+        const candidate = !!state.selectedCandidateId && selectedCandidateIsDurable
+        const key = candidate ? state.selectedCandidateId : createRequestKey()
         if (!UUID.test(key)) throw flowError('LOCAL_STORAGE')
-        const pending = freezePending(owner, key, payload)
+        const pending = freezePending(owner, key, payload, candidate)
         try { storage.setItem(storageKey(owner), JSON.stringify(pending)) } catch { throw flowError('LOCAL_STORAGE') }
         state.pending = pending
         createdHere = true
       }
       postStarted = true
-      const saved = await api.createTask(state.pending.payload, state.pending.key, { signal: operation.signal })
+      const { payload: submitted, key, candidate } = state.pending
+      const saved = await api.createTask(submitted, key, { signal: operation.signal, ...(candidate ? { candidate: true } : {}) })
       if (!current(operation)) return
-      if (!Number.isSafeInteger(saved?.id) || saved.id <= 0 || !Array.isArray(saved.steps)) throw flowError('INVALID_RESPONSE')
-      state.savedTask = saved
+      let savedId
+      if (candidate) {
+        if (!/^[a-f0-9]{64}$/.test(saved?.operationId ?? '')) throw flowError('INVALID_RESPONSE')
+        const result = chatTool(saved.toolResult, true)
+        if (result.kind !== 'saved') throw flowError('INVALID_RESPONSE')
+        savedId = state.savedCandidateTaskId = String(result.task.id)
+      } else {
+        if (!Number.isSafeInteger(saved?.id) || saved.id <= 0 || !Array.isArray(saved.steps)) throw flowError('INVALID_RESPONSE')
+        state.savedTask = saved
+        savedId = String(saved.id)
+      }
       clearPending()
       state.selectedCandidateId = null
       state.notice = '任务已保存。刷新此链接会重新从服务器读取。'
-      try { await onSaved(String(saved.id)) } catch { state.notice = '任务已保存，请保留下方任务链接；地址栏暂未更新。' }
+      try { await onSaved(savedId) } catch { state.notice = '任务已保存，请保留下方任务链接；地址栏暂未更新。' }
     } catch (error) {
       // A rejected replay or identity check cannot disprove a previous unknown commit.
-      if (current(operation) && createdHere && postStarted && [400, 403].includes(error.response?.status) && state.pending) clearPending()
+      if (current(operation) && postStarted && state.pending) {
+        const { status, data } = error.response ?? {}
+        if (state.pending.candidate && ((status === 409 && data?.code === 'CONFIRMATION_CONFLICT')
+            || (status === 404 && data?.code === 'CONFIRMATION_NOT_FOUND')
+            || (status === 410 && data?.code === 'CONFIRMATION_INVALIDATED'))) {
+          const key = state.pending.key
+          for (const entry of state.messages) {
+            entry.tools = entry.tools?.map(tool => tool.requestId === key
+              ? { name: tool.name, kind: 'error', summary: message(error) } : tool)
+          }
+          clearPending()
+          state.selectedCandidateId = null
+          state.draft = emptyDraft()
+        } else if (createdHere && [400, 403].includes(status)) clearPending()
+      }
       report(operation, error)
     } finally { finish(operation) }
   }
@@ -622,7 +654,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     if (!current(operation)) return false
     if (state.user && identityId(latest) !== identityId(state.user)) {
       clearAssistant()
-      Object.assign(state, { user: null, savedTask: null, items: [], nextBeforeId: null, nextCursor: null,
+      Object.assign(state, { user: null, savedTask: null, savedCandidateTaskId: null, items: [], nextBeforeId: null, nextCursor: null,
         taskOrderVersion: null, stepOrdering: null, listLoaded: false })
       throw flowError('IDENTITY_CHANGED')
     }

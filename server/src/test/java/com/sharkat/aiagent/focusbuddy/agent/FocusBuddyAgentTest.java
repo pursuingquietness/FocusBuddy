@@ -291,7 +291,7 @@ class FocusBuddyAgentTest {
     void returnsOnePendingCandidateForEquivalentProposalsWithoutWrites(CapturedOutput logs) {
         var tasks = mock(BusinessDataService.class);
         var callbacks = tools(() -> "{}");
-        callbacks[1] = new CreateMicroTaskTool(tasks, () -> new AppUser(7, "fixture", UserStatus.ACTIVE), new ObjectMapper());
+        callbacks[1] = new CreateMicroTaskTool(() -> new AppUser(7, "fixture", UserStatus.ACTIVE), new ObjectMapper());
         when(model.call(any(Prompt.class))).thenReturn(requested(
                 call("proposal-a", "create_micro_task", "{\"title\":\"Plan\",\"steps\":[\"Open\",\"Read\"]}"),
                 call("proposal-b", "create_micro_task", "{\"steps\":[\"Open\",\"Read\"],\"title\":\" Plan \",\"category\":\"general\"}")));

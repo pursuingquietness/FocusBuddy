@@ -671,14 +671,21 @@ test('pending action needs explicit adoption and the original edited confirmatio
   assert.equal(w.state.savedTask.id, 70)
 })
 
-test('identical persisted cards select by UUID and discard or edit independently before an ordinary save', async () => {
+const confirmedToolResult = { operationId: 'a'.repeat(64), toolResult: {
+  toolName: 'create_micro_task', result: { code: 'SAVED', task: { id: 70, status: 'TODO', stepCount: 2 } }
+} }
+
+test('identical persisted cards keep separate UUIDs when the final draft is edited and confirmed', async () => {
   const secondKey = '35235885-162c-4cdd-9a1a-e5d3867f3592'
   const jobId = '35235885-162c-4cdd-9a1a-e5d3867f3593'
-  const saveKey = '35235885-162c-4cdd-9a1a-e5d3867f3594'
-  const keys = [key, saveKey]
-  const { workspace: w, calls } = fixture({ chat: async () => chatReply([pendingTool(), pendingTool(secondKey)], {
+  const keys = [key]
+  const calls = []
+  const { workspace: w, saved } = fixture({ chat: async () => chatReply([pendingTool(), pendingTool(secondKey)], {
     requestId: key, jobId, status: 'SUCCEEDED'
-  }) }, new Map(), { chatJobs: true, createRequestKey: () => keys.shift() })
+  }), createTask: async (payload, requestKey, options) => {
+    calls.push(['create', structuredClone(payload), requestKey, options.candidate])
+    return confirmedToolResult
+  } }, new Map(), { chatJobs: true, createRequestKey: () => keys.shift() })
   await w.open()
   w.state.description = 'Give me two options'
   await w.sendChat()
@@ -702,11 +709,60 @@ test('identical persisted cards select by UUID and discard or edit independently
   w.setDraftStepDeadline(1, '2026-11-25T01:04:05.1234Z')
   await w.confirm()
   assert.deepEqual(calls, [['create', { title: 'Edited title', category: 'study', steps: ['Open paper', 'Write a question'],
-    deadlineAt: '2026-11-25T03:04:05.000Z', stepDeadlines: [null, '2026-11-25T01:04:05.123Z'] }, saveKey]])
+    deadlineAt: '2026-11-25T03:04:05.000Z', stepDeadlines: [null, '2026-11-25T01:04:05.123Z'] }, secondKey, true]])
   assert.equal(w.state.selectedCandidateId, null)
+  assert.deepEqual(saved, ['70'])
   assert.equal(cards[0].candidate.title, 'Agent task')
   assert.equal(cards[1].candidate.title, 'Agent task')
 })
+
+test('a lost candidate save response retries the same edited payload and slot UUID after reload', async () => {
+  const storage = new Map()
+  const sent = []
+  const createTask = async (payload, requestKey, options) => {
+    sent.push([structuredClone(payload), requestKey, options.candidate])
+    if (sent.length === 1) throw new Error('lost response')
+    return confirmedToolResult
+  }
+  const first = fixture({
+    chat: async () => chatReply([pendingTool()], { requestId: key, jobId: conversation, status: 'SUCCEEDED' }),
+    createTask
+  }, storage, { chatJobs: true })
+  await first.workspace.open()
+  first.workspace.state.description = 'Give me a task'
+  await first.workspace.sendChat()
+  await first.workspace.useChatCandidate(candidateKey)
+  first.workspace.state.draft.title = 'Edited before confirming'
+  await first.workspace.confirm()
+  const second = fixture({ createTask }, storage)
+  await second.workspace.open()
+  await second.workspace.confirm()
+  assert.deepEqual(sent, Array(2).fill([{ title: 'Edited before confirming', category: 'study',
+    steps: ['Open paper', 'Write a question'] }, candidateKey, true]))
+  assert.deepEqual(second.saved, ['70'])
+  assert.equal(storage.size, 0)
+})
+
+for (const [status, code] of [[409, 'CONFIRMATION_CONFLICT'], [404, 'CONFIRMATION_NOT_FOUND'], [410, 'CONFIRMATION_INVALIDATED']]) {
+  test(`candidate confirmation ${status} invalidates that card without switching to a manual key`, async () => {
+    let attempts = 0
+    const { workspace: w, storage } = fixture({
+      chat: async () => chatReply([pendingTool()], { requestId: key, jobId: conversation, status: 'SUCCEEDED' }),
+      createTask: async () => { attempts++; throw failed(status, code) }
+    }, new Map(), { chatJobs: true })
+    await w.open()
+    w.state.description = 'Give me a task'
+    await w.sendChat()
+    await w.useChatCandidate(candidateKey)
+    await w.confirm()
+    assert.equal(w.state.selectedCandidateId, null)
+    assert.equal(w.state.messages[1].tools[0].kind, 'error')
+    assert.equal(storage.size, 0)
+    await w.useChatCandidate(candidateKey)
+    await w.confirm()
+    assert.equal(attempts, 1)
+  })
+}
 
 test('chat read results expose only allowed fields and do not treat raw history as verified evidence', async () => {
   const secret = 'PRIVATE_TOKEN'

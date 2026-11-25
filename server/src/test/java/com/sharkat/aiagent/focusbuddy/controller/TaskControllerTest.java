@@ -517,7 +517,8 @@ class TaskControllerTest {
                 new com.sharkat.aiagent.focusbuddy.repository.TaskRepository(jdbc, "focusbuddy"),
                 new com.sharkat.aiagent.focusbuddy.repository.FocusSessionRepository(jdbc, "focusbuddy"),
                 new com.sharkat.aiagent.focusbuddy.repository.TaskEventRepository(jdbc, "focusbuddy", json),
-                new org.springframework.jdbc.datasource.DataSourceTransactionManager(source));
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(source),
+                new com.sharkat.aiagent.focusbuddy.repository.AgentTaskConfirmationRepository(jdbc, "focusbuddy"));
         runner(true, offline).run(context -> {
             var client = mvc(context);
             client.perform(create(INPUT)).andExpect(status().isServiceUnavailable())

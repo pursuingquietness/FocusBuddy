@@ -28,6 +28,10 @@ public class CorsConfig {
             chat.addExposedHeader("Location");
             source.registerCorsConfiguration("/focusbuddy/chat", chat);
             source.registerCorsConfiguration("/focusbuddy/chat/**", chat);
+            var taskConfirmation = new CorsConfiguration(development);
+            taskConfirmation.addAllowedHeader("Idempotency-Key");
+            taskConfirmation.addAllowedHeader("FocusBuddy-Task-Confirmation");
+            source.registerCorsConfiguration("/focusbuddy/tasks", taskConfirmation);
             source.registerCorsConfiguration("/focusbuddy/**", development);
             source.registerCorsConfiguration("/health", development);
         }
