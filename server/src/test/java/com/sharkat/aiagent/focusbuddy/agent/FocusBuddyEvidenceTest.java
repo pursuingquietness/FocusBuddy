@@ -128,7 +128,7 @@ class FocusBuddyEvidenceTest {
 
         var result = agent.chatStream(request(), stream);
 
-        assertThat(result).usingRecursiveComparison().ignoringFields("conversationId").isEqualTo(direct);
+        assertThat(result).usingRecursiveComparison().ignoringFields("conversationId", "trace.totalMs").isEqualTo(direct);
         assertThat(result.reply()).isEqualTo("事件 #81（任务 #41）：用户当时自述未启动。");
         var order = inOrder(stream);
         order.verify(stream).delta("你已经");

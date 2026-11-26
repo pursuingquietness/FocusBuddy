@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sharkat.aiagent.focusbuddy.agent.AgentOutputGuard;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent.PendingCandidate;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent.Reply;
@@ -45,6 +46,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.Status.*;
 import static com.sharkat.aiagent.focusbuddy.repository.AiJobRepository.Operation.AGENT_CHAT;
@@ -123,12 +125,13 @@ public final class FocusBuddyChatJobService {
         List<Evidence> shown = new ArrayList<>();
         List<Runnable> afterCommit = new ArrayList<>();
         List<PendingCandidate> candidates = new ArrayList<>();
+        var recordedTrace = new AtomicReference<FocusBuddyAgent.TraceSummary>();
         var hooks = new FocusBuddyAgent.JobHooks(execution.jobId(),
                 attemptId -> coordinator.prepareAgent(userId, registration).sendBeforeNanos(),
                 round -> usage.observeAgentRoundSafely(userId, execution.jobId(), round),
                 shown::addAll, afterCommit::add, Map.of(CreateMicroTaskTool.ConfirmedWriter.CONTEXT_KEY,
                         (CreateMicroTaskTool.ConfirmedWriter) confirmation -> commitConfirmed(execution, confirmation)),
-                candidates::add);
+                candidates::add, recordedTrace::set);
         StoredResult complete = null;
         ErrorCode error = null;
         boolean terminal = false;
@@ -152,7 +155,7 @@ public final class FocusBuddyChatJobService {
             } catch (DataAccessException | TransactionException failure) {
                 error = ErrorCode.STORAGE_UNAVAILABLE;
             }
-            terminal = finish(execution, complete, candidates, error, false);
+            terminal = finish(execution, complete, candidates, error, false, recordedTrace.get());
         } catch (NotClaimed ignored) {
             // The caller reads the durable state. It cannot start the same key a second time.
         } catch (DataAccessException | TransactionException failure) {
@@ -176,7 +179,7 @@ public final class FocusBuddyChatJobService {
         UUID conversation = jobs.agentConversation(userId, jobId);
         if (current.execution().status() == RUNNING && current.abandoned()) {
             var execution = new AgentExecution(userId, jobId, current.execution().generation(), conversation);
-            if (finish(execution, null, List.of(), null, true)) usage.finalizeAgentSafely(userId, jobId);
+            if (finish(execution, null, List.of(), null, true, null)) usage.finalizeAgentSafely(userId, jobId);
             current = jobs.find(userId, requestId).orElseThrow(FocusBuddyChatJobService::notFound);
         }
         var status = current.execution().status();
@@ -332,11 +335,11 @@ public final class FocusBuddyChatJobService {
     private static StoredResult withTools(StoredResult stored, List<ToolResult> tools, int version) {
         var reply = stored.reply();
         return new StoredResult(version, new Reply(reply.reply(), tools, reply.conversationId(), reply.evidenceRecordIds(),
-                reply.evidenceStatus(), reply.evidenceRecords()), stored.evidenceShown());
+                reply.evidenceStatus(), reply.evidenceRecords(), reply.trace()), stored.evidenceShown());
     }
 
     private boolean finish(AgentExecution execution, StoredResult complete, List<PendingCandidate> candidates,
-                           ErrorCode error, boolean abandoned) {
+                           ErrorCode error, boolean abandoned, FocusBuddyAgent.TraceSummary recordedTrace) {
         return Boolean.TRUE.equals(tx.execute(transaction -> {
             boolean savingCandidates = complete != null && !candidates.isEmpty();
             if (savingCandidates && users.findActiveByIdForNoKeyUpdate(execution.userId()).isEmpty()) throw forbidden();
@@ -361,8 +364,10 @@ public final class FocusBuddyChatJobService {
             if (!committed.isEmpty()) {
                 var tools = committed.stream()
                         .map(tool -> new ToolResult(CONFIRMED_TOOL, tool.storedResult())).toList();
+                var partialTrace = recordedTrace == null ? null
+                        : recordedTrace.withDisposition(AgentOutputGuard.Disposition.PARTIALLY_SUCCEEDED.name());
                 var reply = new Reply("任务已保存，AI 总结未完成。", tools, execution.conversationId(), List.of(),
-                        FocusBuddyAgent.EvidenceStatus.GENERAL_ADVICE, List.of());
+                        FocusBuddyAgent.EvidenceStatus.GENERAL_ADVICE, List.of(), partialTrace);
                 return jobs.finishAgent(execution.userId(), execution.jobId(), execution.generation(),
                         PARTIALLY_SUCCEEDED, abandoned ? ErrorCode.AGENT_INTERRUPTED : Objects.requireNonNull(error),
                         encode(new StoredResult(ledgerResult ? 3 : 1, reply, List.of())), abandoned);

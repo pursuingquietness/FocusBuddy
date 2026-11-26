@@ -48,6 +48,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.sharkat.aiagent.focusbuddy.service.AiJobCoordinator.sha256;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.*;
@@ -188,6 +189,105 @@ class FocusBuddyChatJobIT {
     }
 
     @Test
+    void confirmedToolAndTraceReplayAcrossInstancesFromTheVersionThreeLedgerResult() throws Exception {
+        UUID key = UUID.randomUUID();
+        var checkpoint = new AtomicReference<JsonNode>();
+        UUID confirmation = confirmTask(null, () -> checkpoint.set(JSON.readTree(jdbc.queryForObject("""
+                SELECT j.agent_tool_checkpoint::text
+                FROM focusbuddy.ai_job j JOIN focusbuddy.ai_job_request r ON j.id = r.job_id
+                WHERE r.user_id = ? AND r.request_id = ?
+                """, String.class, ownerA.userId(), key))));
+        SCRIPT.set((exchange, round) -> {
+            if (round == 1) tool(exchange, "create_micro_task", TASK, round);
+            else finalReply(exchange, FINAL);
+        });
+        var live = done(post(ownerA, STREAM, INPUT, key));
+        assertThat(live.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(live.path("reply").asText()).isEqualTo("Open the notes.");
+        assertThat(live.path("toolResults").size()).isEqualTo(1);
+        long task = assertConfirmedTask(live, confirmation);
+        var trace = assertTrace(live, "PASSED", 2, 1);
+        assertThat(trace.path("firstRoundModelTtftMs").isNull()).isTrue();
+        assertUsage(trace, 4, 6, 10);
+
+        String persisted = jdbc.queryForObject("""
+                SELECT j.result::text
+                FROM focusbuddy.ai_job j JOIN focusbuddy.ai_job_request r ON j.id = r.job_id
+                WHERE r.user_id = ? AND r.request_id = ?
+                """, String.class, ownerA.userId(), key);
+        var result = JSON.readTree(persisted);
+        var reference = result.at("/reply/toolResults/0/result");
+        assertThat(result.path("version").asInt()).isEqualTo(3);
+        assertThat(result.at("/reply/trace")).isEqualTo(trace);
+        assertThat(reference.path("kind").asText()).isEqualTo("LEDGER_V1");
+        assertThat(reference.path("confirmationId").asText()).isEqualTo(confirmation.toString());
+        assertThat(checkpoint.get()).isNotNull();
+        assertThat(checkpoint.get().size()).isEqualTo(1);
+        assertThat(checkpoint.get().get(0)).isEqualTo(reference);
+        assertThat(jdbc.queryForObject("""
+                SELECT live_task_id FROM focusbuddy.agent_task_confirmation
+                WHERE user_id = ? AND confirmation_key = ? AND operation_id = ?
+                """, Long.class, ownerA.userId(), confirmation, reference.path("operationId").asText())).isEqualTo(task);
+
+        assertCrossChannelReplay(ownerB, key, live);
+        assertCounts(1, 2, 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void firstRoundTtftReflectsTheOriginalChannelOnReplay(boolean streaming) throws Exception {
+        UUID key = UUID.randomUUID();
+        var live = streaming ? done(post(ownerA, STREAM, INPUT, key)) : ok(post(ownerA, CHAT, INPUT, key));
+        assertThat(live.path("status").asText()).isEqualTo("SUCCEEDED");
+        var trace = assertTrace(live, "PASSED", 1, 0);
+        var ttft = trace.path("firstRoundModelTtftMs");
+        if (streaming) {
+            assertThat(ttft.isIntegralNumber()).isTrue();
+            assertThat(ttft.longValue()).isNotNegative();
+        } else {
+            assertThat(ttft.isNull()).isTrue();
+        }
+        assertUsage(trace, 2, 3, 5);
+        assertCrossChannelReplay(ownerB, key, live);
+        assertCounts(1, 1, 1);
+    }
+
+    @Test
+    void legacyVersionOneResultWithoutTraceReplaysAcrossChannels() throws Exception {
+        UUID key = UUID.randomUUID();
+        UUID jobId = UUID.randomUUID();
+        UUID conversation = UUID.randomUUID();
+        byte[] digest = sha256(JSON.createArrayNode().add("agent-chat:v1").add(JSON.readTree(INPUT).path("message").asText())
+                .addNull().addNull().toString());
+        String legacy = """
+                {"version":1,"evidenceShown":[],"reply":{"reply":"Legacy stored reply","toolResults":[],
+                 "conversationId":"%s","evidence_record_ids":[],"evidence_status":"GENERAL_ADVICE","evidence_records":[]}}
+                """.formatted(conversation);
+        jdbc.update("""
+                INSERT INTO focusbuddy.ai_job(id,user_id,operation,status,input_digest,user_admission_required,
+                    user_admission_approved_at,agent_conversation_id,generation,send_intent_generation,send_intent_at,
+                    finished_at,result,result_expires_at)
+                VALUES (?,?,'AGENT_CHAT','SUCCEEDED',?,TRUE,clock_timestamp(),?,1,1,clock_timestamp(),
+                    clock_timestamp(),CAST(? AS jsonb),clock_timestamp()+interval '1 day')
+                """, jobId, ownerA.userId(), digest, conversation, legacy);
+        jdbc.update("""
+                INSERT INTO focusbuddy.ai_job_request(user_id,request_id,operation,request_digest,job_id)
+                VALUES (?,?,'AGENT_CHAT',?,?)
+                """, ownerA.userId(), key, digest, jobId);
+
+        var response = post(ownerA, CHAT, INPUT, key);
+        assertThat(response.statusCode()).isEqualTo(200);
+        var replay = ok(response);
+        assertThat(replay.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(replay.path("jobId").asText()).isEqualTo(jobId.toString());
+        assertThat(replay.path("conversationId").asText()).isEqualTo(conversation.toString());
+        assertThat(replay.path("reply").asText()).isEqualTo("Legacy stored reply");
+        assertThat(replay.has("trace")).isFalse();
+        assertCrossChannelReplay(ownerB, key, replay);
+        assertCounts(0, 0, 0);
+    }
+
+    @Test
     void twentySameKeyCallsAcrossTwoInstancesStartOnlyOne() throws Exception {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -298,9 +398,10 @@ class FocusBuddyChatJobIT {
         UUID key = UUID.randomUUID();
         var partial = done(post(ownerA, STREAM, INPUT, key));
         long task = assertPartial(partial, "GLOBAL_RATE_LIMITED", confirmation);
-        assertThat(ok(find(ownerB, key)).path("result")).isEqualTo(partial);
-        assertThat(ok(post(ownerB, CHAT, INPUT, key))).isEqualTo(partial);
-        assertThat(done(post(ownerB, STREAM, INPUT, key))).isEqualTo(partial);
+        var trace = assertTrace(partial, "PARTIALLY_SUCCEEDED", 2, 1);
+        assertThat(trace.path("firstRoundModelTtftMs").isNull()).isTrue();
+        assertUsage(trace, 2, 3, 5);
+        assertCrossChannelReplay(ownerB, key, partial);
         assertThat(rounds(key)).extracting(row -> row.get("usage_status")).containsExactly("ACTUAL", "NOT_SENT");
         assertThat(usage(key)).containsEntry("actual_total_tokens", 5).containsEntry("estimated_total_tokens", 0);
         assertCounts(1, 30, 1);
@@ -328,12 +429,19 @@ class FocusBuddyChatJobIT {
         var partial = ok(post(browser, CHAT, INPUT, key));
         assertThat(partial.at("/summaryFailure/code").asText()).isEqualTo("MODEL_DISCONNECTED");
         assertThat(partial.at("/toolResults/0/result/code").asText()).isEqualTo("SAVED");
+        var trace = assertTrace(partial, "PARTIALLY_SUCCEEDED", 2, 1);
+        assertThat(trace.path("firstRoundModelTtftMs").isNull()).isTrue();
+        assertThat(trace.path("promptTokens").isNull()).isTrue();
+        assertThat(trace.path("completionTokens").isNull()).isTrue();
+        assertThat(trace.path("totalTokens").isNull()).isTrue();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM focusbuddy.task WHERE client_request_id = ?", Integer.class, confirmation))
                 .isEqualTo(1);
-        assertThat(rounds(key).getLast()).containsEntry("usage_status", "MISSING").containsEntry("estimable_missing", true);
+        assertThat(rounds(key).getLast()).containsEntry("provider_outcome", "UNKNOWN")
+                .containsEntry("usage_status", "MISSING").containsEntry("estimable_missing", true);
         assertThat(usage(key)).containsEntry("estimate_baseline_tokens", 15)
                 .containsEntry("actual_total_tokens", 5).containsEntry("estimated_total_tokens", 10);
         assertThat(ok(find(browser, key)).path("result")).isEqualTo(partial);
+        assertCrossChannelReplay(Browser.signIn(appB, "r3b2_token_user"), key, partial);
         assertThat(usage(key)).containsEntry("estimated_total_tokens", 10);
         assertThat(CALLS).hasValue(5);
     }
@@ -438,6 +546,7 @@ class FocusBuddyChatJobIT {
         SCRIPT.set((exchange, round) -> tool(exchange, "create_micro_task", TASK, round));
         var recovered = ok(post(ownerA, CHAT, INPUT, key));
         assertPartial(recovered, "AGENT_INTERRUPTED", confirmation);
+        assertThat(recovered.has("trace")).isFalse();
         assertThat(ok(find(ownerB, key)).path("result")).isEqualTo(recovered);
         assertThat(CALLS).hasValue(1);
     }
@@ -517,8 +626,7 @@ class FocusBuddyChatJobIT {
                 runHook(after);
                 return saved;
             });
-            return agent.executeJob(input, events, new FocusBuddyAgent.JobHooks(hooks.jobId(), hooks.beforeSend(),
-                    hooks.roundFinished(), hooks.evidenceShown(), hooks.afterCommit(), context, hooks.candidateFound()));
+            return agent.executeJob(input, events, hooks.withToolContext(context));
         }).when(agent).executeJob(any(), nullable(FocusBuddyAgent.StreamEvents.class),
                 argThat(hooks -> hooks != null && !hooks.toolContext().containsKey(TaskCreationConfirmation.CONTEXT_KEY)));
         return confirmation;
@@ -534,8 +642,12 @@ class FocusBuddyChatJobIT {
         assertThat(partial.path("status").asText()).isEqualTo("PARTIALLY_SUCCEEDED");
         assertThat(partial.at("/summaryFailure/stage").asText()).isEqualTo("AGENT_SUMMARY");
         assertThat(partial.at("/summaryFailure/code").asText()).isEqualTo(reason);
-        assertThat(partial.at("/toolResults/0/result/code").asText()).isEqualTo("SAVED");
-        long task = partial.at("/toolResults/0/result/task/id").asLong();
+        return assertConfirmedTask(partial, confirmation);
+    }
+
+    private static long assertConfirmedTask(JsonNode delivery, UUID confirmation) {
+        assertThat(delivery.at("/toolResults/0/result/code").asText()).isEqualTo("SAVED");
+        long task = delivery.at("/toolResults/0/result/task/id").asLong();
         assertThat(task).isPositive();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM focusbuddy.task WHERE user_id = ? AND client_request_id = ? AND id = ?",
                 Integer.class, ownerA.userId(), confirmation, task)).isEqualTo(1);
@@ -544,6 +656,39 @@ class FocusBuddyChatJobIT {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM focusbuddy.task_event WHERE task_id = ? AND event_type = 'TASK_CREATED'",
                 Integer.class, task)).isEqualTo(1);
         return task;
+    }
+
+    private static JsonNode assertTrace(JsonNode delivery, String disposition, int modelRounds, int toolCalls) {
+        var trace = delivery.path("trace");
+        assertThat(trace.size()).isEqualTo(10);
+        assertThat(trace.path("disposition").asText()).isEqualTo(disposition);
+        assertThat(trace.path("totalMs").isIntegralNumber()).isTrue();
+        assertThat(trace.path("totalMs").longValue()).isNotNegative();
+        assertThat(trace.path("modelRounds").intValue()).isEqualTo(modelRounds);
+        assertThat(trace.path("toolCalls").intValue()).isEqualTo(toolCalls);
+        assertThat(trace.path("repairAttempts").isIntegralNumber()).isTrue();
+        assertThat(trace.path("repairAttempts").intValue()).isZero();
+        assertThat(trace.path("formatCleaned").isBoolean()).isTrue();
+        assertThat(trace.path("formatCleaned").booleanValue()).isFalse();
+        return trace;
+    }
+
+    private static void assertUsage(JsonNode trace, int prompt, int completion, int total) {
+        assertThat(trace.path("promptTokens").asInt(-1)).isEqualTo(prompt);
+        assertThat(trace.path("completionTokens").asInt(-1)).isEqualTo(completion);
+        assertThat(trace.path("totalTokens").asInt(-1)).isEqualTo(total);
+    }
+
+    private static void assertCrossChannelReplay(Browser browser, UUID key, JsonNode expected) throws Exception {
+        var http = post(browser, CHAT, INPUT, key);
+        var get = find(browser, key);
+        assertThat(http.statusCode()).isEqualTo(200);
+        assertThat(get.statusCode()).isEqualTo(200);
+        assertThat(ok(http)).isEqualTo(expected);
+        assertThat(done(post(browser, STREAM, INPUT, key))).isEqualTo(expected);
+        var envelope = ok(get);
+        assertThat(envelope.has("trace")).isFalse();
+        assertThat(envelope.path("result")).isEqualTo(expected);
     }
 
     private static void expireLease(UUID requestId) {

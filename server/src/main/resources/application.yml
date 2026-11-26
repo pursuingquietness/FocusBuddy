@@ -45,6 +45,10 @@ spring:
           multi-model: true
           enable-thinking: false
 focusbuddy:
+  agent:
+    output-guard:
+      clean-markdown-fence: false
+      max-repairs: 0
   redis:
     enabled: ${FOCUSBUDDY_REDIS_ENABLED:false}
   wechat:

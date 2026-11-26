@@ -28,6 +28,13 @@ import java.util.concurrent.*;
 @Profile("focusbuddy | (focusbuddy-dev & !prod)")
 public class FocusBuddyAgentConfiguration {
     @Bean
+    AgentOutputGuard.OutputGuardPolicy focusBuddyOutputGuardPolicy(
+            @Value("${focusbuddy.agent.output-guard.clean-markdown-fence:false}") boolean cleanMarkdownFence,
+            @Value("${focusbuddy.agent.output-guard.max-repairs:0}") int maxRepairs) {
+        return AgentOutputGuard.OutputGuardPolicy.resolve(cleanMarkdownFence, maxRepairs);
+    }
+
+    @Bean
     FocusBuddyPromptContext focusBuddyPromptContext(UserPreferenceService preferences, TaskHistoryService history,
             ObjectMapper json, @Value("${focusbuddy.agent.context.max-messages:6}") int maxMessages,
             @Value("${focusbuddy.agent.context.history-limit:3}") int historyLimit,
@@ -50,9 +57,9 @@ public class FocusBuddyAgentConfiguration {
     FocusBuddyAgent focusBuddyAgent(DashScopeConnectionProperties connection, DashScopeChatProperties chat,
             @Qualifier("focusBuddyTools") ToolCallback[] tools, CurrentUserProvider identity, ObjectMapper json,
             @Qualifier("focusBuddyAgentWorkers") ExecutorService workers, FocusBuddyPromptContext context,
-            EvidenceValidationService evidence, QwenCallTransport transport) {
+            EvidenceValidationService evidence, QwenCallTransport transport, AgentOutputGuard.OutputGuardPolicy outputGuardPolicy) {
         return new FocusBuddyAgent(createModel(connection, chat, transport), tools, identity, json, workers,
-                Duration.ofSeconds(25), 3, 4, context, evidence);
+                Duration.ofSeconds(25), 3, 4, context, evidence, outputGuardPolicy);
     }
 
     // Keep this model private to the agent: no additional global ChatModel bean or mutation of shared defaults.

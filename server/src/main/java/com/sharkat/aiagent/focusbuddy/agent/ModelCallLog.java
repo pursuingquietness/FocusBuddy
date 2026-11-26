@@ -213,6 +213,19 @@ public final class ModelCallLog {
                 ? ProviderOutcome.RESPONSE_OBSERVED : ProviderOutcome.NOT_SENT;
     }
 
+    public synchronized Long ttftMs() {
+        Long firstWrite = attempts.stream().map(attempt -> attempt.writing).filter(java.util.Objects::nonNull)
+                .findFirst().orElse(null);
+        if (firstWrite == null || firstVisibleToken == null) return null;
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(firstVisibleToken - firstWrite));
+    }
+
+    public synchronized Integer promptTokens() { return promptTokens; }
+
+    public synchronized Integer completionTokens() { return completionTokens; }
+
+    public synchronized Integer totalTokens() { return totalTokens; }
+
     public synchronized void finish(Logger logger, String status, boolean complete) {
         if (finished) return;
         finished = true;

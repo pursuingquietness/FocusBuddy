@@ -8,6 +8,7 @@ import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent;
 import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatRequest;
 import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatJobResponse;
 import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatJobResponse.Availability;
+import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse;
 import com.sharkat.aiagent.focusbuddy.service.FocusBuddyChatJobService;
 import com.sharkat.aiagent.focusbuddy.controller.FocusBuddyChatExceptionHandler.ChatHttpFailure;
 import jakarta.servlet.http.HttpServletRequest;
@@ -26,7 +27,9 @@ import java.nio.charset.StandardCharsets;
 import java.net.URI;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 @RestController
 @Profile("focusbuddy | (focusbuddy-dev & !prod)")
@@ -90,7 +93,13 @@ public class FocusBuddyChatController {
             } else if (job.pending()) {
                 throw new ChatHttpFailure(HttpStatus.SERVICE_UNAVAILABLE, "STORAGE_UNAVAILABLE", "请查询本次对话作业。");
             } else {
-                wire.event("done", delivery(job));
+                var delivered = delivery(job);
+                if (response.isCommitted() && delivered.status() == TaskSuggestionJobResponse.Status.PARTIALLY_SUCCEEDED
+                        && wire.lastRound() > 0) {
+                    wire.stage(new FocusBuddyAgent.StageEvent(FocusBuddyAgent.AgentStage.FINALIZING,
+                            wire.lastRound(), FocusBuddyAgent.STAGE_CODE_PARTIAL_RESULT, wire.elapsedMs()));
+                }
+                wire.event("done", delivered);
             }
         } catch (UncheckedIOException disconnected) {
             // The peer is gone. The agent cancels its model subscription on the way out.
@@ -141,7 +150,30 @@ public class FocusBuddyChatController {
         return FocusBuddyChatRequest.from(json.readTree(body));
     }
 
-    private record EventWriter(HttpServletResponse response, ObjectMapper json) implements FocusBuddyAgent.StreamEvents {
+    private static final class EventWriter implements FocusBuddyAgent.StreamEvents {
+        private final HttpServletResponse response;
+        private final ObjectMapper json;
+        private final long startNanos = System.nanoTime();
+        private int lastRound;
+
+        private EventWriter(HttpServletResponse response, ObjectMapper json) {
+            this.response = response;
+            this.json = json;
+        }
+
+        @Override
+        public void stage(FocusBuddyAgent.StageEvent stage) {
+            Objects.requireNonNull(stage);
+            lastRound = stage.round();
+            event("stage", stage);
+        }
+
+        int lastRound() { return lastRound; }
+
+        long elapsedMs() {
+            return TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - startNanos));
+        }
+
         @Override public void delta(String text) { event("delta", Map.of("text", text)); }
         @Override public void tool(String name, String phase) { event("tool", new ToolEvent(name, phase)); }
         @Override public void heartbeat() { write(": keep-alive\n\n"); }

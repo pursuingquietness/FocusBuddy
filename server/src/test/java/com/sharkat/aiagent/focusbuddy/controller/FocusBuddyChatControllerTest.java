@@ -1,14 +1,27 @@
 package com.sharkat.aiagent.focusbuddy.controller;
 
 import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.sharkat.aiagent.focusbuddy.agent.AgentOutputGuard.OutputGuardPolicy;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent;
+import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent.StageEvent;
+import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent.StreamEvents;
 import com.sharkat.aiagent.focusbuddy.agent.AgentContextFixtures;
+import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatJobResponse;
+import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatJobResponse.Availability;
+import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatJobResponse.Delivery;
 import com.sharkat.aiagent.focusbuddy.dto.TaskDetails;
+import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.ErrorCode;
+import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionJobResponse.Status;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
 import com.sharkat.aiagent.focusbuddy.model.*;
 import com.sharkat.aiagent.focusbuddy.service.BusinessDataService;
 import com.sharkat.aiagent.focusbuddy.service.FocusSessionService;
+import com.sharkat.aiagent.focusbuddy.service.FocusBuddyChatJobService;
+import com.sharkat.aiagent.focusbuddy.service.FocusBuddyChatJobService.RequestKeyConflict;
 import com.sharkat.aiagent.focusbuddy.service.UserPreferenceService;
 import com.sharkat.aiagent.focusbuddy.service.TaskHistoryService;
 import com.sharkat.aiagent.focusbuddy.tool.CreateMicroTaskTool;
@@ -17,6 +30,10 @@ import com.sharkat.aiagent.focusbuddy.tool.UserPreferenceTool;
 import com.sharkat.aiagent.focusbuddy.tool.RecentTaskRecordsTool;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.metadata.ChatGenerationMetadata;
@@ -28,6 +45,7 @@ import org.springframework.ai.model.tool.ToolCallingChatOptions;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -39,23 +57,40 @@ import reactor.core.publisher.Flux;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgent.AgentStage.THINKING;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class FocusBuddyChatControllerTest {
+    private static final String PRIVATE_USER = "synthetic-private-user-2a1";
+    private static final String PRIVATE_ARGUMENT = "synthetic-private-arg-2a1";
+    private static final String PRIVATE_REPLY = "synthetic-private-reply-2a1";
+    private static final Set<String> STAGE_CODES = Set.of("CLEANED_FENCE", "REPAIR_INVALID_JSON",
+            "REPAIR_INVALID_SCHEMA", "EVIDENCE_VERIFIED", "PARTIAL_RESULT");
+    private static final UUID REQUEST_ID = UUID.fromString("c745655d-d4bc-4ac4-8b84-02e38d652dbf");
+    private static final UUID JOB_ID = UUID.fromString("4cb6cc99-a66b-452f-a9d3-6f8a8d4628ba");
+    private static final UUID CONVERSATION_ID = UUID.fromString("878df759-dc05-4133-8af0-4821517ea4c5");
+
     private final ObjectMapper json = new ObjectMapper();
     private final ChatModel model = mock(ChatModel.class);
+    private final FocusBuddyChatJobService jobs = mock(FocusBuddyChatJobService.class);
     private final BusinessDataService tasks = mock(BusinessDataService.class);
     private final FocusSessionService sessions = mock(FocusSessionService.class);
     private final AtomicReference<AppUser> user = new AtomicReference<>(new AppUser(7, "private user", UserStatus.ACTIVE));
@@ -76,21 +111,79 @@ class FocusBuddyChatControllerTest {
     }
 
     private WebApplicationContextRunner runner(boolean enabled) {
+        return runner(enabled, OutputGuardPolicy.disabled());
+    }
+
+    private WebApplicationContextRunner runner(boolean enabled, OutputGuardPolicy policy) {
         when(model.getDefaultOptions()).thenReturn(DashScopeChatOptions.builder().withModel("configured-model")
                 .withInternalToolExecutionEnabled(false).build());
         return new WebApplicationContextRunner().withUserConfiguration(WebConfiguration.class,
                         FocusBuddyChatController.class, FocusBuddyChatExceptionHandler.class)
                 .withInitializer(ctx -> ctx.getEnvironment().setActiveProfiles(enabled ? "focusbuddy-dev" : "test"))
                 .withBean(FocusBuddyAgent.class, () -> new FocusBuddyAgent(model, tools(), identity, json, workers,
-                        Duration.ofSeconds(2), 3, 4, AgentContextFixtures.empty(json), AgentContextFixtures.validator())).withBean(ObjectMapper.class, () -> json);
+                        Duration.ofSeconds(2), 3, 4, AgentContextFixtures.empty(json), AgentContextFixtures.validator(),
+                        policy)).withBean(ObjectMapper.class, () -> json);
     }
 
     private MockHttpServletRequestBuilder request(String input) {
         return post("/api/focusbuddy/chat").contextPath("/api").contentType(MediaType.APPLICATION_JSON).content(input);
     }
 
+    private static MockHttpServletRequestBuilder streamRequest(String message) {
+        return post("/api/focusbuddy/chat/stream").contextPath("/api")
+                .contentType(MediaType.APPLICATION_JSON).accept(MediaType.TEXT_EVENT_STREAM)
+                .content("{\"message\":\"" + message + "\"}");
+    }
+
+    private static MockHttpServletRequestBuilder jobStreamRequest() {
+        return streamRequest("start").header("Idempotency-Key", REQUEST_ID);
+    }
+
+    private WebApplicationContextRunner jobRunner() {
+        return runner(true).withBean(FocusBuddyChatJobService.class, () -> jobs);
+    }
+
+    private List<JsonNode> eventData(String body, String event) throws Exception {
+        var data = new ArrayList<JsonNode>();
+        String header = "event: " + event;
+        for (String frame : body.split("\n\n")) {
+            if (!frame.startsWith(header + "\n")) continue;
+            String[] lines = frame.split("\n", -1);
+            assertThat(lines).hasSize(2);
+            assertThat(lines[1]).startsWith("data: ");
+            String payload = lines[1].substring("data: ".length());
+            var parsed = json.readTree(payload);
+            assertThat(payload).isEqualTo(json.writer().without(SerializationFeature.INDENT_OUTPUT)
+                    .writeValueAsString(parsed));
+            data.add(parsed);
+        }
+        return data;
+    }
+
+    private void assertStages(String body, org.assertj.core.groups.Tuple... expected) throws Exception {
+        var stages = eventData(body, "stage");
+        for (var stage : stages) {
+            assertThat(stage.isObject()).isTrue();
+            assertThat(stage.size()).isEqualTo(4);
+            assertThat(stage.path("stage").isTextual()).isTrue();
+            assertThat(stage.path("round").isIntegralNumber()).isTrue();
+            assertThat(stage.path("elapsedMs").isIntegralNumber()).isTrue();
+            assertThat(stage.path("elapsedMs").longValue()).isNotNegative();
+            var code = stage.get("code");
+            assertThat(code).isNotNull();
+            if (!code.isNull()) {
+                assertThat(code.isTextual()).isTrue();
+                assertThat(code.textValue()).isIn(STAGE_CODES);
+            }
+            assertThat(stage.toString()).doesNotContain(PRIVATE_USER, PRIVATE_ARGUMENT, PRIVATE_REPLY);
+        }
+        assertThat(stages).extracting(stage -> stage.path("stage").textValue(), stage -> stage.path("round").intValue(),
+                stage -> stage.get("code").textValue()).containsExactly(expected);
+    }
+
     @Test
     void streamPublishesDecodedReplyPiecesAndReturnsTheValidatedResult() {
+        json.enable(SerializationFeature.INDENT_OUTPUT);
         when(model.stream(any(Prompt.class))).thenReturn(Flux.just(
                 chunk("{ \"reply\" : \"先打开", ""), chunk("资料\\u3002", ""),
                 chunk("\",\"evidence_record_ids\":[],\"evidence_claims\":[]}", "stop")));
@@ -101,9 +194,12 @@ class FocusBuddyChatControllerTest {
                             .content("{\"message\":\"suggest\"}"))
                     .andExpect(status().isOk()).andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM))
                     .andReturn().getResponse();
-            assertThat(response.getContentAsString()).containsSubsequence(
-                    "event: delta", "先打开", "event: delta", "资料。", "event: done", "先打开资料。");
-            assertThat(response.getContentAsString()).doesNotContain("evidence_claims", "event: app_error");
+            String body = response.getContentAsString();
+            assertStages(body, tuple("THINKING", 1, null), tuple("OUTPUT_VALIDATING", 1, null),
+                    tuple("FINALIZING", 1, null));
+            assertThat(body).containsSubsequence("\"stage\":\"THINKING\"", "event: delta", "先打开", "event: delta", "资料。",
+                    "\"stage\":\"OUTPUT_VALIDATING\"", "\"stage\":\"FINALIZING\"", "event: done", "先打开资料。")
+                    .doesNotContain("evidence_claims", "event: app_error");
             verify(model, never()).call(any(Prompt.class));
         });
     }
@@ -111,17 +207,242 @@ class FocusBuddyChatControllerTest {
     @Test
     void streamUsesTheSameToolConfirmationBoundaryAndKeepsArgumentsOutOfEvents() {
         when(model.stream(any(Prompt.class))).thenReturn(Flux.just(tool("create_micro_task",
-                "{\"title\":\"写提纲\",\"steps\":[\"打开资料\",\"列要点\"]}")));
+                "{\"title\":\"写提纲\",\"steps\":[\"打开资料\",\"" + PRIVATE_ARGUMENT + "\"]}")));
         runner(true).run(context -> {
             var mvc = MockMvcBuilders.webAppContextSetup(context).build();
-            String body = mvc.perform(post("/api/focusbuddy/chat/stream").contextPath("/api")
-                            .contentType(MediaType.APPLICATION_JSON).accept(MediaType.TEXT_EVENT_STREAM)
-                            .content("{\"message\":\"create\"}"))
+            String body = mvc.perform(streamRequest(PRIVATE_USER))
                     .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
-            assertThat(body).containsSubsequence("event: tool", "\"phase\":\"running\"", "event: tool",
-                    "\"phase\":\"finished\"", "event: done", "PENDING_CONFIRMATION");
-            assertThat(body.substring(0, body.indexOf("event: done"))).doesNotContain("写提纲", "arguments", "call-1");
+            assertStages(body, tuple("THINKING", 1, null), tuple("TOOL_CALLING", 1, null), tuple("FINALIZING", 1, null));
+            assertThat(body).containsSubsequence("\"stage\":\"TOOL_CALLING\"", "event: tool", "\"phase\":\"running\"",
+                    "event: tool", "\"phase\":\"finished\"", "\"stage\":\"FINALIZING\"", "event: done", "PENDING_CONFIRMATION",
+                    PRIVATE_ARGUMENT);
+            assertThat(body.substring(0, body.indexOf("event: done")))
+                    .doesNotContain("写提纲", PRIVATE_ARGUMENT, "arguments", "call-1");
             verifyNoInteractions(tasks, sessions);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void streamReportsFenceCleanupOrRepairWithOnlyControlledStageData(boolean repair) {
+        if (repair) {
+            when(model.stream(any(Prompt.class))).thenReturn(Flux.just(chunk("{", "stop")),
+                    Flux.just(chunk("{\"reply\":\"" + PRIVATE_REPLY
+                            + "\",\"evidence_record_ids\":[],\"evidence_claims\":[]}", "stop")));
+        } else {
+            String fenced = "```json\n" + AgentContextFixtures.output(PRIVATE_REPLY) + "\n```";
+            when(model.stream(any(Prompt.class))).thenReturn(Flux.just(chunk(fenced, "stop")));
+        }
+        runner(true, new OutputGuardPolicy(!repair, repair ? 1 : 0)).run(context -> {
+            String body = MockMvcBuilders.webAppContextSetup(context).build().perform(streamRequest(PRIVATE_USER))
+                    .andExpect(status().isOk()).andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM))
+                    .andReturn().getResponse().getContentAsString();
+            var thinking = tuple("THINKING", 1, null);
+            var validating = tuple("OUTPUT_VALIDATING", 1, null);
+            if (repair) {
+                assertStages(body, thinking, validating, tuple("OUTPUT_REPAIRING", 2, "REPAIR_INVALID_JSON"),
+                        tuple("OUTPUT_VALIDATING", 2, null), tuple("FINALIZING", 2, null));
+                assertThat(body).doesNotContain("event: delta");
+            } else {
+                assertStages(body, thinking, validating, tuple("OUTPUT_VALIDATING", 1, "CLEANED_FENCE"),
+                        tuple("FINALIZING", 1, null));
+            }
+            assertThat(body).containsSubsequence("\"stage\":\"FINALIZING\"", "event: done", PRIVATE_REPLY)
+                    .doesNotContain("event: app_error");
+        });
+    }
+
+    private static FocusBuddyChatJobResponse job(Status status, Availability availability, ErrorCode error) {
+        return new FocusBuddyChatJobResponse(REQUEST_ID, JOB_ID, CONVERSATION_ID, status, availability, null, error, null);
+    }
+
+    private static FocusBuddyChatJobResponse deliveredJob(Status status) {
+        var summary = status == Status.PARTIALLY_SUCCEEDED
+                ? new FocusBuddyChatJobResponse.SummaryFailure(ErrorCode.INVALID_MODEL_OUTPUT) : null;
+        var reply = new FocusBuddyAgent.Reply("stored reply", List.of(), CONVERSATION_ID, List.of(),
+                FocusBuddyAgent.EvidenceStatus.GENERAL_ADVICE, List.of());
+        return new FocusBuddyChatJobResponse(REQUEST_ID, JOB_ID, CONVERSATION_ID, status, Availability.AVAILABLE,
+                new Delivery(REQUEST_ID, JOB_ID, status, summary, reply), null, summary);
+    }
+
+    @Test
+    void deliverySerializesOneControlledTraceAndJobKeepsItInsideResult() throws Exception {
+        json.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+        var trace = new FocusBuddyAgent.TraceSummary(19, null, 2, 1, 0, false, "PASSED", 4L, 6L, 10L);
+        var reply = new FocusBuddyAgent.Reply(PRIVATE_REPLY,
+                List.of(new FocusBuddyAgent.ToolResult("get_task_status",
+                        json.createObjectNode().put("fixture", PRIVATE_ARGUMENT))),
+                CONVERSATION_ID, List.of(), FocusBuddyAgent.EvidenceStatus.GENERAL_ADVICE, List.of(), trace);
+        var delivery = new Delivery(REQUEST_ID, JOB_ID, Status.SUCCEEDED, null, reply);
+        var job = new FocusBuddyChatJobResponse(REQUEST_ID, JOB_ID, CONVERSATION_ID, Status.SUCCEEDED,
+                Availability.AVAILABLE, delivery, null, null);
+        var body = json.readTree(json.writeValueAsBytes(delivery));
+        var envelope = json.readTree(json.writeValueAsBytes(job));
+        var expected = json.readTree("""
+                {"totalMs":19,"firstRoundModelTtftMs":null,"modelRounds":2,"toolCalls":1,
+                 "repairAttempts":0,"formatCleaned":false,"disposition":"PASSED",
+                 "promptTokens":4,"completionTokens":6,"totalTokens":10}
+                """);
+        assertThat(body.path("reply").asText()).isEqualTo(PRIVATE_REPLY);
+        assertThat(body.path("trace")).isEqualTo(expected);
+        assertThat(body.path("trace").toString()).doesNotContain(PRIVATE_USER, PRIVATE_ARGUMENT, PRIVATE_REPLY);
+        assertThat(envelope.has("trace")).isFalse();
+        assertThat(envelope.path("result")).isEqualTo(body);
+    }
+
+    @Test
+    void deliveryAndJobOmitTraceForLegacyReply() throws Exception {
+        json.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+        var job = deliveredJob(Status.SUCCEEDED);
+        var body = json.readTree(json.writeValueAsBytes(job.result()));
+        var envelope = json.readTree(json.writeValueAsBytes(job));
+
+        assertThat(body.path("reply").asText()).isEqualTo("stored reply");
+        assertThat(body.has("trace")).isFalse();
+        assertThat(envelope.has("trace")).isFalse();
+        assertThat(envelope.path("result")).isEqualTo(body);
+    }
+
+    private void assertUnopenedJobError(int httpStatus, String code) {
+        jobRunner().run(context -> MockMvcBuilders.webAppContextSetup(context).build().perform(jobStreamRequest())
+                .andExpect(status().is(httpStatus)).andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.code").value(code)).andExpect(content().string(not(containsString("event:")))));
+    }
+
+    @Test
+    void conflictingJobKeyReturnsJsonBeforeAnySseFrame() {
+        when(jobs.submit(eq(REQUEST_ID), any(), any(StreamEvents.class))).thenThrow(new RequestKeyConflict());
+
+        assertUnopenedJobError(409, "IDEMPOTENCY_KEY_REUSED");
+    }
+
+    @Test
+    void jobAdmissionRateLimitReturnsJsonBeforeAnySseFrame() {
+        when(jobs.submit(eq(REQUEST_ID), any(), any(StreamEvents.class)))
+                .thenReturn(job(Status.FAILED, Availability.NONE, ErrorCode.USER_RATE_LIMITED));
+
+        assertUnopenedJobError(429, "USER_RATE_LIMITED");
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Status.class, names = {"PENDING", "RUNNING"})
+    void unopenedPendingJobReturnsAcceptedJsonAndLocation(Status jobStatus) {
+        when(jobs.submit(eq(REQUEST_ID), any(), any(StreamEvents.class)))
+                .thenReturn(job(jobStatus, Availability.NONE, null));
+
+        jobRunner().run(context -> MockMvcBuilders.webAppContextSetup(context).build().perform(jobStreamRequest())
+                .andExpect(status().isAccepted()).andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(header().string("Location", "/api/focusbuddy/chat/jobs/" + REQUEST_ID))
+                .andExpect(jsonPath("$.status").value(jobStatus.name())).andExpect(content().string(not(containsString("event:")))));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"EXPIRED,CHAT_RESULT_EXPIRED", "INVALIDATED,CHAT_RESULT_UNAVAILABLE"})
+    void unavailableStoredJobReturnsGoneJsonBeforeAnySseFrame(Availability availability, String code) {
+        when(jobs.submit(eq(REQUEST_ID), any(), any(StreamEvents.class)))
+                .thenReturn(job(Status.SUCCEEDED, availability, null));
+
+        assertUnopenedJobError(410, code);
+    }
+
+    @Test
+    void commitFailureAfterOpeningSseProducesStorageErrorWithoutDone() {
+        when(jobs.submit(eq(REQUEST_ID), any(), any(StreamEvents.class))).thenAnswer(call -> {
+            StreamEvents wire = call.getArgument(2);
+            wire.heartbeat();
+            wire.stage(new StageEvent(THINKING, 1, null, 0));
+            throw new DataAccessResourceFailureException("synthetic private storage detail");
+        });
+
+        assertOpenedJobError("STORAGE_UNAVAILABLE", true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Status.class, names = {"FAILED", "RUNNING"})
+    void openedJobWithoutDeliverableResultProducesAppErrorWithoutDone(Status jobStatus) {
+        when(jobs.submit(eq(REQUEST_ID), any(), any(StreamEvents.class))).thenAnswer(call -> {
+            StreamEvents wire = call.getArgument(2);
+            wire.stage(new StageEvent(THINKING, 1, null, 0));
+            return job(jobStatus, Availability.NONE, jobStatus == Status.FAILED ? ErrorCode.INVALID_MODEL_OUTPUT : null);
+        });
+
+        assertOpenedJobError(jobStatus == Status.FAILED ? "INVALID_MODEL_OUTPUT" : "STORAGE_UNAVAILABLE", false);
+    }
+
+    private void assertOpenedJobError(String code, boolean heartbeat) {
+        jobRunner().run(context -> {
+            String body = MockMvcBuilders.webAppContextSetup(context).build().perform(jobStreamRequest())
+                    .andExpect(status().isOk()).andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM))
+                    .andReturn().getResponse().getContentAsString();
+            if (heartbeat) assertThat(body).startsWith(": keep-alive\n\n");
+            assertStages(body, tuple("THINKING", 1, null));
+            assertThat(body).containsSubsequence("event: stage", "event: app_error")
+                    .doesNotContain("event: done", "synthetic private storage detail");
+            assertThat(eventData(body, "app_error")).singleElement()
+                    .satisfies(error -> assertThat(error.path("code").asText()).isEqualTo(code));
+        });
+    }
+
+    @Test
+    void committedLiveJobDeliversDoneAfterItsStageAndDelta() {
+        when(jobs.submit(eq(REQUEST_ID), any(), any(StreamEvents.class))).thenAnswer(call -> {
+            StreamEvents wire = call.getArgument(2);
+            wire.heartbeat();
+            wire.stage(new StageEvent(THINKING, 1, null, 0));
+            wire.delta("preview");
+            return deliveredJob(Status.SUCCEEDED);
+        });
+
+        jobRunner().run(context -> {
+            String body = MockMvcBuilders.webAppContextSetup(context).build().perform(jobStreamRequest())
+                    .andExpect(status().isOk()).andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM))
+                    .andReturn().getResponse().getContentAsString();
+            assertStages(body, tuple("THINKING", 1, null));
+            assertThat(body).containsSubsequence(": keep-alive", "event: stage", "event: delta", "preview", "event: done")
+                    .doesNotContain("event: app_error");
+            assertDone(body, Status.SUCCEEDED);
+        });
+    }
+
+    @Test
+    void committedLivePartialJobFinalizesTheLastRoundBeforeDone() {
+        when(jobs.submit(eq(REQUEST_ID), any(), any(StreamEvents.class))).thenAnswer(call -> {
+            StreamEvents wire = call.getArgument(2);
+            wire.stage(new StageEvent(THINKING, 1, null, 0));
+            wire.stage(new StageEvent(THINKING, 2, null, 0));
+            return deliveredJob(Status.PARTIALLY_SUCCEEDED);
+        });
+
+        jobRunner().run(context -> {
+            String body = MockMvcBuilders.webAppContextSetup(context).build().perform(jobStreamRequest())
+                    .andExpect(status().isOk()).andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM))
+                    .andReturn().getResponse().getContentAsString();
+            assertStages(body, tuple("THINKING", 1, null), tuple("THINKING", 2, null),
+                    tuple("FINALIZING", 2, "PARTIAL_RESULT"));
+            assertThat(body).containsSubsequence("\"code\":\"PARTIAL_RESULT\"", "event: done")
+                    .doesNotContain("event: app_error");
+            assertDone(body, Status.PARTIALLY_SUCCEEDED);
+        });
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Status.class, names = {"SUCCEEDED", "PARTIALLY_SUCCEEDED"})
+    void coldReplayOfStoredJobSendsOnlyDone(Status jobStatus) {
+        when(jobs.submit(eq(REQUEST_ID), any(), any(StreamEvents.class))).thenReturn(deliveredJob(jobStatus));
+
+        jobRunner().run(context -> {
+            String body = MockMvcBuilders.webAppContextSetup(context).build().perform(jobStreamRequest())
+                    .andExpect(status().isOk()).andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM))
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(body).startsWith("event: done\n").doesNotContain("event: stage", "event: app_error", "event: delta");
+            assertDone(body, jobStatus);
+        });
+    }
+
+    private void assertDone(String body, Status status) throws Exception {
+        assertThat(eventData(body, "done")).singleElement().satisfies(done -> {
+            assertThat(done.path("status").asText()).isEqualTo(status.name());
+            assertThat(done.path("reply").asText()).isEqualTo("stored reply");
         });
     }
 
@@ -179,8 +500,12 @@ class FocusBuddyChatControllerTest {
             var result = MockMvcBuilders.webAppContextSetup(ctx).build().perform(request("{\"message\":\"准备组会 {userId:99}\"}"))
                     .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
                     .andExpect(jsonPath("$.reply").value("先打开组会资料。"))
+                    .andExpect(jsonPath("$.trace.disposition").value("PASSED"))
+                    .andExpect(jsonPath("$.trace.modelRounds").value(1))
+                    .andExpect(jsonPath("$.trace.toolCalls").value(0))
+                    .andExpect(jsonPath("$.trace.firstRoundModelTtftMs").value(nullValue()))
                     .andExpect(jsonPath("$.toolResults").isEmpty()).andReturn().getResponse();
-            assertThat(json.readTree(result.getContentAsByteArray()).size()).isEqualTo(6);
+            assertThat(json.readTree(result.getContentAsByteArray()).size()).isEqualTo(7);
             assertThat(result.getContentAsString()).doesNotContain("private user", "systemPrompt");
         });
         var prompts = org.mockito.ArgumentCaptor.forClass(Prompt.class);
