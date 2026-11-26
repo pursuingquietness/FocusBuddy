@@ -16,16 +16,30 @@ param(
     [string]$NpmCliPath,
     [switch]$Offline,
     [switch]$EvalPostgres,
-    [ValidateSet('agent', 'schedule')]
+    [ValidateSet('agent', 'schedule', 'output-guard')]
     [string]$EvalSuite = 'agent',
     [string]$EvalBaseline,
-    [string]$EvalCompareTo
+    [string]$EvalCompareTo,
+    [string[]]$EvalJvmProps = @(),
+    [string]$EvalOutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $serverRoot = Join-Path $projectRoot 'server'
+if ($EvalJvmProps.Count -and $Mode -ne 'eval') { throw '-EvalJvmProps is only supported in eval mode.' }
+$seenJvmKeys = @{}
+$normalizedEvalJvmProps = @(foreach ($entry in $EvalJvmProps) {
+    $prop = $entry -creplace '^-D', ''
+    if ($prop -cnotmatch '^(?:focusbuddy\.eval\.cleanFence=(?:true|false)|focusbuddy\.eval\.maxRepairs=[01])\z') {
+        throw 'Invalid -EvalJvmProps entry. Use only focusbuddy.eval.cleanFence=true|false or focusbuddy.eval.maxRepairs=0|1.'
+    }
+    $key = ($prop -split '=', 2)[0]
+    if ($seenJvmKeys.ContainsKey($key)) { throw "Duplicate -EvalJvmProps key: $key." }
+    $seenJvmKeys[$key] = $true
+    $prop
+})
 if ($Mode -eq 'help') {
     Write-Output @'
 [HELP] Run from the project root: .\scripts\verify.ps1 <mode>
@@ -76,6 +90,7 @@ $groups = @{
         'com.sharkat.aiagent.focusbuddy.agent.QwenTaskSuggestionModelTest'
         'com.sharkat.aiagent.focusbuddy.agent.QwenScheduleModelTest'
         'com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgentTest'
+        'com.sharkat.aiagent.focusbuddy.agent.AgentOutputGuardTest'
         'com.sharkat.aiagent.focusbuddy.agent.FocusBuddyEvidenceTest'
         'com.sharkat.aiagent.focusbuddy.agent.FocusBuddyPromptContextTest'
         'com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatRequestTest'
@@ -184,6 +199,22 @@ try {
     }
 
     if ($Mode -eq 'eval') {
+        $evalOutputDir = $resultDirectory
+        if ($PSBoundParameters.ContainsKey('EvalOutputDirectory')) {
+            $evalOutputDir = [IO.Path]::GetFullPath($EvalOutputDirectory, $projectRoot)
+            $tmpRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot 'tmp'))
+            $tmpPrefix = $tmpRoot + [IO.Path]::DirectorySeparatorChar
+            if (-not [IO.Path]::TrimEndingDirectorySeparator($evalOutputDir).StartsWith($tmpPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw '-EvalOutputDirectory must be strictly inside the project tmp directory.'
+            }
+            for ($path = $evalOutputDir; $path.Length -ge $tmpRoot.Length; $path = [IO.Path]::GetDirectoryName($path)) {
+                $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw '-EvalOutputDirectory must not traverse a symbolic link or junction inside tmp.'
+                }
+            }
+            New-Item -ItemType Directory -Force -Path $evalOutputDir | Out-Null
+        }
         if (-not $MavenCommand) {
             $installed = Get-Command 'mvn.cmd' -ErrorAction SilentlyContinue
             $MavenCommand = if ($installed) { $installed.Source } else { Join-Path $serverRoot 'mvnw.cmd' }
@@ -194,14 +225,15 @@ try {
         $nodeTool = if ($EvalSuite -eq 'agent') { Resolve-Tool $NodeCommand }
         $exitCode = 1
         $evaluation = & (Join-Path $PSScriptRoot 'agent-eval.ps1') -MavenCommand $mavenTool -NodeCommand $nodeTool `
-            -MavenRepository $MavenRepository -RunId $runId -OutputDirectory $resultDirectory `
-            -WithPostgres:$EvalPostgres -Baseline $EvalBaseline -CompareTo $EvalCompareTo -Suite $EvalSuite
+            -MavenRepository $MavenRepository -RunId $runId -OutputDirectory $evalOutputDir `
+            -WithPostgres:$EvalPostgres -Baseline $EvalBaseline -CompareTo $EvalCompareTo -Suite $EvalSuite `
+            -EvalJvmProps $normalizedEvalJvmProps
         $result.tests = $evaluation.counts.total
         $result.failures = $evaluation.counts.FAIL
         $result.errors = $evaluation.counts.ERROR
         $result.skipped = $evaluation.counts.SKIPPED
         $result.steps += 'Agent evaluation report and Markdown summary generated'
-        Write-Host "Evaluation: $resultDirectory/report.json"
+        Write-Host "Evaluation: $evalOutputDir/report.json"
         if ($evaluation.status -eq 'ERROR') { throw 'Evaluation evidence is incomplete or a runner failed. See report.json.' }
         if ($evaluation.status -eq 'FAIL') { throw 'One or more evaluation assertions failed. See report.json.' }
     } elseif ($Mode -eq 'frontend') {

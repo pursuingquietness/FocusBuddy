@@ -7,13 +7,30 @@ param(
     [switch]$WithPostgres,
     [string]$Baseline,
     [string]$CompareTo,
-    [ValidateSet('agent', 'schedule')]
-    [string]$Suite = 'agent'
+    [ValidateSet('agent', 'schedule', 'output-guard')]
+    [string]$Suite = 'agent',
+    [string[]]$EvalJvmProps = @()
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $root = Split-Path -Parent $PSScriptRoot
+$seenJvmKeys = @{}
+$normalizedJvmProps = @(foreach ($entry in $EvalJvmProps) {
+    $prop = $entry -creplace '^-D', ''
+    if ($prop -cnotmatch '^(?:focusbuddy\.eval\.cleanFence=(?:true|false)|focusbuddy\.eval\.maxRepairs=[01])\z') {
+        throw 'Invalid -EvalJvmProps entry. Use only focusbuddy.eval.cleanFence=true|false or focusbuddy.eval.maxRepairs=0|1.'
+    }
+    $key = ($prop -split '=', 2)[0]
+    if ($seenJvmKeys.ContainsKey($key)) { throw "Duplicate -EvalJvmProps key: $key." }
+    $seenJvmKeys[$key] = $true
+    $prop
+})
+$evalSwitches = [ordered]@{
+    raw = @($normalizedJvmProps)
+    cleanFence = 'focusbuddy.eval.cleanFence=true' -cin $normalizedJvmProps
+    maxRepairs = [int]('focusbuddy.eval.maxRepairs=1' -cin $normalizedJvmProps)
+}
 $dataset = 'server/src/test/resources/focusbuddy/eval/agent-baseline.json'
 $toolData = 'server/src/test/resources/focusbuddy/eval/tool-intent.jsonl'
 $revisionFiles = @('server/src/test/resources/focusbuddy/eval/agent-baseline-v2.json',
@@ -21,6 +38,10 @@ $revisionFiles = @('server/src/test/resources/focusbuddy/eval/agent-baseline-v2.
 if ($Suite -eq 'schedule') {
     $dataset = 'server/src/test/resources/focusbuddy/eval/schedule-specialty.json'
     $toolData = $null
+    $revisionFiles = @()
+} elseif ($Suite -eq 'output-guard') {
+    $dataset = 'server/src/test/resources/focusbuddy/eval/output-guard-suite.json'
+    $toolData = 'server/src/test/resources/focusbuddy/eval/output-guard-compare.jsonl'
     $revisionFiles = @()
 }
 $manifest = Get-Content -LiteralPath $dataset -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -112,7 +133,7 @@ $toolFixtures = @(if ($toolData) { Get-Content -LiteralPath $toolData -Encoding 
 $javaMethods = @{}
 $nodeNames = @()
 $testFiles = @('scripts/agent-eval.ps1', 'scripts/verify.ps1')
-if ($Suite -eq 'agent') { $testFiles += "$testRoot/agent/AgentContextFixtures.java" }
+if ($Suite -in 'agent', 'output-guard') { $testFiles += "$testRoot/agent/AgentContextFixtures.java" }
 else { $testFiles += 'scripts/schedule-eval-metrics.ps1' }
 $selectors = @{}
 $ids = @{}
@@ -176,8 +197,12 @@ $startedAt = [DateTime]::UtcNow.ToString('o')
 Write-Host '[RUN] Selected fixed-response JUnit cases (Maven offline)'
 Push-Location (Join-Path $root 'server')
 try {
-    & $MavenCommand --offline --batch-mode --no-transfer-progress "-Dmaven.repo.local=$MavenRepository" `
-        "-Dtest=$($javaSelectors -join ',')" "-Dsurefire.reportNameSuffix=$RunId" test | Out-Host
+    $mavenArgs = @(if ((Split-Path -Leaf $MavenCommand) -eq 'mvnw.cmd') { '-s'; '.mvn/settings.xml' })
+    $mavenArgs += @('--offline', '--batch-mode', '--no-transfer-progress', "-Dmaven.repo.local=$MavenRepository",
+        "-Dtest=$($javaSelectors -join ',')", "-Dsurefire.reportNameSuffix=$RunId")
+    $mavenArgs += @(foreach ($prop in $normalizedJvmProps) { "-D$prop" })
+    $mavenArgs += 'test'
+    & $MavenCommand @mavenArgs | Out-Host
     $mavenExit = $LASTEXITCODE
 } finally { Pop-Location }
 
@@ -204,9 +229,9 @@ $javaReports = @{}
 foreach ($class in $javaMethods.Keys) {
     $javaReports[$class] = Read-EvalXml "server/target/surefire-reports/TEST-$class-$RunId.xml"
 }
-$nodeReport = Read-EvalXml $nodeFile
+$nodeReport = if ($nodeNames.Count) { Read-EvalXml $nodeFile }
 
-# Project only U2-02's stable fields from the testcase's own stdout.
+# Project only allowlisted fields from the testcase's own stdout.
 $telemetryKeys = @(
     'entryPoint', 'requestId', 'round', 'model', 'status', 'phase', 'elapsedMs', 'finishReason', 'outputChars',
     'toolCalls', 'promptTokens', 'completionTokens', 'totalTokens', 'modelCallStarted', 'responseComplete',
@@ -214,13 +239,15 @@ $telemetryKeys = @(
     'toolCallsUsed', 'toolCallsCharged', 'toolCallBudget', 'toolCallIndex', 'tool', 'executed', 'crossRoundRepeat', 'failureCategory',
     'sameBatchRepeat', 'reused', 'replySource',
     'generationKey', 'modelStatus', 'validation', 'sameGenerationModelCalls', 'conflictAfterModel',
-    'versionConflictAfterModel', 'duplicateModelCallBeforeConflict', 'businessError'
+    'versionConflictAfterModel', 'duplicateModelCallBeforeConflict', 'businessError',
+    'repairAttempt', 'passed', 'violation', 'formatCleaned', 'disposition', 'caseId', 'jobStatus', 'appErrorCode',
+    'repairAttempts', 'modelRounds', 'repairDeltaCount', 'verifiedReplyDelivered', 'streaming'
 )
 function Read-EvalTelemetry($Test) {
     $output = $Test.SelectSingleNode('system-out')
     if (-not $output) { return }
     foreach ($line in ($output.InnerText -split '\r?\n')) {
-        $event = [regex]::Match($line, '\bevent=(focusbuddy_(?:agent_request|model_call|tool_call|schedule_generation)) (?<fields>.+)$')
+        $event = [regex]::Match($line, '\bevent=(focusbuddy_(?:agent_request|model_call|tool_call|schedule_generation|output_guard|output_guard_eval)) (?<fields>.+)$')
         if (-not $event.Success) { continue }
         $fields = [ordered]@{ event = $event.Groups[1].Value }
         foreach ($pair in [regex]::Matches($event.Groups['fields'].Value, '(?:^| )([A-Za-z]+)=([A-Za-z0-9_./:-]+)(?= |$)')) {
@@ -276,6 +303,27 @@ $results = foreach ($case in $caseList) {
     $row.status = if (-not $row.executed) { 'SKIPPED' } elseif ($failed -and $failed.Name -eq 'error') { 'ERROR' }
         elseif ($failed) { 'FAIL' } else { 'PASS' }
     if ($row.status -eq 'SKIPPED') { $row.reason = 'test_runner_skipped' }
+    if ($Suite -eq 'output-guard') {
+        $ev = $row.telemetry | Where-Object event -ceq 'focusbuddy_output_guard_eval' | Select-Object -Last 1
+        if ($ev -and $ev.caseId -ceq $case.id) {
+            $row.outcome = [ordered]@{
+                disposition = $ev.disposition
+                jobStatus = $ev.jobStatus
+                appErrorCode = $(if ($ev.appErrorCode -ceq 'NONE') { $null } else { $ev.appErrorCode })
+                formatCleaned = [bool]$ev.formatCleaned
+                repairAttempts = [int]$ev.repairAttempts
+                modelRounds = [int]$ev.modelRounds
+                toolCalls = [int]$ev.toolCalls
+                replySource = $ev.replySource
+                streaming = [bool]$ev.streaming
+                repairDeltaCount = [int]$ev.repairDeltaCount
+                verifiedReplyDelivered = [bool]$ev.verifiedReplyDelivered
+            }
+        } elseif ($row.status -eq 'PASS') {
+            $row.status = 'ERROR'
+            $row.reason = 'missing_or_mismatched_output_guard_outcome'
+        }
+    }
     if ($failed) {
         $where = [regex]::Match($failed.InnerText, '[A-Za-z0-9_]+\.java:[0-9]+')
         $type = $failed.GetAttribute('type')
@@ -307,6 +355,22 @@ function Measure-Assertions([string]$Tag, [string]$Label, [string]$Verdict) {
 
 if ($Suite -eq 'schedule') {
     . (Join-Path $PSScriptRoot 'schedule-eval-metrics.ps1')
+} elseif ($Suite -eq 'output-guard') {
+    $outcomes = @($results | Where-Object { $_.executed -and $_.outcome } | ForEach-Object outcome)
+    $invalidEvidence = @($outcomes | Where-Object appErrorCode -ceq 'INVALID_EVIDENCE')
+    $streamingRepairs = @($outcomes | Where-Object { $_.streaming -and $_.repairAttempts -gt 0 })
+    $metrics = [ordered]@{
+        totalSucceeded = New-Metric '成功返回' @($outcomes | Where-Object jobStatus -ceq 'SUCCEEDED').Count $outcomes.Count 'case'
+        passedDirectly = New-Metric '直接通过' @($outcomes | Where-Object disposition -ceq 'PASSED').Count $outcomes.Count 'case'
+        cleanedPassed = New-Metric '清洗后通过' @($outcomes | Where-Object disposition -ceq 'CLEANED_PASSED').Count $outcomes.Count 'case'
+        repairedPassed = New-Metric '纠偏后通过' @($outcomes | Where-Object disposition -ceq 'REPAIRED_PASSED').Count $outcomes.Count 'case'
+        rejected = New-Metric '拒绝' @($outcomes | Where-Object disposition -ceq 'REJECTED').Count $outcomes.Count 'case'
+        formatCleanedCount = New-Metric '执行围栏清洗' @($outcomes | Where-Object formatCleaned -eq $true).Count $outcomes.Count 'case'
+        repairTriggeredCount = New-Metric '触发纠偏' @($outcomes | Where-Object repairAttempts -gt 0).Count $outcomes.Count 'case'
+        modelRoundBudgetViolations = New-Metric '超出模型轮次预算' @($outcomes | Where-Object modelRounds -gt 3).Count $outcomes.Count 'case'
+        invalidEvidenceRepairs = New-Metric '最终拒绝非法引用且发生过纠偏' @($invalidEvidence | Where-Object repairAttempts -gt 0).Count $invalidEvidence.Count 'case'
+        repairStreamingDeltaLeaks = New-Metric '流式纠偏轮发出 delta' @($streamingRepairs | Where-Object repairDeltaCount -gt 0).Count $streamingRepairs.Count 'case'
+    }
 } else {
     $structured = @(Select-MetricEvents 'structure' 'focusbuddy_agent_request' | Where-Object {
         $_.status -eq 'REPLIED' -or $_.phase -in 'JSON_PARSE', 'DTO_VALIDATION'
@@ -375,7 +439,7 @@ $status = if ($counts.ERROR -or $runnerError) { 'ERROR' } elseif ($counts.FAIL) 
 
 [xml]$pom = Get-Content -LiteralPath 'server/pom.xml' -Raw -Encoding UTF8
 $configuration = Get-Content -LiteralPath 'server/src/main/resources/application.yml' -Raw -Encoding UTF8
-$configuredModel = [regex]::Match($configuration, '(?m)^\s*model:\s*(qwen[a-zA-Z0-9.-]+)\s*$')
+$configuredModel = [regex]::Match($configuration, '(?m)^\s*model:\s*([a-zA-Z0-9][a-zA-Z0-9._-]*)\s*$')
 $javaProperty = @($javaReports.Values | Where-Object { $_ } | Select-Object -First 1 |
     ForEach-Object { $_.SelectSingleNode('//property[@name="java.version"]') })
 $nodeVersion = if ($nodeNames.Count) { (& $NodeCommand --version).Trim() } else { 'unavailable' }
@@ -384,6 +448,7 @@ $actualModels = @(Select-MetricEvents '' 'focusbuddy_model_call' |
 $report = [ordered]@{
     schemaVersion = 1; runId = $RunId; startedAtUtc = $startedAt; finishedAtUtc = [DateTime]::UtcNow.ToString('o')
     status = $status; suite = $Suite; scope = 'deterministic_fixture_regression'; realQwenCalls = 0
+    evalJvmProps = $evalSwitches
     dataset = @{
         version = $datasetVersion; sha256 = $datasetDigest; inputs = $datasetFiles
         versionDigests = $datasetDigests; assertionRevisions = $assertionRevisions
@@ -448,9 +513,11 @@ $jsonPath = Join-Path $OutputDirectory 'report.json'
 $markdownPath = Join-Path $OutputDirectory 'README.md'
 $report | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $jsonPath -Encoding utf8
 $markdown = @(
-    $(if ($Suite -eq 'schedule') { '# FocusBuddy 日程专项评测' } else { '# FocusBuddy Agent 固定评测' })
+    $(if ($Suite -eq 'output-guard') { '# FocusBuddy Output Guard 对照评测' }
+        elseif ($Suite -eq 'schedule') { '# FocusBuddy 日程专项评测' } else { '# FocusBuddy Agent 固定评测' })
     ''
     "数据集 $datasetVersion，执行号 $RunId。"
+    $(if ($Suite -eq 'output-guard') { "开关 cleanFence=$($evalSwitches.cleanFence)，maxRepairs=$($evalSwitches.maxRepairs)。" })
     "Git HEAD $gitCommit，工作树有未提交变更 $dirty。后端版本 $($report.code.backendVersion)。"
     "受测源码指纹 $codeDigest。"
     ''
@@ -483,6 +550,8 @@ if ($Suite -eq 'agent') { $markdown += @(
     '历史 tool-02、tool-12、cite-real-01 复用了原始输入。供应商响应和工具轨迹缺失，固定响应为合成数据。'
     '逐案例断言、失败位置、请求关联、Token 和耗时见 [report.json](report.json)。'
 )
+} elseif ($Suite -eq 'output-guard') {
+    $markdown += @('', '逐案例处置、计数与请求关联见 [report.json](report.json)。')
 } else {
     $evalDoc = if ($baselineDirectory) { '../../development/LOCAL_DEVELOPMENT.md#固定评测' } else { '../../../../docs/development/LOCAL_DEVELOPMENT.md#固定评测' }
     $markdown += @('', "逐案例断言、请求关联和指标分母的案例 ID 见 [report.json](report.json)。语义质量使用 [人工评判标准](${evalDoc}#日程专项评测-u2-06)。")

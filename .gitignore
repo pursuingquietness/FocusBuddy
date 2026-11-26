@@ -12,6 +12,7 @@ tmp
 !/scripts/test-verify.ps1
 !/scripts/agent-eval.ps1
 !/scripts/schedule-eval-metrics.ps1
+!/scripts/eval_compare_report.py
 /licenses/*
 !/licenses/maven-wrapper-LICENSE.txt
 !/licenses/maven-wrapper-NOTICE.txt

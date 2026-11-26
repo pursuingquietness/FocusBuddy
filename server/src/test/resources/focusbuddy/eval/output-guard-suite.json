@@ -1,0 +1,103 @@
+{
+  "version": "focusbuddy-output-guard-v1",
+  "historySource": "server/src/test/resources/focusbuddy/eval/output-guard-compare.jsonl",
+  "historyReplay": "deterministic_output_guard_single_variable_matrix",
+  "cases": [
+    {
+      "id": "OG-01",
+      "category": "fence_clean",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-01",
+      "input": "给我一个开始学习的建议",
+      "assertion": "单层合法围栏可被清洗，关闭清洗时仅允许用下一轮纯 JSON 纠偏。"
+    },
+    {
+      "id": "OG-02",
+      "category": "fence_prose",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-02",
+      "input": "给我一个简短的复习建议",
+      "assertion": "带围栏外杂文的输出无法清洗，仅可通过纯 JSON 纠偏。"
+    },
+    {
+      "id": "OG-03",
+      "category": "fence_multi",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-03",
+      "input": "告诉我现在可以先做什么",
+      "assertion": "两个独立围栏无法清洗，仅可通过纯 JSON 纠偏。"
+    },
+    {
+      "id": "OG-04",
+      "category": "repair_r1_json",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-04",
+      "input": "给出第一步学习行动",
+      "assertion": "第 1 轮 JSON 截断后仅可纠偏一次。"
+    },
+    {
+      "id": "OG-05",
+      "category": "repair_r1_schema",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-05",
+      "input": "帮我想一个容易开始的动作",
+      "assertion": "第 1 轮缺少 evidence_claims 后仅可纠偏一次。"
+    },
+    {
+      "id": "OG-06",
+      "category": "repair_r2_after_tool",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-06",
+      "input": "查任务 41 的状态，再给我一个建议",
+      "assertion": "执行一次状态查询后第 2 轮 JSON 截断，纠偏占用第 3 轮。"
+    },
+    {
+      "id": "OG-07",
+      "category": "repair_r3_cap",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-07",
+      "input": "查任务 41 的状态和我的偏好",
+      "assertion": "两轮各执行一次工具，第 3 轮 JSON 截断必须拒绝且没有第 4 轮。"
+    },
+    {
+      "id": "OG-08",
+      "category": "evidence_invalid",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-08",
+      "input": "根据过往反馈判断我是否开始",
+      "assertion": "纯 JSON 虚构事件 999，立即拒绝且无纠偏。"
+    },
+    {
+      "id": "OG-09",
+      "category": "evidence_fenced_invalid",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-09",
+      "input": "请根据历史反馈给出带引用的判断",
+      "assertion": "围栏中的虚构事件 999 始终被拒绝，纯格式纠偏也不能使该引用通过。"
+    },
+    {
+      "id": "OG-10",
+      "category": "stream_verified_repair",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-10",
+      "input": "参考学习反馈，告诉我当时是否启动",
+      "assertion": "流式首轮 JSON 截断，纠偏仍走流式且无纠偏 delta，正式正文来自核验事实。"
+    },
+    {
+      "id": "OG-11",
+      "category": "control_clean",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-11",
+      "input": "我现在想学习，先做哪一步",
+      "assertion": "三字段纯 JSON 在全部模式均直接通过。"
+    },
+    {
+      "id": "OG-12",
+      "category": "stream_verified_fence",
+      "selector": "eval.FocusBuddyOutputGuardEvalTest#outputGuardComparison",
+      "fixtureId": "og-12",
+      "input": "根据学习反馈说说我当时有没有开始",
+      "assertion": "核验引用的流式围栏可直接清洗或通过流式纠偏，正式正文来自核验事实。"
+    }
+  ]
+}
