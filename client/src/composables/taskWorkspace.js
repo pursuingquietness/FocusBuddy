@@ -59,6 +59,11 @@ const rankedMode = value => ['custom', 'random'].includes(value)
 const orderVersion = value => Number.isSafeInteger(value) && value >= 0
 
 const positiveNumber = value => Number.isSafeInteger(value) && value > 0
+const nonNegativeInt = value => Number.isSafeInteger(value) && value >= 0
+const optionalNonNegativeInt = value => value == null || nonNegativeInt(value)
+const agentStages = new Set(['THINKING', 'TOOL_CALLING', 'OUTPUT_VALIDATING', 'OUTPUT_REPAIRING', 'FINALIZING'])
+const stageCodes = new Set(['CLEANED_FENCE', 'REPAIR_INVALID_JSON', 'REPAIR_INVALID_SCHEMA', 'EVIDENCE_VERIFIED', 'PARTIAL_RESULT'])
+const traceDispositions = new Set(['PASSED', 'CLEANED_PASSED', 'REPAIRED_PASSED', 'PARTIALLY_SUCCEEDED', 'REJECTED'])
 const taskStatuses = ['TODO', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED']
 const sessionStatuses = ['RUNNING', 'PAUSED', 'ENDED', 'CANCELLED']
 const invalidChat = () => { throw flowError('INVALID_CHAT_RESPONSE') }
@@ -109,6 +114,33 @@ function chatTool(tool, verifiedJob) {
   return { name, kind: 'read', summary: '读取到 ' + result.records.length + ' 条候选历史记录；仅下方经服务端复验的引用可作为依据。' }
 }
 
+function chatTrace(trace) {
+  if (trace == null) return null
+  if (typeof trace !== 'object' || Array.isArray(trace)) invalidChat()
+  if (!nonNegativeInt(trace.totalMs)
+      || !optionalNonNegativeInt(trace.firstRoundModelTtftMs)
+      || !nonNegativeInt(trace.modelRounds)
+      || !nonNegativeInt(trace.toolCalls)
+      || !Number.isSafeInteger(trace.repairAttempts) || (trace.repairAttempts !== 0 && trace.repairAttempts !== 1)
+      || typeof trace.formatCleaned !== 'boolean'
+      || typeof trace.disposition !== 'string' || !traceDispositions.has(trace.disposition)
+      || !optionalNonNegativeInt(trace.promptTokens)
+      || !optionalNonNegativeInt(trace.completionTokens)
+      || !optionalNonNegativeInt(trace.totalTokens)) invalidChat()
+  return {
+    totalMs: trace.totalMs,
+    firstRoundModelTtftMs: trace.firstRoundModelTtftMs ?? null,
+    modelRounds: trace.modelRounds,
+    toolCalls: trace.toolCalls,
+    repairAttempts: trace.repairAttempts,
+    formatCleaned: trace.formatCleaned,
+    disposition: trace.disposition,
+    promptTokens: trace.promptTokens ?? null,
+    completionTokens: trace.completionTokens ?? null,
+    totalTokens: trace.totalTokens ?? null
+  }
+}
+
 function chatResponse(response, verifiedJob = false) {
   if (!validText(text(response?.reply), 4000) || !UUID.test(response?.conversationId) || !Array.isArray(response.toolResults) || response.toolResults.length > 4
       || !Array.isArray(response.evidence_record_ids) || !Array.isArray(response.evidence_records)) invalidChat()
@@ -130,8 +162,10 @@ function chatResponse(response, verifiedJob = false) {
   const partial = verifiedJob && response.status === 'PARTIALLY_SUCCEEDED'
   if (partial && (!tools.some(tool => tool.kind === 'saved') || response.summaryFailure?.stage !== 'AGENT_SUMMARY'
       || !/^[A-Z_]{1,40}$/.test(response.summaryFailure.code))) invalidChat()
+  const trace = chatTrace(response.trace)
   return { role: 'assistant', text: response.reply, tools, evidence, conversationId: response.conversationId,
-    ...(partial ? { summaryFailure: message(flowError(response.summaryFailure.code)) } : {}) }
+    ...(partial ? { summaryFailure: message(flowError(response.summaryFailure.code)) } : {}),
+    ...(trace ? { trace } : {}) }
 }
 
 function identityId(user) {
@@ -487,7 +521,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         storeChat(snapshot)
         options.requestId = snapshot.key
       } else state.chatRetry = { message: input, index }
-      if (streamChat) state.chatPreview = { text: '', tools: [] }
+      if (streamChat) state.chatPreview = { text: '', tools: [], stage: null }
       const response = streamChat
         ? await api.chatStream(request, { ...options, onEvent: event => updateChatPreview(operation, event) })
         : await api.chat(request, options)
@@ -533,6 +567,11 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         const tool = preview.tools.find(tool => tool.name === name && tool.phase === 'running')
         if (tool) tool.phase = 'finished'
       }
+    } else if (type === 'stage' && agentStages.has(data?.stage)) {
+      if (!positiveNumber(data.round) || !nonNegativeInt(data.elapsedMs)) return
+      const code = data.code == null ? null : (stageCodes.has(data.code) ? data.code : null)
+      preview.stage = { stage: data.stage, round: data.round, code, elapsedMs: data.elapsedMs }
+      if (data.stage === 'OUTPUT_REPAIRING') preview.text = ''
     }
   }
 

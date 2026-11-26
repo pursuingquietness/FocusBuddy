@@ -633,6 +633,10 @@ test('identity change blocks task mutations and discards visible data from the f
 const conversation = '65b420cf-75fb-4c8d-9c9f-67c02bb30b28'
 const chatReply = (toolResults = [], extra = {}) => ({ reply: '请核对结果。', toolResults, conversationId: conversation,
   evidence_record_ids: [], evidence_status: 'GENERAL_ADVICE', evidence_records: [], ...extra })
+const repairedTrace = {
+  totalMs: 1240, firstRoundModelTtftMs: 90, modelRounds: 2, toolCalls: 0, repairAttempts: 1,
+  formatCleaned: false, disposition: 'REPAIRED_PASSED', promptTokens: 40, completionTokens: 12, totalTokens: 52
+}
 const candidateKey = '35235885-162c-4cdd-9a1a-e5d3867f3591'
 const pendingTool = (requestId = candidateKey) => ({ toolName: 'create_micro_task', result: { code: 'PENDING_CONFIRMATION',
   pendingAction: { type: 'CREATE_MICRO_TASK', requestId,
@@ -794,6 +798,35 @@ test('only matching server-verified evidence is shown, with decimal string IDs u
   w.state.description = 'Bad evidence'; await w.sendChat()
   assert.equal(w.state.messages.length, 3)
   assert.ok(w.state.error)
+})
+
+test('absent and explicit null TTFT and token counts stay null in the projected trace', async () => {
+  const required = { totalMs: 0, modelRounds: 1, toolCalls: 0, repairAttempts: 0, formatCleaned: false, disposition: 'PASSED' }
+  const expected = { ...required, firstRoundModelTtftMs: null, promptTokens: null, completionTokens: null, totalTokens: null }
+  for (const trace of [required, expected]) {
+    const { workspace: w } = fixture({ chat: async () => chatReply([], { trace }) })
+    await w.open()
+    w.state.description = 'Metrics'
+    await w.sendChat()
+    assert.deepEqual(w.state.messages[1].trace, expected)
+  }
+})
+
+test('malformed trace fields reject the chat response without committing an assistant message', async () => {
+  const invalidFields = {
+    totalMs: -1, firstRoundModelTtftMs: 1.5, modelRounds: '2', toolCalls: -1, repairAttempts: 2,
+    formatCleaned: 'false', disposition: 'UNKNOWN', promptTokens: -1, completionTokens: '12', totalTokens: Number.MAX_SAFE_INTEGER + 1
+  }
+  const invalidTraces = Object.entries(invalidFields).map(([field, value]) => [field, { ...repairedTrace, [field]: value }])
+  for (const [field, trace] of [...invalidTraces, ['array', [repairedTrace]], ['primitive', 'trace']]) {
+    const { workspace: w } = fixture({ chat: async () => chatReply([], { trace }) })
+    await w.open()
+    w.state.description = 'Metrics'
+    await w.sendChat()
+    assert.equal(w.state.error, 'AI 未返回有效答复或引用，请手动重试；任务草稿已保留。', field)
+    assert.deepEqual(w.state.messages.map(entry => [entry.role, entry.status]), [['user', 'failed']], field)
+    assert.equal(w.state.conversationId, null, field)
+  }
 })
 
 test('empty and invalid replies stay failed, retain the draft and never invent an assistant message', async () => {
@@ -994,12 +1027,95 @@ test('app_error after a delta never commits the preview to chat history', async 
 
 const sseFrame = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 const previewFrames = sseFrame('delta', { text: '临时' }) + sseFrame('delta', { text: '内容' })
+const thinkingStage = { stage: 'THINKING', round: 1, code: null, elapsedMs: 0 }
+const repairingStage = { stage: 'OUTPUT_REPAIRING', round: 2, code: 'REPAIR_INVALID_JSON', elapsedMs: 180 }
 const readFixtureEvents = (source, onEvent) => readChatEvents(new ReadableStream({
   start(controller) {
     controller.enqueue(new TextEncoder().encode(source))
     controller.close()
   }
 }), onEvent)
+
+test('a stream with output repair delivers a verified reply', async t => {
+  const provisional = '临时未核验草稿'
+  const record = { event_id: '9223372036854775807', event_time: '2026-11-01T10:00:00Z', event_type: 'USER_REPORTED_NOT_STARTED',
+    task_id: 70, task_title: 'Paper', current_task_status: 'TODO', reported_started: false }
+  const frames = sseFrame('stage', thinkingStage) + sseFrame('delta', { text: provisional })
+    + sseFrame('stage', { ...repairingStage, privateField: 'stage diagnostics' })
+    + sseFrame('stage', { stage: 'FINALIZING', round: 2, code: 'EVIDENCE_VERIFIED', elapsedMs: 240 })
+    + sseFrame('done', chatReply([], {
+      reply: '服务端核验后的正式正文', evidence_status: 'VERIFIED_REFERENCES', evidence_record_ids: [record.event_id],
+      evidence_records: [record], trace: { ...repairedTrace, privateField: 'trace diagnostics' }
+    }))
+  let draft
+  let repairing
+  const { workspace: w } = fixture({
+    chatStream: (_, { onEvent }) => readFixtureEvents(frames, event => {
+      onEvent(event)
+      if (event.type === 'delta') draft = { ...w.state.chatPreview }
+      if (event.data.stage === 'OUTPUT_REPAIRING') repairing = { ...w.state.chatPreview }
+    })
+  }, new Map(), { streamChat: true })
+  await w.open()
+  w.state.description = 'Check my evidence'
+  await w.sendChat()
+
+  await t.test('OUTPUT_REPAIRING immediately clears the draft and projects the stage', () => {
+    assert.equal(draft.text, provisional)
+    assert.equal(draft.stage.stage, 'THINKING')
+    assert.equal(repairing.text, '')
+    assert.deepEqual(repairing.stage, repairingStage)
+  })
+
+  await t.test('done commits the server-verified reply, evidence and projected trace', () => {
+    assert.equal(w.state.chatPreview, null)
+    assert.equal(w.state.messages.length, 2)
+    const entry = w.state.messages[1]
+    assert.equal(entry.role, 'assistant')
+    assert.equal(entry.text, '服务端核验后的正式正文')
+    assert.deepEqual(entry.evidence, [{ eventId: record.event_id, eventTime: record.event_time, taskId: 70, title: 'Paper',
+      status: 'TODO', reportedStarted: false }])
+    assert.deepEqual(entry.trace, repairedTrace)
+  })
+})
+
+test('malformed stages preserve the preview and unknown codes are normalized to null', async () => {
+  const snapshots = []
+  const frames = sseFrame('stage', thinkingStage) + sseFrame('delta', { text: '草稿' })
+    + sseFrame('stage', { ...repairingStage, stage: 'UNKNOWN' })
+    + sseFrame('stage', { ...repairingStage, round: 0 })
+    + sseFrame('stage', { ...repairingStage, elapsedMs: -1 })
+    + sseFrame('stage', { ...thinkingStage, stage: 'OUTPUT_VALIDATING', code: 'private diagnostics' })
+    + sseFrame('done', chatReply())
+  const { workspace: w } = fixture({
+    chatStream: (_, { onEvent }) => readFixtureEvents(frames, event => {
+      onEvent(event)
+      if (event.type === 'stage') snapshots.push({ text: w.state.chatPreview.text, stage: w.state.chatPreview.stage })
+    })
+  }, new Map(), { streamChat: true })
+  await w.open()
+  w.state.description = 'Fixture'
+  await w.sendChat()
+  assert.deepEqual(snapshots, [
+    { text: '', stage: thinkingStage },
+    ...Array.from({ length: 3 }, () => ({ text: '草稿', stage: thinkingStage })),
+    { text: '草稿', stage: { ...thinkingStage, stage: 'OUTPUT_VALIDATING' } }
+  ])
+  assert.equal(w.state.messages[1].role, 'assistant')
+})
+
+test('app_error after OUTPUT_REPAIRING clears the preview and fails the user message', async () => {
+  const { workspace: w } = fixture({
+    chatStream: (_, { onEvent }) => readFixtureEvents(sseFrame('stage', thinkingStage) + previewFrames
+      + sseFrame('stage', repairingStage) + sseFrame('app_error', { code: 'INVALID_EVIDENCE' }), onEvent)
+  }, new Map(), { streamChat: true })
+  await w.open()
+  w.state.description = 'Check my evidence'
+  await w.sendChat()
+  assert.equal(w.state.error, 'AI 回复中的引用未通过校验，请手动重试。')
+  assert.equal(w.state.chatPreview, null)
+  assert.deepEqual(w.state.messages.map(message => [message.role, message.status]), [['user', 'failed']])
+})
 
 test('several deltas and duplicate done frames commit only the first validated reply', async () => {
   const { workspace: w, calls } = fixture({
@@ -1051,16 +1167,23 @@ test('late events from a cancelled request cannot change the active preview or i
   w.state.description = 'Fixture'
   const old = w.sendChat()
   const oldStream = await entries[0].promise
+  oldStream.onEvent({ type: 'stage', data: repairingStage })
+  assert.deepEqual(w.state.chatPreview.stage, repairingStage)
   w.cancelChat()
   w.cancelChat()
   assert.equal(oldStream.signal.aborted, true)
+  assert.equal(w.state.chatPreview, null)
   const next = w.sendChat({ retry: true })
   const nextStream = await entries[1].promise
+  assert.equal(w.state.chatPreview.stage, null)
+  nextStream.onEvent({ type: 'stage', data: thinkingStage })
   nextStream.onEvent({ type: 'delta', data: { text: '当前预览' } })
   oldStream.onEvent({ type: 'delta', data: { text: '过期预览' } })
+  oldStream.onEvent({ type: 'stage', data: repairingStage })
   endings[0].resolve(chatReply([], { reply: '过期回答' }))
   await old
   assert.equal(w.state.chatPreview.text, '当前预览')
+  assert.deepEqual(w.state.chatPreview.stage, thinkingStage)
   endings[1].resolve(chatReply([], { reply: '当前回答' }))
   await next
   assert.deepEqual(w.state.messages.map(message => message.text), ['Fixture', '当前回答'])
@@ -1093,13 +1216,98 @@ test('disposing a workspace aborts the stream and clears the preview before late
 
 const chatJobId = 'f07a7698-b485-4cc2-a259-9e1f23aa2bd3'
 const pendingChatStorage = 'focusbuddy:pending-chat:v1:7'
+const partialTrace = { ...repairedTrace, toolCalls: 1, repairAttempts: 0, disposition: 'PARTIALLY_SUCCEEDED' }
 
 function partialChat(requestId) {
   return { requestId, jobId: chatJobId, conversationId: key, status: 'PARTIALLY_SUCCEEDED',
     reply: '任务已保存，AI 总结未完成。', evidence_record_ids: [], evidence_records: [], evidence_status: 'GENERAL_ADVICE',
     summaryFailure: { stage: 'AGENT_SUMMARY', code: 'GLOBAL_RATE_LIMITED' },
+    trace: { ...partialTrace, privateField: 'trace diagnostics' },
     toolResults: [{ toolName: 'create_micro_task', result: { code: 'SAVED', task: { id: 70, stepCount: 2, status: 'TODO' } } }] }
 }
+
+for (const streamChat of [false, true]) {
+  const channel = streamChat ? 'SSE' : 'HTTP'
+  test(`${channel} idempotent replay preserves the projected trace`, async () => {
+    const requests = []
+    const queries = []
+    const delivery = chatReply([], { requestId: key, jobId: chatJobId, status: 'SUCCEEDED',
+      trace: { ...repairedTrace, privateField: 'trace diagnostics' } })
+    const replay = async (body, { requestId, onEvent }) => {
+      requests.push([body, requestId])
+      if (requests.length === 1) throw new Error('network interrupted')
+      return streamChat ? readFixtureEvents(sseFrame('done', delivery), onEvent) : delivery
+    }
+    const { workspace: w, storage } = fixture({
+      [streamChat ? 'chatStream' : 'chat']: replay,
+      getChatJob: async requestId => { queries.push(requestId); throw failed(404, 'NOT_FOUND') }
+    }, new Map(), { streamChat, chatJobs: true })
+    await w.open()
+    w.state.description = 'Replay my request'
+    await w.sendChat()
+    assert.equal(storage.get(pendingChatStorage), key)
+    await w.sendChat({ retry: true })
+    assert.deepEqual(queries, [key])
+    assert.deepEqual(requests, [[{ message: 'Replay my request' }, key], [{ message: 'Replay my request' }, key]])
+    assert.equal(w.state.messages.length, 2)
+    assert.deepEqual(w.state.messages[1].trace, repairedTrace)
+    assert.equal(storage.has(pendingChatStorage), false)
+  })
+
+  test(`${channel} partial success keeps the saved tool, summary failure and trace`, async () => {
+    const delivery = partialChat(key)
+    const { workspace: w } = fixture({
+      [streamChat ? 'chatStream' : 'chat']: async (_, { onEvent }) =>
+        streamChat ? readFixtureEvents(sseFrame('done', delivery), onEvent) : delivery
+    }, new Map(), { streamChat, chatJobs: true })
+    await w.open()
+    w.state.description = 'Save the task'
+    await w.sendChat()
+    const entry = w.state.messages[1]
+    assert.equal(entry.tools[0].kind, 'saved')
+    assert.match(entry.summaryFailure, /AI 请求较多/)
+    assert.deepEqual(entry.trace, partialTrace)
+  })
+}
+
+test('GET job recovery projects the trace from job.result', async () => {
+  const result = chatReply([], { requestId: key, jobId: chatJobId, status: 'SUCCEEDED',
+    trace: { ...repairedTrace, privateField: 'trace diagnostics' } })
+  const queries = []
+  const { workspace: w, storage } = fixture({
+    getChatJob: async requestId => {
+      queries.push(requestId)
+      return { requestId, jobId: chatJobId, status: 'SUCCEEDED', resultAvailability: 'AVAILABLE', result }
+    }
+  }, new Map([[pendingChatStorage, key]]), { chatJobs: true })
+  await w.open()
+  assert.deepEqual(queries, [key])
+  assert.equal(w.state.messages.length, 1)
+  assert.deepEqual(w.state.messages[0].trace, repairedTrace)
+  assert.equal(storage.has(pendingChatStorage), false)
+})
+
+test('legacy deliveries with omitted or null trace commit directly and from job.result', async () => {
+  for (const extra of [{}, { trace: null }]) {
+    const delivery = chatReply([], { requestId: key, jobId: chatJobId, status: 'SUCCEEDED', ...extra })
+    const options = { chatJobs: true }
+    const direct = fixture({ chat: async () => delivery }, new Map(), options).workspace
+    const recovered = fixture({
+      getChatJob: async requestId => ({ requestId, jobId: chatJobId, status: delivery.status, resultAvailability: 'AVAILABLE', result: delivery })
+    }, new Map([[pendingChatStorage, key]]), options).workspace
+    await direct.open()
+    direct.state.description = 'Legacy result'
+    await direct.sendChat()
+    await recovered.open()
+    for (const [workspace, index] of [[direct, 1], [recovered, 0]]) {
+      const entry = workspace.state.messages[index]
+      assert.equal(workspace.state.error, '')
+      assert.equal(entry.role, 'assistant')
+      assert.equal(entry.trace, undefined)
+      assert.equal(Object.hasOwn(entry, 'trace'), false)
+    }
+  }
+})
 
 test('chat jobs freeze the request UUID and clear it when recovery returns a partial success', async () => {
   const requests = []
@@ -1133,6 +1341,7 @@ test('chat jobs freeze the request UUID and clear it when recovery returns a par
   assert.equal(w.state.messages[1].tools[0].kind, 'saved')
   assert.equal(w.state.messages[1].tools[0].task.id, 70)
   assert.match(w.state.messages[1].summaryFailure, /AI 请求较多/)
+  assert.deepEqual(w.state.messages[1].trace, partialTrace)
   assert.equal(w.state.description, 'Edited independently')
   w.dispose()
 })
@@ -1167,6 +1376,8 @@ test('a refreshed workspace queries only the saved UUID and renders its partial 
   await w.sendChat({ retry: true })
   assert.equal(w.state.messages.length, 1)
   assert.equal(w.state.messages[0].tools[0].kind, 'saved')
+  assert.match(w.state.messages[0].summaryFailure, /AI 请求较多/)
+  assert.deepEqual(w.state.messages[0].trace, partialTrace)
   assert.equal(w.state.chatRetry, null)
   assert.equal(storage.has(pendingChatStorage), false)
   w.dispose()

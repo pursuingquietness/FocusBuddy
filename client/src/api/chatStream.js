@@ -32,7 +32,7 @@ export async function readChatEvents(body, onEvent = () => {}) {
               const code = typeof value.code === 'string' && /^[A-Z_]{1,40}$/.test(value.code) ? value.code : 'INVALID_CHAT_RESPONSE'
               throw Object.assign(streamError(code), { data: value })
             }
-            if (type !== 'delta' && type !== 'tool') throw streamError('INVALID_CHAT_RESPONSE')
+            if (type !== 'delta' && type !== 'tool' && type !== 'stage') throw streamError('INVALID_CHAT_RESPONSE')
             onEvent({ type, data: value })
           }
           type = ''

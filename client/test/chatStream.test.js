@@ -12,16 +12,38 @@ function body(source, step = 3) {
   })
 }
 
-test('decodes split UTF-8 and CRLF SSE frames and reports deltas before the terminal reply', async () => {
+test('decodes split UTF-8 and CRLF frames and forwards stages, deltas and tools before done', async () => {
   const seen = []
-  const result = await readChatEvents(body(': ready\r\n\r\nevent: delta\r\ndata: {"text":"先打开"}\r\n\r\n'
+  const thinking = { stage: 'THINKING', round: 1, code: null, elapsedMs: 0 }
+  const finalizing = { stage: 'FINALIZING', round: 1, code: 'EVIDENCE_VERIFIED', elapsedMs: 140 }
+  const result = await readChatEvents(body(': ready\r\n\r\n'
+    + `event: stage\r\ndata: ${JSON.stringify(thinking)}\r\n\r\n`
+    + 'event: delta\r\ndata: {"text":"先打开"}\r\n\r\n'
     + 'event: tool\ndata: {"toolName":"get_task_status",\ndata: "phase":"running"}\n\n'
-    + 'event: done\ndata: {"reply":"先打开"}\n\n'), event => seen.push(event))
+    + `event: stage\r\ndata: ${JSON.stringify(finalizing)}\r\n\r\n`
+    + 'event: done\ndata: {"reply":"先打开"}\n\n', 1), event => seen.push(event))
   assert.deepEqual(seen, [
+    { type: 'stage', data: thinking },
     { type: 'delta', data: { text: '先打开' } },
-    { type: 'tool', data: { toolName: 'get_task_status', phase: 'running' } }
+    { type: 'tool', data: { toolName: 'get_task_status', phase: 'running' } },
+    { type: 'stage', data: finalizing }
   ])
   assert.deepEqual(result, { reply: '先打开' })
+})
+
+test('stage frames enforce the 64 KB limit', async () => {
+  const source = `event: stage\ndata: {"stage":"THINKING","padding":"${'x'.repeat(65536)}"}\n\n`
+  for (const step of [4096, source.length]) {
+    await assert.rejects(readChatEvents(body(source, step), () => assert.fail('Oversized frame was forwarded')),
+      { code: 'INVALID_CHAT_RESPONSE' })
+  }
+})
+
+test('rejects malformed or non-object stage JSON and unknown event types', async () => {
+  for (const frame of ['stage\ndata: null', 'stage\ndata: []', 'stage\ndata: "THINKING"', 'stage\ndata: {', 'debug\ndata: {}']) {
+    await assert.rejects(readChatEvents(body(`event: ${frame}\n\n`), () => assert.fail('Invalid frame was forwarded')),
+      { code: 'INVALID_CHAT_RESPONSE' })
+  }
 })
 
 test('rejects disconnect and server error even after an incremental reply', async () => {

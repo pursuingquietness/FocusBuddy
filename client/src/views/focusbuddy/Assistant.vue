@@ -25,9 +25,45 @@ function trackScroll() {
   const log = conversation.value
   if (log) followTail = log.scrollHeight - log.scrollTop - log.clientHeight < 48
 }
-watch([() => state.messages.length, () => state.chatPreview?.text, () => state.chatPreview?.tools.length], () => {
+watch([
+  () => state.messages.length, () => state.chatPreview?.text,
+  () => state.chatPreview?.tools.length, () => state.chatPreview?.stage?.stage
+], () => {
   if (followTail && conversation.value) conversation.value.scrollTop = conversation.value.scrollHeight
 }, { flush: 'post' })
+
+const stageLabels = {
+  THINKING: '正在思考…',
+  TOOL_CALLING: '正在调用业务工具…',
+  OUTPUT_VALIDATING: '正在校验输出…',
+  OUTPUT_REPAIRING: '正在重新校验输出格式…',
+  FINALIZING: '正在整理最终回复…'
+}
+const dispositionLabels = {
+  PASSED: '正常通过',
+  CLEANED_PASSED: '格式清洗后通过',
+  REPAIRED_PASSED: '纠偏后通过',
+  PARTIALLY_SUCCEEDED: '部分成功',
+  REJECTED: '已拒绝'
+}
+
+function previewStageLabel(stage) {
+  if (!Object.hasOwn(stageLabels, stage.stage)) return ''
+  const base = stageLabels[stage.stage]
+  return stage.round > 1 ? `第 ${stage.round} 轮 · ${base}` : base
+}
+
+function formatDurationMs(ms) {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms}ms`
+}
+
+function formatTokenUsage(trace) {
+  if (trace.totalTokens == null) return '未上报'
+  if (trace.promptTokens != null && trace.completionTokens != null) {
+    return `${trace.totalTokens}（输入 ${trace.promptTokens} / 输出 ${trace.completionTokens}）`
+  }
+  return String(trace.totalTokens)
+}
 </script>
 
 <template>
@@ -72,10 +108,26 @@ watch([() => state.messages.length, () => state.chatPreview?.text, () => state.c
               <p v-if="entry.summaryFailure" class="fp-caption">总结未完成 · {{ entry.summaryFailure }}</p>
               <section v-if="entry.evidence?.length" class="fp-quiet-note" aria-label="服务端已验证的历史引用"><h3>已核验的历史记录</h3><div v-for="record in entry.evidence" :key="record.eventId" class="fp-evidence-record"><p>事件 #{{ record.eventId }} · {{ formatTaskDate(record.eventTime) }}</p><RouterLink :to="{ name: 'focusbuddy-history', query: { taskId: String(record.taskId), eventId: record.eventId } }">读取此事件的真实详情</RouterLink><p>{{ record.title }} · 当前{{ statusLabels[record.status] }} · 用户自述{{ record.reportedStarted ? '已启动' : '未启动' }}</p></div></section>
               <p v-else-if="entry.role === 'assistant'" class="fp-caption">一般建议，本条回复没有已验证的历史引用。</p>
+              <details v-if="entry.role === 'assistant' && entry.trace" class="fp-trace-summary">
+                <summary class="fp-caption">
+                  执行摘要 · 耗时 {{ formatDurationMs(entry.trace.totalMs) }}
+                  <template v-if="entry.trace.firstRoundModelTtftMs != null"> · 首轮 TTFT {{ formatDurationMs(entry.trace.firstRoundModelTtftMs) }}</template>
+                  · 处置状态 {{ dispositionLabels[entry.trace.disposition] }}
+                </summary>
+                <p class="fp-caption fp-trace-details">
+                  耗时 {{ formatDurationMs(entry.trace.totalMs) }}
+                  <template v-if="entry.trace.firstRoundModelTtftMs != null"> · 首轮模型 TTFT {{ formatDurationMs(entry.trace.firstRoundModelTtftMs) }}</template>
+                  · 模型轮次 {{ entry.trace.modelRounds }} · 工具调用 {{ entry.trace.toolCalls }}
+                  <template v-if="entry.trace.repairAttempts > 0"> · 纠偏次数 {{ entry.trace.repairAttempts }}</template>
+                  <template v-if="entry.trace.formatCleaned"> · 已清洗围栏</template>
+                  · Token {{ formatTokenUsage(entry.trace) }} · 处置状态 {{ dispositionLabels[entry.trace.disposition] }}
+                </p>
+              </details>
             </article>
           </div>
           <article v-if="state.chatPreview" class="fp-message" aria-label="生成预览" aria-live="off">
             <div class="fp-message-label"><WorkspaceIcon name="spark" />生成中，尚未核验</div>
+            <p v-if="state.chatPreview.stage" class="fp-caption fp-stage-label">{{ previewStageLabel(state.chatPreview.stage) }}</p>
             <p v-if="state.chatPreview.text" class="fp-message-text">{{ state.chatPreview.text }}</p>
             <ul v-if="state.chatPreview.tools.length" class="fp-caption">
               <li v-for="(tool, index) in state.chatPreview.tools" :key="index">{{ tool.name }} · {{ tool.phase === 'running' ? '执行中' : '已返回' }}</li>
@@ -142,4 +194,8 @@ watch([() => state.messages.length, () => state.chatPreview?.text, () => state.c
 .fp-tool-result, .fp-evidence-record { margin-top: 16px; overflow-wrap: anywhere; }
 .fp-tool-error { border-left: 2px solid var(--fb-text-muted); padding-left: 16px; }
 .fp-candidate-steps { padding-left: 20px; margin: 12px 0; }
+.fp-stage-label { margin: 0 0 8px; }
+.fp-trace-summary { width: fit-content; max-width: 100%; margin-top: 12px; padding: 4px 10px; border: 1px solid var(--fb-border); border-radius: var(--fb-radius-control); }
+.fp-trace-summary summary { margin-top: 0; cursor: pointer; }
+.fp-trace-details { margin: 4px 0 0; }
 </style>
