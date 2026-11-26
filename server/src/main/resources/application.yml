@@ -40,7 +40,7 @@ spring:
       api-key: ${DASHSCOPE_API_KEY:not-configured}
       chat:
         options:
-          model: qwen3.8-flash
+          model: deepseek-v4.1-flash
           # 此模型需走多模态接口；切换纯文本模型时应设为 false。
           multi-model: true
           enable-thinking: false
