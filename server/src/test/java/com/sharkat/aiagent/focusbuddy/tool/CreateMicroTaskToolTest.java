@@ -132,10 +132,16 @@ class CreateMicroTaskToolTest {
             var tool = callback(ctx);
             var schema = read(tool.getToolDefinition().inputSchema());
             assertThat(schema.path("properties").properties()).extracting(Map.Entry::getKey)
-                    .containsExactlyInAnyOrder("title", "category", "steps");
+                    .containsExactlyInAnyOrder("title", "category", "steps", "paths");
             assertThat(schema.path("required")).containsExactlyInAnyOrder(json.getNodeFactory().textNode("title"),
                     json.getNodeFactory().textNode("steps"));
             assertThat(schema.path("additionalProperties").asBoolean(true)).isFalse();
+            var pathSchema = schema.path("properties").path("paths").path("items");
+            assertThat(pathSchema.path("properties").properties()).extracting(Map.Entry::getKey)
+                    .containsExactlyInAnyOrder("label", "approach", "title", "category", "steps");
+            assertThat(pathSchema.path("required")).containsExactlyInAnyOrder(json.getNodeFactory().textNode("label"),
+                    json.getNodeFactory().textNode("approach"), json.getNodeFactory().textNode("steps"));
+            assertThat(pathSchema.path("additionalProperties").asBoolean(true)).isFalse();
             assertThat(tool.getToolMetadata().returnDirect()).isFalse();
         });
     }
@@ -152,8 +158,91 @@ class CreateMicroTaskToolTest {
             assertThat(action.path("candidate").path("title").asText()).isEqualTo("Prepare meeting");
             assertThat(action.path("candidate").path("category").asText()).isEqualTo("general");
             assertThat(action.path("candidate").path("steps").get(0).asText()).isEqualTo("Read notes");
+            assertThat(action.has("paths")).isFalse();
             assertThat(result.toString()).doesNotContain("private user", "userId", "fingerprint");
         });
+        verifyNoInteractions(users, tasks, sessions, events, transactions);
+    }
+
+    @Test
+    void returnsNormalizedPathOptionsAlongsideTheExplicitDefaultCandidate() {
+        enabled().run(ctx -> {
+            var result = read(callback(ctx).call("""
+                    {"title":" Prepare meeting ","category":" work ","steps":["List topics","Draft an agenda"],"paths":[
+                      {"label":" Agenda first ","approach":" Outline the discussion. ","steps":[" List topics ","Draft an agenda"]},
+                      {"label":"Slide rehearsal","approach":"Rehearse with a short deck.","title":" Rehearse meeting ",
+                       "category":" presentation ","steps":["Build slides","Practice aloud"]},
+                      {"label":"Ask participants","approach":"Collect attendee priorities.","title":null,"category":null,
+                       "steps":["Send a question","Summarize replies"]}
+                    ]}
+                    """));
+            assertThat(result.path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
+            var action = result.path("pendingAction");
+            assertThat(action.path("paths")).isEqualTo(read("""
+                    [
+                      {"label":"Agenda first","approach":"Outline the discussion.","title":"Prepare meeting",
+                       "category":"work","steps":["List topics","Draft an agenda"]},
+                      {"label":"Slide rehearsal","approach":"Rehearse with a short deck.","title":"Rehearse meeting",
+                       "category":"presentation","steps":["Build slides","Practice aloud"]},
+                      {"label":"Ask participants","approach":"Collect attendee priorities.","title":"Prepare meeting",
+                       "category":"work","steps":["Send a question","Summarize replies"]}
+                    ]
+                    """));
+            assertThat(action.path("candidate").path("title").asText()).isEqualTo("Prepare meeting");
+            assertThat(action.path("candidate").path("category").asText()).isEqualTo("work");
+            assertThat(action.path("candidate").path("steps")).isEqualTo(read("[\"List topics\",\"Draft an agenda\"]"));
+        });
+        verifyNoInteractions(users, tasks, sessions, events, transactions);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", ",\"steps\":null"})
+    void defaultsMissingOrNullRootStepsToTheFirstPath(String rootSteps) {
+        enabled().run(ctx -> {
+            var result = read(callback(ctx).call("""
+                    {"title":" Prepare meeting "%s,"paths":[
+                      {"label":"Slides","approach":"Present a draft.","title":"Prepare slides",
+                       "category":" work ","steps":[" Read notes ","Write slides"]}
+                    ]}
+                    """.formatted(rootSteps)));
+            assertThat(result.path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
+            var action = result.path("pendingAction");
+            var candidate = action.path("candidate");
+            assertThat(candidate.path("title").asText()).isEqualTo("Prepare meeting");
+            assertThat(candidate.path("category").asText()).isEqualTo("work");
+            assertThat(candidate.path("steps")).isEqualTo(read("[\"Read notes\",\"Write slides\"]"))
+                    .isEqualTo(action.path("paths").get(0).path("steps"));
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "[]", "[{},{},{},{}]", "{}", "[null]",
+            """
+            [{"label":"Slides","approach":"Prepare a deck.","steps":["Open","Draft"]},
+             {"label":" slides ","approach":"Make notes.","steps":["Read","Summarize"]}]
+            """,
+            "[{\"label\":\"Slides\",\"approach\":\"  \",\"steps\":[\"Open\",\"Draft\"]}]",
+            "[{\"label\":\"Slides\",\"approach\":\"Make slides.\",\"steps\":[\"Open\"]}]",
+            "[{\"label\":\"Slides\",\"approach\":\"Make slides.\",\"steps\":[\"Open\",2]}]",
+            "[{\"label\":\"Slides\",\"approach\":\"Make slides.\",\"steps\":[\"Open\",\"  \"]}]",
+            "[{\"label\":\"Slides\",\"approach\":\"Make slides.\",\"steps\":[\"Open\",\"Draft\"],\"confirmed\":true}]"
+    })
+    void rejectsInvalidPathOptions(String paths) {
+        enabled().run(ctx -> assertThat(read(callback(ctx).call("""
+                {"title":"Prepare meeting","steps":["Read notes","Write slides"],"paths":%s}
+                """.formatted(paths))).path("code").asText()).isEqualTo("INVALID_ARGUMENT"));
+        verifyNoInteractions(users, tasks, sessions, events, transactions);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"[]", "[\"Read notes\",false]", "[\"Read notes\",\" \"]"})
+    void rejectsInvalidExplicitRootStepsEvenWithAValidPath(String steps) {
+        enabled().run(ctx -> assertThat(read(callback(ctx).call("""
+                {"title":"Prepare meeting","steps":%s,"paths":[
+                  {"label":"Slides","approach":"Prepare a deck.","steps":["Read notes","Write slides"]}
+                ]}
+                """.formatted(steps))).path("code").asText()).isEqualTo("INVALID_ARGUMENT"));
         verifyNoInteractions(users, tasks, sessions, events, transactions);
     }
 
@@ -222,6 +311,31 @@ class CreateMicroTaskToolTest {
         verify(tasks).insertIfAbsent(7, command(), command().fingerprint());
         verify(events).insertTaskCreated(eq(7L), eq(new CreationEventPayload.TaskCreated(1, "TODO", "USER_CONFIRMATION", 41, List.of(11L, 12L))));
         verifyNoInteractions(sessions);
+    }
+
+    @Test
+    void onlyTheDefaultCandidateCanMatchBackendConfirmationWithPathsPresent() {
+        var alternative = new CreateTaskCommand(KEY, "Prepare meeting", null, List.of("List topics", "Draft an agenda"));
+        successfulInsert();
+        enabled().run(ctx -> {
+            var tool = callback(ctx);
+            String input = """
+                    {"title":"Prepare meeting","steps":["Read notes","Write slides"],"paths":[
+                      {"label":"Agenda","approach":"Outline the discussion.","steps":["List topics","Draft an agenda"]},
+                      {"label":"Slides","approach":"Present a draft.","steps":["Read notes","Write slides"]}
+                    ]}
+                    """;
+            var pending = read(tool.call(input, trustedContext(ctx, alternative)));
+            assertThat(pending.path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
+            assertThat(pending.path("pendingAction").path("paths")).hasSize(2);
+            verifyNoInteractions(users, tasks, sessions, events, transactions);
+
+            var saved = read(tool.call(input, trustedContext(ctx, command())));
+            assertThat(saved.path("code").asText()).isEqualTo("SAVED");
+            assertThat(saved.path("pendingAction").isNull()).isTrue();
+        });
+        verify(tasks).insertIfAbsent(7, command(), command().fingerprint());
+        verify(tasks, never()).insertIfAbsent(7, alternative, alternative.fingerprint());
     }
 
     @Test

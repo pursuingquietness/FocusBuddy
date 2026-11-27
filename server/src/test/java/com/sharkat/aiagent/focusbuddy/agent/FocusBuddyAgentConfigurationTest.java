@@ -465,6 +465,29 @@ class FocusBuddyAgentConfigurationTest {
     }
 
     @Test
+    void customAndLegacyModelFactoriesSendTheirOwnTokenLimits() {
+        var chat = chat(false);
+        var configured = FocusBuddyAgentConfiguration.createModel(connection(), chat, transport, 3072);
+        var legacy = FocusBuddyAgentConfiguration.createModel(connection(), chat, transport);
+
+        configured.call(new Prompt("Plan multiple tasks"));
+        legacy.call(new Prompt("Plan a task"));
+
+        assertThat(requests).extracting(request -> request.path("parameters").path("max_tokens").asInt())
+                .containsExactly(3072, 1536);
+        assertThat(chat.getOptions().getMaxTokens()).isEqualTo(9000);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {511, 4097})
+    void rejectsAgentTokenLimitsOutsideTheSupportedRange(int maxTokens) {
+        assertThatThrownBy(() -> FocusBuddyAgentConfiguration.createModel(connection(), chat(false), transport, maxTokens))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxTokens must be between 512 and 4096");
+        assertThat(requests).isEmpty();
+    }
+
+    @Test
     void nativeProviderCanRequestTheNoArgumentPreferenceToolAndReceiveItsStructuredResult() {
         requestedTool = "get_user_preferences";
         var model = FocusBuddyAgentConfiguration.createModel(connection(), chat(false), transport);

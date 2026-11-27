@@ -978,10 +978,45 @@ class FocusBuddyAgentTest {
 
         var result = agent(Duration.ofSeconds(3), callbacks).chat("plan this");
         assertThat(result.toolResults()).hasSize(1);
+        assertThat(result.reply()).isEqualTo("候选任务尚未保存，请核对并通过任务确认接口明确保存。");
         assertThat(result.toolResults().getFirst().result().path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
         verifyNoInteractions(tasks);
         verify(model).call(any(Prompt.class));
         assertThat(logs.getAll()).containsPattern("toolCallIndex=2 .*executed=false .*sameBatchRepeat=true reused=true");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 3, 4})
+    void returnsEveryDistinctMultiPathCandidateFromOneModelRound(int taskCount) {
+        var callbacks = tools(() -> "{}");
+        callbacks[1] = new CreateMicroTaskTool(() -> new AppUser(7, "fixture", UserStatus.ACTIVE), new ObjectMapper());
+        var calls = new ArrayList<AssistantMessage.ToolCall>();
+        for (int i = 1; i <= taskCount; i++) {
+            calls.add(call("proposal-" + i, "create_micro_task", """
+                    {"title":"Plan","steps":["Open","Read"],"paths":[
+                      {"label":"Read first","approach":"Review the source.","steps":["Open","Read"]},
+                      {"label":"Action first","approach":"Start from a concrete action.","steps":["Try option %d","Record the result"]}
+                    ]}
+                    """.formatted(i)));
+        }
+        when(model.call(any(Prompt.class))).thenReturn(requested(calls));
+
+        var result = agent(Duration.ofSeconds(3), callbacks).chat("Break down my independent tasks");
+        assertThat(result.reply()).contains("候选任务尚未保存", "共 " + taskCount + " 个大任务");
+        assertThat(result.toolResults()).hasSize(taskCount);
+        var requestIds = new ArrayList<String>();
+        for (int i = 0; i < taskCount; i++) {
+            var tool = result.toolResults().get(i);
+            assertThat(tool.toolName()).isEqualTo("create_micro_task");
+            assertThat(tool.result().path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
+            var action = tool.result().path("pendingAction");
+            assertThat(action.path("candidate").path("title").asText()).isEqualTo("Plan");
+            assertThat(action.path("paths")).hasSize(2);
+            assertThat(action.path("paths").get(1).path("steps").get(0).asText()).isEqualTo("Try option " + (i + 1));
+            requestIds.add(action.path("requestId").asText());
+        }
+        assertThat(requestIds).doesNotHaveDuplicates();
+        verify(model).call(any(Prompt.class));
     }
 
     @Test

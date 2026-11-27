@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readChatEvents } from '../src/api/chatStream.js'
-import { createTaskWorkspace } from '../src/composables/taskWorkspace.js'
+import { clearAssistantSessions, createTaskWorkspace } from '../src/composables/taskWorkspace.js'
 import { orderedSteps, fromLocalDeadline, toLocalDeadline, isOverdue } from '../src/constants/taskDeadlines.js'
 
 const user = { id: 7, displayName: 'Test A', identityMode: 'LOCAL_DEVELOPMENT' }
@@ -1381,4 +1381,358 @@ test('a refreshed workspace queries only the saved UUID and renders its partial 
   assert.equal(w.state.chatRetry, null)
   assert.equal(storage.has(pendingChatStorage), false)
   w.dispose()
+})
+
+const assistantStorageKey = 'focusbuddy:assistant-session:v1:7'
+const pendingTaskStorageKey = 'focusbuddy:pending-task:v1:7'
+const secondCandidateKey = '35235885-162c-4cdd-9a1a-e5d3867f3592'
+const completionPaths = [
+  { label: '  Outline  ', approach: '  Start with a short outline.  ', steps: ['List points', 'Write a heading'] },
+  { label: 'Read', approach: 'Begin with the source.', title: 'Read the source', category: 'reading', steps: ['Read the abstract', 'Mark one sentence'] }
+]
+
+function pathTool(requestId, paths) {
+  const tool = pendingTool(requestId)
+  tool.result.pendingAction.paths = paths
+  return tool
+}
+
+function assistantFixture(overrides = {}, storage = new Map(), options = {}) {
+  return fixture(overrides, storage, {
+    assistantSession: true,
+    createRequestKey: () => crypto.randomUUID(),
+    storage: {
+      getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v),
+      removeItem: k => storage.delete(k), keys: () => storage.keys()
+    },
+    ...options
+  })
+}
+
+test('assistant restores conversation, queued drafts, selected path and checkboxes after reopening', async () => {
+  const requests = []
+  const { workspace: w, storage } = assistantFixture({ chat: async request => {
+    requests.push(request)
+    return chatReply([pathTool(candidateKey, completionPaths), pendingTool(secondCandidateKey)])
+  } })
+  await w.open()
+  w.state.description = 'Help plan two tasks'
+  await w.sendChat()
+  assert.deepEqual(w.state.candidateQueue.map(item => item.id), [candidateKey, secondCandidateKey])
+  assert.equal(w.state.activeQueueId, candidateKey)
+  assert.deepEqual(w.state.messages[1].tools[0].paths[0], {
+    label: 'Outline', approach: 'Start with a short outline.', title: 'Agent task', category: 'study', steps: ['List points', 'Write a heading']
+  })
+  w.state.draft.title = 'My outline'
+  w.state.draft.deadlineAt = '2026-11-29T10:00:00.000Z'
+  w.setDraftStepDeadline(1, '2026-11-29T09:30:00.000Z')
+  w.selectQueuePath(candidateKey, 1)
+  w.state.draft.steps[0] = 'Read the first section instead'
+  w.toggleQueueChecked(secondCandidateKey)
+  w.state.description = 'A follow-up draft'
+  w.dispose()
+
+  const { workspace: restored } = assistantFixture({ chat: async request => {
+    requests.push(request)
+    return chatReply([pendingTool(candidateKey), pendingTool(secondCandidateKey)])
+  } }, storage)
+  await restored.open()
+  assert.equal(restored.state.conversationId, conversation)
+  assert.equal(restored.state.description, 'A follow-up draft')
+  assert.deepEqual(restored.state.messages.map(entry => entry.role), ['user', 'assistant'])
+  assert.deepEqual(restored.state.candidateQueue.map(item => item.checked), [true, false])
+  assert.equal(restored.state.candidateQueue[0].selectedPathIndex, 1)
+  assert.equal(restored.state.draft.steps[0], 'Read the first section instead')
+  restored.selectQueuePath(candidateKey, 0)
+  assert.deepEqual(restored.state.draft, { title: 'My outline', category: 'study', steps: ['List points', 'Write a heading'],
+    deadlineAt: '2026-11-29T10:00:00.000Z', stepDeadlines: [null, '2026-11-29T09:30:00.000Z'] })
+  await restored.sendChat()
+  assert.deepEqual(requests[1], { message: 'A follow-up draft', conversationId: conversation })
+  assert.equal(restored.state.candidateQueue.length, 2)
+  await restored.useChatCandidate(secondCandidateKey)
+  assert.equal(restored.state.activeQueueId, secondCandidateKey)
+})
+
+test('invalid completion paths fall back to the validated primary candidate', async () => {
+  const invalidPaths = [
+    { ...completionPaths[0] },
+    [],
+    [...completionPaths, completionPaths[0], completionPaths[1]],
+    [completionPaths[0], { ...completionPaths[1], label: 'outline' }],
+    [null],
+    [{ ...completionPaths[0], label: '😀'.repeat(41) }],
+    [{ ...completionPaths[0], approach: '字'.repeat(201) }],
+    [{ ...completionPaths[0], steps: ['Only one step'] }]
+  ]
+  for (const paths of invalidPaths) {
+    const { workspace: w } = assistantFixture({ chat: async () => chatReply([pathTool(candidateKey, paths)]) })
+    await w.open()
+    w.state.description = 'Plan a task'
+    await w.sendChat()
+    assert.equal(w.state.messages[1].tools[0].paths, undefined)
+    assert.deepEqual(w.state.candidateQueue[0].paths[0], {
+      label: '', approach: '', draft: { title: 'Agent task', category: 'study', steps: ['Open paper', 'Write a question'] }
+    })
+  }
+})
+
+test('manual and suggested queue items can be edited, discarded and restored independently', async () => {
+  const { workspace: w } = assistantFixture()
+  await w.open()
+  w.addManualQueueItem()
+  const manual = w.state.activeQueueId
+  w.state.draft.title = 'My manual task'
+  w.state.description = 'Plan a meeting'
+  await w.generate()
+  const suggested = w.state.activeQueueId
+  assert.notEqual(suggested, manual)
+  assert.deepEqual(w.state.candidateQueue.map(item => item.source), ['manual', 'suggestion'])
+  assert.equal(w.state.suggestion.reason, candidate.reason)
+  w.discardQueueItem(suggested)
+  assert.equal(w.state.candidateQueue[1].status, 'discarded')
+  assert.equal(w.state.candidateQueue[1].checked, false)
+  w.selectQueueItem(manual)
+  assert.equal(w.state.draft.title, 'My manual task')
+  w.restoreQueueItem(suggested)
+  assert.equal(w.state.activeQueueId, suggested)
+  assert.equal(w.state.draft.title, candidate.title)
+  assert.equal(w.state.candidateQueue[1].checked, true)
+})
+
+test('new conversation and assistant session clearing preserve the separate task recovery records', async () => {
+  const otherSession = 'focusbuddy:assistant-session:v1:8'
+  const { workspace: w, storage } = assistantFixture({}, new Map([[pendingTaskStorageKey.replace(/7$/, '8'), 'unknown result']]))
+  await w.open()
+  w.addManualQueueItem()
+  storage.set(otherSession, 'other user')
+  storage.set(pendingChatStorage, key)
+  assert.equal(w.resetConversation(), true)
+  assert.equal(storage.has(assistantStorageKey), false)
+  assert.equal(storage.has(pendingChatStorage), false)
+  assert.equal(w.state.activeQueueId, null)
+  assert.deepEqual(w.state.candidateQueue, [])
+  w.persistAssistantSession()
+  assert.equal(storage.has(assistantStorageKey), false)
+  assert.equal(storage.has(otherSession), true)
+  storage.set(assistantStorageKey, 'current user')
+  clearAssistantSessions({
+    get length() { return storage.size },
+    key: index => [...storage.keys()][index],
+    removeItem: key => storage.delete(key)
+  })
+  assert.deepEqual([...storage], [[pendingTaskStorageKey.replace(/7$/, '8'), 'unknown result']])
+  const plain = { [assistantStorageKey]: 'draft', [pendingTaskStorageKey]: 'intent' }
+  clearAssistantSessions(plain)
+  assert.deepEqual(plain, { [pendingTaskStorageKey]: 'intent' })
+  storage.set(assistantStorageKey, 'draft')
+  clearAssistantSessions(storage)
+  assert.equal(storage.has(assistantStorageKey), false)
+})
+
+test('assistant restoration isolates trusted users and ignores corrupt snapshots', async () => {
+  const first = assistantFixture()
+  await first.workspace.open()
+  first.workspace.addManualQueueItem()
+  first.workspace.state.draft.title = 'Private draft'
+  first.workspace.dispose()
+  const { workspace: other } = assistantFixture({ getMe: async () => ({ ...user, id: 8 }) }, first.storage)
+  await other.open()
+  assert.deepEqual(other.state.candidateQueue, [])
+  assert.equal(other.state.draft.title, '')
+  assert.equal(first.storage.has(assistantStorageKey), false)
+  const malformed = [
+    '{ broken JSON',
+    JSON.stringify({ userId: '8', version: 1, conversationId: null, description: 'Wrong owner', messages: [], candidateQueue: [], activeQueueId: null }),
+    JSON.stringify({ userId: '7', version: 1, conversationId: 'invalid', description: 'bad', messages: [], candidateQueue: [], activeQueueId: null })
+  ]
+  for (const raw of malformed) {
+    first.storage.set(assistantStorageKey, raw)
+    const { workspace: w } = assistantFixture({}, first.storage)
+    await w.open()
+    assert.equal(w.state.recoveryError, false)
+    assert.equal(w.state.error, '')
+    assert.equal(w.state.description, '')
+    assert.equal(first.storage.has(assistantStorageKey), false)
+  }
+})
+
+test('identity changes and 403/FORBIDDEN purge assistant history while preserving an unknown save intent', async () => {
+  for (const subsequentIdentity of [
+    async () => ({ ...user, id: 8 }),
+    async () => { throw failed(403, 'CSRF') },
+    async () => { throw Object.assign(new Error('denied'), { code: 'FORBIDDEN' }) }
+  ]) {
+    let getMe = async () => user
+    const { workspace: w, storage } = assistantFixture({
+      getMe: (...args) => getMe(...args),
+      createTask: async () => { throw new Error('response lost') }
+    })
+    await w.open()
+    w.addManualQueueItem()
+    Object.assign(w.state.draft, { title: 'Private draft', steps: ['One', 'Two'] })
+    await w.confirm()
+    assert.equal(storage.has(assistantStorageKey), true)
+    const pending = storage.get(pendingTaskStorageKey)
+    assert.ok(pending)
+    getMe = subsequentIdentity
+    await w.confirm()
+    assert.equal(w.state.user, null)
+    assert.deepEqual(w.state.candidateQueue, [])
+    assert.equal(storage.has(assistantStorageKey), false)
+    assert.equal(storage.get(pendingTaskStorageKey), pending)
+  }
+})
+
+test('single assistant save keeps the page active and focuses the next eligible task', async () => {
+  const { workspace: w, saved, calls, storage } = assistantFixture({
+    chat: async () => chatReply([pendingTool(), pendingTool(secondCandidateKey)])
+  })
+  await w.open()
+  w.state.description = 'Plan two tasks'
+  await w.sendChat()
+  w.state.draft.title = 'My first task'
+  await w.confirm()
+  assert.deepEqual(saved, ['70'])
+  assert.equal(w.state.savedTask, null)
+  assert.equal(w.state.savedCandidateTaskId, null)
+  assert.equal(w.state.candidateQueue[0].status, 'saved')
+  assert.equal(w.state.candidateQueue[0].checked, false)
+  assert.equal(w.state.messages[1].tools[0].savedTaskId, '70')
+  assert.equal(w.state.activeQueueId, secondCandidateKey)
+  assert.equal(w.state.pending, null)
+  assert.equal(storage.has(pendingTaskStorageKey), false)
+  await w.confirm()
+  await w.confirm()
+  assert.equal(calls.length, 2)
+  const { workspace: reopened } = assistantFixture({}, storage)
+  await reopened.open()
+  assert.deepEqual(reopened.state.candidateQueue.map(item => item.savedTaskId), ['70', '70'])
+  assert.equal(reopened.state.messages[1].tools[0].savedTaskId, '70')
+  assert.equal(reopened.state.candidateQueue[0].paths[0].draft.title, 'My first task')
+})
+
+test('batch validation focuses the first invalid checked draft with zero HTTP calls', async () => {
+  let identities = 0
+  const { workspace: w, calls } = assistantFixture({ getMe: async () => { identities++; return user } })
+  await w.open()
+  w.addManualQueueItem()
+  const valid = w.state.activeQueueId
+  Object.assign(w.state.draft, { title: 'Ready', steps: ['One', 'Two'] })
+  w.addManualQueueItem()
+  const invalid = w.state.activeQueueId
+  w.selectQueueItem(valid)
+  await w.confirmSelected()
+  assert.equal(identities, 1)
+  assert.deepEqual(calls, [])
+  assert.equal(w.state.activeQueueId, invalid)
+  assert.equal(w.state.candidateQueue[1].status, 'error')
+  assert.match(w.state.error, /请填写/)
+  w.toggleQueueChecked(invalid)
+  await w.confirmSelected()
+  assert.equal(calls.length, 1)
+  assert.equal(w.state.candidateQueue[0].status, 'saved')
+})
+
+test('batch waits for each response, stops after an unknown outcome and replays only unfinished tasks', async () => {
+  const firstStarted = deferred()
+  const releaseFirst = deferred()
+  const savedInDatabase = new Map()
+  const requests = []
+  const api = { createTask: async (payload, requestKey) => {
+    requests.push({ title: payload.title, payload: structuredClone(payload), requestKey })
+    if (requests.length === 1) {
+      firstStarted.resolve()
+      await releaseFirst.promise
+    }
+    if (!savedInDatabase.has(requestKey)) savedInDatabase.set(requestKey, { ...task, id: 70 + savedInDatabase.size })
+    if (requests.length === 2) throw new Error('response lost after commit')
+    return savedInDatabase.get(requestKey)
+  } }
+  const { workspace: w, storage } = assistantFixture(api)
+  await w.open()
+  for (const title of ['First', 'Second', 'Third']) {
+    w.addManualQueueItem()
+    Object.assign(w.state.draft, { title, steps: ['Open notes', 'Write a line'] })
+  }
+  const batch = w.confirmSelected()
+  await firstStarted.promise
+  assert.deepEqual(w.state.batchSaveProgress, { current: 1, total: 3 })
+  assert.deepEqual(requests.map(row => row.title), ['First'])
+  await w.confirmSelected()
+  assert.equal(requests.length, 1)
+  releaseFirst.resolve()
+  await batch
+  assert.deepEqual(requests.map(row => row.title), ['First', 'Second'])
+  assert.deepEqual(w.state.candidateQueue.map(item => item.status), ['saved', 'error', 'pending'])
+  assert.equal(w.state.activeQueueId, w.state.candidateQueue[1].id)
+  assert.match(w.state.notice, /1 \/ 3/)
+  assert.equal(w.state.pending.key, requests[1].requestKey)
+  assert.equal(w.state.batchSaveProgress, null)
+  assert.equal(w.resetConversation(), false)
+  w.dispose()
+
+  const stale = JSON.parse(storage.get(assistantStorageKey))
+  stale.activeQueueId = stale.candidateQueue[2].id
+  stale.candidateQueue[1].paths[0].draft.title = 'Stale local edit'
+  storage.set(assistantStorageKey, JSON.stringify(stale))
+  const { workspace: reopened } = assistantFixture(api, storage)
+  await reopened.open()
+  assert.equal(reopened.state.activeQueueId, stale.candidateQueue[1].id)
+  assert.equal(reopened.state.draft.title, 'Second')
+  assert.equal(reopened.state.pending.key, requests[1].requestKey)
+  await reopened.confirmSelected()
+  assert.deepEqual(requests.map(row => row.title), ['First', 'Second', 'Second', 'Third'])
+  assert.deepEqual(requests[2], requests[1])
+  assert.equal(savedInDatabase.size, 3)
+  assert.deepEqual(reopened.state.candidateQueue.map(item => item.savedTaskId), ['70', '71', '72'])
+  assert.equal(storage.has(pendingTaskStorageKey), false)
+})
+
+test('an older pending-task record takes precedence over any unrelated focused draft', async () => {
+  const first = assistantFixture()
+  await first.workspace.open()
+  first.workspace.addManualQueueItem()
+  first.workspace.state.draft.title = 'Unrelated unfinished draft'
+  first.workspace.dispose()
+  const payload = { title: 'Original frozen intent', steps: ['One', 'Two'] }
+  first.storage.set(pendingTaskStorageKey, JSON.stringify({ userId: '7', key, payload }))
+  const { workspace: w, calls } = assistantFixture({}, first.storage)
+  await w.open()
+  assert.deepEqual(w.state.draft, payload)
+  assert.equal(w.state.activeQueueId, key)
+  assert.equal(w.state.candidateQueue.length, 2)
+  assert.equal(Object.isFrozen(w.state.pending.payload.steps), true)
+  await w.confirm()
+  assert.deepEqual(calls, [['create', payload, key]])
+  assert.equal(w.state.candidateQueue[0].status, 'pending')
+  assert.equal(w.state.candidateQueue[1].savedTaskId, '70')
+  assert.equal(w.state.draft.title, 'Unrelated unfinished draft')
+})
+
+test('durable assistant batch confirms each selected path with its own candidate request ID', async () => {
+  const requests = []
+  const { workspace: w } = assistantFixture({
+    chat: async (_request, options) => chatReply([pendingTool(), pathTool(secondCandidateKey, completionPaths)], {
+      requestId: options.requestId, jobId: chatJobId, status: 'SUCCEEDED'
+    }),
+    createTask: async (payload, requestId, options) => {
+      requests.push([structuredClone(payload), requestId, options.candidate])
+      return { ...confirmedToolResult, toolResult: {
+        ...confirmedToolResult.toolResult, result: {
+          code: 'SAVED', task: { id: 70 + requests.length, status: 'TODO', stepCount: 2 }
+        }
+      } }
+    }
+  }, new Map(), { chatJobs: true })
+  await w.open()
+  w.state.description = 'Plan two durable candidates'
+  await w.sendChat()
+  w.selectQueuePath(secondCandidateKey, 1)
+  w.state.draft.steps[1] = 'Mark two sentences'
+  await w.confirmSelected()
+  assert.deepEqual(requests, [
+    [{ title: 'Agent task', category: 'study', steps: ['Open paper', 'Write a question'] }, candidateKey, true],
+    [{ title: 'Read the source', category: 'reading', steps: ['Read the abstract', 'Mark two sentences'] }, secondCandidateKey, true]
+  ])
+  assert.deepEqual(w.state.messages[1].tools.map(tool => tool.savedTaskId), ['71', '72'])
 })

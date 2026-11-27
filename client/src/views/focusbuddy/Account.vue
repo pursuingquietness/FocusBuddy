@@ -5,6 +5,7 @@ import api from '../../api/focusbuddy.js'
 import { authApi, authMessage } from '../../api/auth.js'
 import WeChatDialog from '../../components/focusbuddy/WeChatDialog.vue'
 import { wechatEnabled } from '../../constants/focusbuddy.js'
+import { clearAssistantSessions } from '../../composables/taskWorkspace.js'
 
 const router = useRouter()
 const account = ref(null)
@@ -48,6 +49,7 @@ function savePassword() {
 function logout() {
   return run(async () => {
     await authApi.logout()
+    try { clearAssistantSessions(window.sessionStorage) } catch {}
     await router.replace({ name: 'focusbuddy-login' })
   })
 }

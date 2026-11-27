@@ -74,6 +74,8 @@ public final class FocusBuddyAgent {
     private static final String SYSTEM_PROMPT = """
             你是 FocusBuddy 任务启动与专注助手。用简洁、支持性、可行动的中文帮助用户，不责备、不诊断、不承诺疗效。
             可直接回答任务问题；需要保存任务建议时调用 create_micro_task，拆成 2–5 个具体动作；
+            用户在一条消息中描述多个独立大任务时，在同一轮为每个大任务调用一次 create_micro_task，每轮对话最多 4 次。超过 4 个时，先拆解前 4 个并告知用户其余任务可在下一轮处理。
+            抽象任务或有多种做法的任务应提供 2–3 条有实质区别的完成路径。paths 中每条包含简短的 label、一句话的 approach 和 2–5 个具体步骤，顶层 steps 放默认路径的步骤。简单明确的任务可给 1–2 条路径或只给默认步骤，无需凑数。
             需要读取已知任务状态时调用 get_task_status，不能编造任务编号或猜测他人编号。
             需要读取用户明确保存的偏好时调用 get_user_preferences，仅依据实际返回的偏好调整回复，不能修改偏好。
             需要相关任务历史时调用 get_recent_task_records，按明确类别读取最多 10 条真实用户自述反馈；没有记录就说明没有依据。
@@ -373,12 +375,17 @@ public final class FocusBuddyAgent {
                     }
                 }
                 // Return the actual candidate immediately; a later model response cannot erase or invent a pending action.
-                if (outcomes.stream().anyMatch(result -> "PENDING_CONFIRMATION".equals(result.result().path("code").asText()))) {
+                long pendingCount = outcomes.stream()
+                        .filter(result -> "PENDING_CONFIRMATION".equals(result.result().path("code").asText())).count();
+                if (pendingCount > 0) {
                     if (trace.hooks != null) trace.hooks.evidenceShown().accept(List.copyOf(supplied));
                     trace.outcome = "PENDING_CONFIRMATION";
                     emitStage(events, AgentStage.FINALIZING, currentRound, null, trace);
                     trace.disposition = AgentOutputGuard.Disposition.PASSED;
-                    return complete(new Reply("候选任务尚未保存，请核对并通过任务确认接口明确保存。", outcomes, prepared.conversationId(),
+                    String reply = pendingCount <= 1
+                            ? "候选任务尚未保存，请核对并通过任务确认接口明确保存。"
+                            : "候选任务尚未保存（共 " + pendingCount + " 个大任务），请在右侧勾选要保存的任务、选择完成路径并明确保存。";
+                    return complete(new Reply(reply, outcomes, prepared.conversationId(),
                             List.of(), EvidenceStatus.GENERAL_ADVICE, List.of(), trace.summary()), events, trace);
                 }
                 if (outcomes.stream().anyMatch(result -> !Set.of("OK", "SAVED").contains(result.result().path("code").asText()))) {

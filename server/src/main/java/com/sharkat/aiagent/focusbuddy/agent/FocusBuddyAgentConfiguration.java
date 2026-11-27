@@ -57,14 +57,23 @@ public class FocusBuddyAgentConfiguration {
     FocusBuddyAgent focusBuddyAgent(DashScopeConnectionProperties connection, DashScopeChatProperties chat,
             @Qualifier("focusBuddyTools") ToolCallback[] tools, CurrentUserProvider identity, ObjectMapper json,
             @Qualifier("focusBuddyAgentWorkers") ExecutorService workers, FocusBuddyPromptContext context,
-            EvidenceValidationService evidence, QwenCallTransport transport, AgentOutputGuard.OutputGuardPolicy outputGuardPolicy) {
-        return new FocusBuddyAgent(createModel(connection, chat, transport), tools, identity, json, workers,
+            EvidenceValidationService evidence, QwenCallTransport transport, AgentOutputGuard.OutputGuardPolicy outputGuardPolicy,
+            @Value("${focusbuddy.agent.max-tokens:3072}") int maxTokens) {
+        return new FocusBuddyAgent(createModel(connection, chat, transport, maxTokens), tools, identity, json, workers,
                 Duration.ofSeconds(25), 3, 4, context, evidence, outputGuardPolicy);
     }
 
     // Keep this model private to the agent: no additional global ChatModel bean or mutation of shared defaults.
     public static ChatModel createModel(DashScopeConnectionProperties connection, DashScopeChatProperties chat,
                                         QwenCallTransport transport) {
+        return createModel(connection, chat, transport, 1536);
+    }
+
+    public static ChatModel createModel(DashScopeConnectionProperties connection, DashScopeChatProperties chat,
+                                        QwenCallTransport transport, int maxTokens) {
+        if (maxTokens < 512 || maxTokens > 4096) {
+            throw new IllegalArgumentException("maxTokens must be between 512 and 4096");
+        }
         var api = DashScopeApi.builder().apiKey(prefer(chat.getApiKey(), connection.getApiKey()))
                 .restClientBuilder(transport.restClient())
                 .webClientBuilder(transport.webClient())
@@ -78,7 +87,7 @@ public class FocusBuddyAgentConfiguration {
                 .withMultiModel(configured.getMultiModel()).withEnableThinking(configured.getEnableThinking())
                 .withTemperature(configured.getTemperature()).withTopP(configured.getTopP())
                 .withTopK(configured.getTopK()).withSeed(configured.getSeed())
-                .withRepetitionPenalty(configured.getRepetitionPenalty()).withMaxToken(1536)
+                .withRepetitionPenalty(configured.getRepetitionPenalty()).withMaxToken(maxTokens)
                 .withEnableSearch(false).withInternalToolExecutionEnabled(false).build();
         return DashScopeChatModel.builder().dashScopeApi(api.build()).defaultOptions(options)
                 .retryTemplate(RetryTemplate.builder().maxAttempts(1).build()).build();

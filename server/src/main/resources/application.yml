@@ -46,6 +46,7 @@ spring:
           enable-thinking: false
 focusbuddy:
   agent:
+    max-tokens: 3072
     output-guard:
       clean-markdown-fence: false
       max-repairs: 0
