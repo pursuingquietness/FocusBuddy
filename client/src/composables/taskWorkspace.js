@@ -3,6 +3,12 @@ import { isTrustedUser } from '../api/focusbuddy.js'
 import { modelRateLimitMessage } from '../api/modelRateLimit.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const EXPANDED_PATH_ID = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):path:([0-2])$/i
+export const expandedPathQueueId = (requestId, pathIndex) => `${requestId}:path:${pathIndex}`
+const MAX_PREVIEW_THINKING_CHARS = 24000
+const MAX_PERSISTED_THINKING_CHARS = 12000
+const MAX_PERSISTED_THINKING_STEPS = 20
+const thinkingRoundLabel = round => round === 1 ? '分析需求' : '整理回复'
 const ASSISTANT_SESSION_PREFIX = 'focusbuddy:assistant-session:v1:'
 const assistantSessionKey = id => ASSISTANT_SESSION_PREFIX + id
 const storageKeys = storage => typeof storage.key === 'function'
@@ -20,6 +26,22 @@ export function clearAssistantSessions(storage) {
       if (typeof key === 'string' && key.startsWith(ASSISTANT_SESSION_PREFIX)) removeStorageKey(storage, key)
     }
   } catch {}
+}
+
+// History state can outlive both the component and the current document.
+let workspaceEntrySequence = 0
+let pendingWorkspaceEntry = null
+
+export function workspaceAutoSendState() {
+  pendingWorkspaceEntry = `${performance.timeOrigin}:${++workspaceEntrySequence}`
+  return { autoSend: true, workspaceEntryId: pendingWorkspaceEntry }
+}
+
+export function claimWorkspaceAutoSend(historyState) {
+  if (historyState?.autoSend !== true || pendingWorkspaceEntry === null
+      || historyState.workspaceEntryId !== pendingWorkspaceEntry) return false
+  pendingWorkspaceEntry = null
+  return true
 }
 
 const text = value => typeof value === 'string' ? value.trim() : ''
@@ -40,6 +62,20 @@ const failedChatJob = status => status === 'FAILED' || status === 'REJECTED'
 const terminalSuggestionErrors = new Set(['USER_RATE_LIMITED', 'ADMISSION_DENIED', 'ADMISSION_UNAVAILABLE', 'ADMISSION_EXPIRED',
   'MODEL_BUSY', 'MODEL_NOT_SENT', 'PROVIDER_OUTCOME_UNKNOWN', 'MODEL_TIMEOUT', 'MODEL_UNAVAILABLE', 'INVALID_MODEL_OUTPUT',
   'RESULT_EXPIRED', 'IDEMPOTENCY_KEY_REUSED'])
+
+function composePathTitle(baseTitle, pathTitle, label) {
+  const base = text(baseTitle)
+  const current = text(pathTitle) || base
+  const tag = text(label)
+  if (!tag || current !== base || current.includes(tag)) return current
+  const suffix = ` · ${tag}`
+  const combined = `${current}${suffix}`
+  if ([...combined].length <= 200) return combined
+  const titleLimit = 200 - [...suffix].length
+  return titleLimit > 0
+    ? `${[...current].slice(0, titleLimit).join('').trimEnd()}${suffix}`
+    : [...combined].slice(0, 200).join('').trim()
+}
 
 function waitForSuggestionPoll(milliseconds, signal) {
   signal.throwIfAborted()
@@ -222,6 +258,23 @@ function identityId(user) {
   return String(user.id)
 }
 
+function snapshotThinkingSteps(preview) {
+  if (!preview?.thinkingSteps?.length) return []
+  const result = []
+  let remaining = MAX_PERSISTED_THINKING_CHARS
+  for (const step of preview.thinkingSteps) {
+    if (result.length >= MAX_PERSISTED_THINKING_STEPS) break
+    if (step.kind === 'tool') result.push({ kind: 'tool', name: step.name, phase: 'finished' })
+    else if (step.kind === 'thought' && step.text?.trim() && remaining > 0) {
+      const slice = step.text.slice(0, remaining)
+      remaining -= slice.length
+      result.push({ kind: 'thought', round: step.round, label: step.label,
+        text: slice + (slice.length < step.text.length ? '…' : '') })
+    }
+  }
+  return result
+}
+
 function restoreMessage(entry) {
   if (typeof entry?.text !== 'string') invalidChat()
   if (entry.role === 'user') {
@@ -238,6 +291,10 @@ function restoreMessage(entry) {
       if (typeof tool.requestId !== 'string' || !UUID.test(tool.requestId)) invalidChat()
       const candidate = normalizeDraft(tool.candidate)
       const paths = normalizeToolPaths(tool.paths, candidate)
+      paths?.forEach((path, index) => {
+        const savedTaskId = tool.paths[index]?.savedTaskId
+        if (taskId(savedTaskId)) path.savedTaskId = savedTaskId
+      })
       return { ...base, requestId: tool.requestId, durable: tool.durable === true, candidate,
         ...(paths ? { paths } : {}), ...(taskId(tool.savedTaskId) ? { savedTaskId: tool.savedTaskId } : {}) }
     }
@@ -264,9 +321,26 @@ function restoreMessage(entry) {
     const { eventId, eventTime, taskId: recordTaskId, title, status, reportedStarted } = record
     return { eventId, eventTime, taskId: recordTaskId, title, status, reportedStarted }
   })
+  let thinking
+  if (entry.thinking != null) {
+    if (!Array.isArray(entry.thinking) || entry.thinking.length > MAX_PERSISTED_THINKING_STEPS) invalidChat()
+    thinking = entry.thinking.map(item => {
+      if (item?.kind === 'thought') {
+        if (!positiveNumber(item.round) || typeof item.label !== 'string' || !validText(item.label.trim(), 40)
+            || typeof item.text !== 'string' || !item.text.length || item.text.length > MAX_PERSISTED_THINKING_CHARS + 1) invalidChat()
+        return { kind: 'thought', round: item.round, label: item.label, text: item.text }
+      }
+      if (item?.kind === 'tool') {
+        if (typeof item.name !== 'string' || !validText(item.name.trim(), 40) || item.phase !== 'finished') invalidChat()
+        return { kind: 'tool', name: item.name, phase: 'finished' }
+      }
+      invalidChat()
+    })
+  }
   const trace = chatTrace(entry.trace)
   return { role: 'assistant', text: entry.text, conversationId: entry.conversationId, tools, evidence,
-    ...(typeof entry.summaryFailure === 'string' ? { summaryFailure: entry.summaryFailure } : {}), ...(trace ? { trace } : {}) }
+    ...(typeof entry.summaryFailure === 'string' ? { summaryFailure: entry.summaryFailure } : {}), ...(trace ? { trace } : {}),
+    ...(thinking?.length ? { thinking } : {}) }
 }
 
 function readStoredQueueItem(item) {
@@ -274,8 +348,23 @@ function readStoredQueueItem(item) {
       || !['pending', 'saving', 'saved', 'discarded', 'error'].includes(item.status)
       || !Array.isArray(item.paths) || item.paths.length < 1 || item.paths.length > 3) invalidChat()
   const { id, source } = item
-  const requestId = source === 'agent' ? item.requestId : null
-  if (source === 'agent' && (requestId !== id || !UUID.test(requestId))) invalidChat()
+  let requestId = null
+  let sourceRequestId = null
+  let pathIndex = null
+  let durable = false
+  if (source === 'agent') {
+    if (item.requestId === id && UUID.test(id)) {
+      requestId = id
+      sourceRequestId = id
+      durable = item.durable === true
+    } else if (EXPANDED_PATH_ID.test(id) && item.requestId == null
+        && typeof item.sourceRequestId === 'string' && UUID.test(item.sourceRequestId)
+        && nonNegativeInt(item.pathIndex) && item.pathIndex <= 2
+        && id === expandedPathQueueId(item.sourceRequestId, item.pathIndex) && item.paths.length === 1) {
+      sourceRequestId = item.sourceRequestId
+      pathIndex = item.pathIndex
+    } else invalidChat()
+  }
   const paths = item.paths.map(path => {
     const draft = path?.draft
     if (typeof path?.label !== 'string' || typeof path.approach !== 'string' || typeof draft?.title !== 'string'
@@ -293,7 +382,7 @@ function readStoredQueueItem(item) {
   const meta = item.suggestionMeta
   const suggestionMeta = positiveNumber(meta?.suggestedTimeboxSeconds) && typeof meta.reason === 'string'
     ? { suggestedTimeboxSeconds: meta.suggestedTimeboxSeconds, reason: meta.reason } : null
-  return { id, source, requestId, durable: source === 'agent' && item.durable === true,
+  return { id, source, requestId, sourceRequestId, pathIndex, durable,
     checked: isPendingItem({ status }) && item.checked === true, status, savedTaskId,
     error: typeof item.error === 'string' ? item.error : '',
     selectedPathIndex: nonNegativeInt(item.selectedPathIndex) && item.selectedPathIndex < paths.length ? item.selectedPathIndex : 0,
@@ -317,7 +406,7 @@ function message(error) {
     INVALID_REQUEST: '输入不合要求，请检查任务内容。',
     INVALID_TASK_ID: '任务编号不正确，请从已保存的任务链接进入。',
     INVALID_RESPONSE: '返回内容暂时无法识别，请保留当前页面后重试。',
-    FORBIDDEN: '当前本机开发身份不可用，请检查后端的开发配置。',
+    FORBIDDEN: '当前登录状态不可用，请重新登录或刷新页面。',
     IDENTITY_CHANGED: '当前身份已变化，请刷新页面后继续；原待确认请求已保留。',
     NOT_FOUND: '未找到当前用户可访问的任务。',
     STORAGE_UNAVAILABLE: '服务暂时无法读取数据库，请稍后重试。',
@@ -426,11 +515,23 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       id = base
       for (let suffix = 1; queueItem(id); suffix++) id = `${base}-${suffix}`
     }
-    return { id, source, requestId: tool?.requestId ?? null, durable: !!tool?.durable,
+    return { id, source, requestId: tool?.requestId ?? null, sourceRequestId: tool?.requestId ?? null, pathIndex: null, durable: !!tool?.durable,
       checked: true, status: 'pending', savedTaskId: null, error: '', selectedPathIndex: 0,
       paths: tool?.paths?.map(({ label, approach, ...pathDraft }) => ({ label, approach, draft: cloneDraft(pathDraft) }))
         ?? [{ label: '', approach: '', draft: cloneDraft(draft ?? tool.candidate) }],
       suggestionMeta }
+  }
+
+  function makeAgentQueueItems(tool) {
+    if (!tool.paths || tool.paths.length <= 1) return [makeQueueItem({ source: 'agent', tool })]
+    return tool.paths.map((path, pathIndex) => ({
+      id: expandedPathQueueId(tool.requestId, pathIndex), source: 'agent', requestId: null,
+      sourceRequestId: tool.requestId, pathIndex, durable: false, checked: false,
+      status: 'pending', savedTaskId: null, error: '', selectedPathIndex: 0, suggestionMeta: null,
+      paths: [{ label: path.label, approach: path.approach, draft: cloneDraft({
+        title: composePathTitle(tool.candidate.title, path.title, path.label), category: path.category, steps: path.steps
+      }) }]
+    }))
   }
 
   function persistAssistantSession() {
@@ -467,6 +568,10 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       if (new Set(candidateQueue.map(item => item.id)).size !== candidateQueue.length) invalidChat()
       Object.assign(state, { messages, candidateQueue, description: parsed.description, conversationId: parsed.conversationId,
         activeQueueId: parsed.activeQueueId })
+      // V1 saved the selected path as a single candidate. The queue records which path was selected.
+      for (const item of candidateQueue) {
+        if (item.status === 'saved' && item.paths.length > 1) markQueueSaved(item, item.savedTaskId)
+      }
       if (!state.pending) loadQueueItemIntoEditor(activeQueueItem() ?? queueItem(findNextPendingId()) ?? candidateQueue.at(-1))
     } catch {
       try { storage.removeItem(key) } catch {}
@@ -516,7 +621,8 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
       candidateQueue: [], activeQueueId: null, batchSaveProgress: null })
     try {
-      requireOnline()
+      // If the authenticated Assistant route just opened, try verifying identity even in offline mode.
+      if (!assistantSession || id !== undefined) requireOnline()
       const user = await api.getMe({ signal: operation.signal })
       if (!current(operation)) return
       const owner = identityId(user)
@@ -676,29 +782,18 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     } catch { state.notice = '浏览器未能清除本次对话的恢复记录。' }
   }
 
-  function acceptChat(response, index, snapshot) {
+  function acceptChat(response, index, snapshot, thinkingSteps = []) {
     if (snapshot && (response?.requestId !== snapshot.key || !UUID.test(response.jobId)
         || !['SUCCEEDED', 'PARTIALLY_SUCCEEDED'].includes(response.status))) invalidChat()
     const reply = chatResponse(response, !!snapshot)
+    if (thinkingSteps.length) reply.thinking = thinkingSteps
     if (index !== undefined) state.messages[index].status = 'sent'
     state.messages.push(reply)
     state.conversationId = reply.conversationId
     if (snapshot) clearChat(snapshot)
     else state.chatRetry = null
     if (index !== undefined && text(state.description) === state.messages[index].text) state.description = ''
-    if (assistantSession) {
-      const firstNew = reply.tools.reduce((first, tool) => {
-        if (tool.kind !== 'candidate' || queueItem(tool.requestId)) return first
-        const item = makeQueueItem({ source: 'agent', tool })
-        state.candidateQueue.push(item)
-        return first ?? item
-      }, null)
-      if (firstNew && !state.pending) {
-        syncDraftToActiveItem()
-        loadQueueItemIntoEditor(firstNew)
-      }
-      persistAssistantSession()
-    }
+    if (assistantSession) persistAssistantSession()
   }
 
   function readChatJob(job, snapshot) {
@@ -786,11 +881,13 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         storeChat(snapshot)
         options.requestId = snapshot.key
       } else state.chatRetry = { message: input, index }
-      if (streamChat) state.chatPreview = { text: '', tools: [], stage: null }
+      if (streamChat) state.chatPreview = { text: '', tools: [], stage: null, thinkingSteps: [],
+        thinkingOpen: true, thinkingUserToggled: false, thinkingChars: 0 }
       const response = streamChat
         ? await api.chatStream(request, { ...options, onEvent: event => updateChatPreview(operation, event) })
         : await api.chat(request, options)
       if (!current(operation)) return
+      const thinkingSteps = snapshotThinkingSteps(state.chatPreview)
       state.chatPreview = null
       if (!await checkIdentity(operation)) return
       if (snapshot && activeSuggestionJob(response?.status)) {
@@ -798,7 +895,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         state.notice = '这次对话仍在处理，可稍后查询。'
         return
       }
-      acceptChat(response, index, snapshot)
+      acceptChat(response, index, snapshot, thinkingSteps)
     } catch (error) {
       if (current(operation)) {
         if (index !== undefined && state.messages[index]?.role === 'user') state.messages[index].status = 'failed'
@@ -818,21 +915,56 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     }
   }
 
+  async function consumeWorkspaceDescription(description, { autoSend = false } = {}) {
+    if (disposed || !state.user || state.busy || state.recoveryError || typeof description !== 'string') return false
+    state.description = description
+    persistAssistantSession()
+    if (!autoSend || !text(description)) return false
+    if (!state.online) {
+      state.notice = '当前网络已断开，已填入任务描述，恢复连接后请手动发送。'
+      return false
+    }
+    if (state.pending) {
+      state.notice = '上次保存的结果尚待确认，已填入新任务描述，请先处理保存后再发送。'
+      return false
+    }
+    if (chatJobs && state.chatRetry) {
+      state.notice = '上次对话仍在恢复中，已填入新任务描述，请先查询或重试上次对话后再发送。'
+      return false
+    }
+    await sendChat()
+    return true
+  }
+
   function updateChatPreview(operation, { type, data }) {
     if (!current(operation) || !state.chatPreview) return
     const preview = state.chatPreview
-    if (type === 'delta') {
+    if (type === 'reasoning') {
+      if (typeof data?.text !== 'string' || !positiveNumber(data.round)) invalidChat()
+      if (!data.text) return
+      if (preview.thinkingChars < MAX_PREVIEW_THINKING_CHARS) {
+        const chunk = data.text.slice(0, MAX_PREVIEW_THINKING_CHARS - preview.thinkingChars)
+        preview.thinkingChars += chunk.length
+        const last = preview.thinkingSteps.at(-1)
+        if (last?.kind === 'thought' && last.round === data.round) last.text += chunk
+        else preview.thinkingSteps.push({ kind: 'thought', round: data.round, label: thinkingRoundLabel(data.round), text: chunk })
+      }
+    } else if (type === 'delta') {
       if (typeof data.text !== 'string' || preview.text.length + data.text.length > 8000) invalidChat()
       preview.text += data.text
+      if (data.text.length && !preview.thinkingUserToggled) preview.thinkingOpen = false
     } else if (type === 'tool' && Object.hasOwn(toolNames, data.toolName)) {
       const name = toolNames[data.toolName]
       if (data.phase === 'running') {
         if (preview.tools.length >= 4) invalidChat()
         preview.text = ''
         preview.tools.push({ name, phase: 'running' })
+        preview.thinkingSteps.push({ kind: 'tool', toolName: data.toolName, name, phase: 'running' })
       } else if (data.phase === 'finished') {
         const tool = preview.tools.find(tool => tool.name === name && tool.phase === 'running')
         if (tool) tool.phase = 'finished'
+        const step = preview.thinkingSteps.find(step => step.kind === 'tool' && step.toolName === data.toolName && step.phase === 'running')
+        if (step) step.phase = 'finished'
       }
     } else if (type === 'stage' && agentStages.has(data?.stage)) {
       if (!positiveNumber(data.round) || !nonNegativeInt(data.elapsedMs)) return
@@ -840,6 +972,12 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       preview.stage = { stage: data.stage, round: data.round, code, elapsedMs: data.elapsedMs }
       if (data.stage === 'OUTPUT_REPAIRING') preview.text = ''
     }
+  }
+
+  function togglePreviewThinking() {
+    if (!state.chatPreview) return
+    state.chatPreview.thinkingOpen = !state.chatPreview.thinkingOpen
+    state.chatPreview.thinkingUserToggled = true
   }
 
   function cancelChat(offline = false) {
@@ -855,22 +993,66 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     persistAssistantSession()
   }
 
-  async function useChatCandidate(requestId) {
-    if (!mayAct() || state.pending) return
+  function resolveChatCandidateTarget(requestId, pathIndex = null) {
     const tool = state.messages.flatMap(entry => entry.tools || [])
       .find(item => item.kind === 'candidate' && item.requestId === requestId)
-    if (!tool) return
+    if (!tool) return null
+    if (tool.paths?.length > 1) {
+      const targetIndex = nonNegativeInt(pathIndex) && pathIndex < tool.paths.length ? pathIndex : 0
+      return { tool, targetIndex, targetId: expandedPathQueueId(requestId, targetIndex), isMultiPath: true }
+    }
+    return { tool, targetIndex: null, targetId: requestId, isMultiPath: false }
+  }
+
+  function isChatCandidateSelected(requestId, pathIndex = null) {
+    const target = resolveChatCandidateTarget(requestId, pathIndex)
+    const id = target?.targetId ?? (pathIndex != null ? expandedPathQueueId(requestId, pathIndex) : requestId)
+    const item = queueItem(id)
+    return !!item && item.status !== 'discarded'
+  }
+
+  function adoptChatCandidate({ tool, targetIndex, targetId, isMultiPath }) {
+    let item = queueItem(targetId)
+    if (!item) {
+      if (isMultiPath ? tool.paths[targetIndex].savedTaskId : tool.savedTaskId) return false
+      item = isMultiPath ? makeAgentQueueItems(tool)[targetIndex] : makeQueueItem({ source: 'agent', tool })
+      item.checked = true
+      state.candidateQueue.push(item)
+    } else if (item.status === 'discarded') {
+      Object.assign(item, { status: 'pending', checked: true, error: '' })
+    }
+    focusQueueItem(item)
+    return true
+  }
+
+  function toggleChatCandidate(requestId, pathIndex = null) {
+    if (!mayEditQueue()) return false
+    const target = resolveChatCandidateTarget(requestId, pathIndex)
+    if (!target) return false
+    const existing = queueItem(target.targetId)
+    if (!existing || existing.status === 'discarded') return adoptChatCandidate(target)
+    if (isPendingItem(existing)) {
+      state.candidateQueue.splice(state.candidateQueue.indexOf(existing), 1)
+      if (existing.id === state.activeQueueId) {
+        loadQueueItemIntoEditor(queueItem(findNextPendingId()) ?? state.candidateQueue.at(-1) ?? null)
+      }
+      state.error = ''
+      persistAssistantSession()
+    }
+    return false
+  }
+
+  async function useChatCandidate(requestId, pathIndex = null) {
+    if (!mayAct() || state.pending) return
+    const target = resolveChatCandidateTarget(requestId, pathIndex)
+    if (!target) return
+    const { tool } = target
     const operation = start('reading')
     try {
       requireOnline()
       if (!await checkIdentity(operation)) return
       if (assistantSession) {
-        let item = queueItem(requestId)
-        if (!item && !tool.savedTaskId) {
-          item = makeQueueItem({ source: 'agent', tool })
-          state.candidateQueue.push(item)
-        }
-        if (item) focusQueueItem(item)
+        adoptChatCandidate(target)
       } else {
         state.draft = normalizeDraft(tool.candidate)
         state.selectedCandidateId = requestId
@@ -1026,10 +1208,16 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
 
   function markQueueSaved(item, savedId) {
     Object.assign(item, { status: 'saved', savedTaskId: savedId, checked: false, error: '' })
-    if (!item.requestId) return
+    const targetRequestId = item.sourceRequestId ?? item.requestId
+    if (!targetRequestId) return
     for (const entry of state.messages) {
       for (const tool of entry.tools ?? []) {
-        if (tool.kind === 'candidate' && tool.requestId === item.requestId) tool.savedTaskId = savedId
+        if (tool.kind !== 'candidate' || tool.requestId !== targetRequestId) continue
+        if (item.pathIndex != null && tool.paths?.[item.pathIndex]) tool.paths[item.pathIndex].savedTaskId = savedId
+        else if (item.requestId && tool.requestId === item.requestId) {
+          tool.savedTaskId = savedId
+          if (item.paths.length > 1 && tool.paths?.[item.selectedPathIndex]) tool.paths[item.selectedPathIndex].savedTaskId = savedId
+        }
       }
     }
   }
@@ -1070,7 +1258,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         markQueueSaved(item, savedId)
         const next = queueItem(findNextPendingId(item.id))
         if (next) loadQueueItemIntoEditor(next)
-        state.notice = `已保存任务 #${savedId}。`
+        state.notice = '任务已保存。'
         persistAssistantSession()
         clearPending()
       } else {
@@ -1386,9 +1574,10 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       state.busy = ''
     }
   }
-  return { state, open, generate, sendChat, cancelChat, useChatCandidate, discardChatCandidate, confirm, addStep, removeStep, setOnline, dispose, loadTasks, selectTask,
-    selectQueueItem, selectQueuePath, toggleQueueChecked, addManualQueueItem, discardQueueItem, restoreQueueItem,
-    resetConversation, persistAssistantSession, confirmSelected,
+  return { state, open, generate, sendChat, cancelChat, togglePreviewThinking, useChatCandidate, discardChatCandidate, confirm, addStep, removeStep, setOnline, dispose, loadTasks, selectTask,
+    selectQueueItem, selectQueuePath, toggleQueueChecked, toggleChatCandidate, isChatCandidateSelected,
+    addManualQueueItem, discardQueueItem, restoreQueueItem,
+    resetConversation, persistAssistantSession, confirmSelected, consumeWorkspaceDescription,
     setDraftStepDeadline, setSort, setDeadlineOrder: setSort, reorder, updateDeadline,
     completeStep: stepId => changeTask('completeStep', stepId),
     completeTask: () => changeTask('completeTask'), cancelTask: () => changeTask('cancelTask') }

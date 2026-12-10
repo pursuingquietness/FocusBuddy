@@ -122,21 +122,25 @@ function completed() {
 </script>
 
 <template>
-  <dialog ref="dialog" class="fb-auth-card fb-wechat-dialog" aria-labelledby="fb-wechat-title" @cancel.prevent="emit('close')">
-    <h2 id="fb-wechat-title">{{ binding ? '绑定微信' : '微信扫码登录' }}</h2>
-    <p aria-live="polite">{{ labels[state] }}</p>
-    <template v-if="ticket && activeStates.includes(state)">
-      <img class="fb-wechat-image" :src="ticket.image" width="240" height="240" alt="用微信扫描的小程序码" />
-      <p>校验码 <strong>{{ ticket.confirmationCode }}</strong></p>
-      <p class="fb-auth-muted">仅确认你在这台设备上主动发起的请求。小程序上的校验码须与这里一致。</p>
-    </template>
-    <p v-if="error" role="alert">{{ error }}</p>
-    <form v-if="retryStates.includes(state)" class="fb-auth-form" @submit.prevent="generate">
-      <label v-if="binding">当前密码
-        <input v-model="password" type="password" required maxlength="72" autocomplete="current-password" />
-      </label>
-      <button class="fb-auth-primary" type="submit">{{ state === 'IDLE' ? '生成小程序码' : '重新生成小程序码' }}</button>
-    </form>
-    <button class="fb-auth-secondary fb-wechat-close" type="button" @click="emit('close')">关闭</button>
-  </dialog>
+  <Teleport to="body">
+    <dialog ref="dialog" class="fb-auth-card fb-wechat-dialog" aria-labelledby="fb-wechat-title" @cancel.prevent="emit('close')">
+      <h2 id="fb-wechat-title">{{ binding ? '绑定微信' : '微信扫码登录' }}</h2>
+      <p aria-live="polite">{{ labels[state] }}</p>
+      <template v-if="ticket && activeStates.includes(state)">
+        <img class="fb-wechat-image" :src="ticket.image" width="240" height="240" alt="用微信扫描的小程序码" />
+        <p>校验码 <strong>{{ ticket.confirmationCode }}</strong></p>
+        <p class="fb-auth-muted">仅确认你在这台设备上主动发起的请求。小程序上的校验码须与这里一致。</p>
+      </template>
+      <p v-if="error" role="alert">{{ error }}</p>
+      <form v-if="retryStates.includes(state)" class="fb-auth-form" @submit.prevent="generate">
+        <label v-if="binding">当前密码
+          <input v-model="password" type="password" required maxlength="72" autocomplete="current-password" />
+        </label>
+        <button class="fb-auth-primary" type="submit">{{ state === 'IDLE' ? '生成小程序码' : '重新生成小程序码' }}</button>
+      </form>
+      <button class="fb-auth-secondary fb-wechat-close" type="button" @click="emit('close')">关闭</button>
+    </dialog>
+  </Teleport>
 </template>
+
+<style src="../../styles/focusbuddy-auth.css"></style>

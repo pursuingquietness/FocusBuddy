@@ -18,7 +18,7 @@ function begin(action) {
 function identityFailure(failure) { return failure.code === 'IDENTITY_CHANGED' || failure.code === 'FORBIDDEN' || failure.response?.status === 403 }
 function hideOldIdentity(failure) {
   user.value = null; saved.value = null; loaded.value = false; draft.value = '简短'; uncertain.value = false; confirmRemove.value = false
-  error.value = failure.code === 'IDENTITY_CHANGED' ? '当前身份已变化，旧偏好已清除，请重新读取。' : '当前本机开发身份不可用，请检查后重新读取。'
+  error.value = failure.code === 'IDENTITY_CHANGED' ? '当前身份已变化，旧偏好已清除，请重新读取。' : '当前登录状态不可用，请重新登录或刷新页面。'
 }
 async function load() {
   if (disposed || busy.value) return
@@ -76,7 +76,6 @@ onBeforeUnmount(() => { disposed = true; controller?.abort(); window.removeEvent
 <template>
   <div class="fp-page">
     <header class="fp-page-heading"><div><h1>偏好设置</h1><p>让助手用适合你的方式回应。</p></div></header>
-    <p class="fp-live-identity">{{ user ? '本机开发身份 · ' + user.displayName : '正在核对本机开发身份' }}</p>
     <div class="fp-live-feedback"><p v-if="!online" role="status">网络已断开，恢复连接后请手动重试。</p><p v-if="busy" role="status">{{ busy === 'loading' ? '正在读取偏好…' : busy === 'save' ? '正在保存偏好…' : '正在移除偏好…' }}</p><p v-if="error" class="fp-inline-feedback" role="alert">{{ error }}</p><p v-if="notice" role="status">{{ notice }}</p><p v-if="uncertain && saved" class="fp-caption">上次确认：{{ saved }}。当前持久化结果需重新读取核对。</p><button class="fb-button fb-button-secondary" :disabled="!!busy || !online" @click="load">重新读取偏好</button></div>
       <div class="fp-preferences-layout" :aria-busy="!!busy"><form class="fp-panel fp-preference-form" @submit.prevent="update('save')"><div class="fp-panel-heading"><h2>回复风格</h2><span class="fb-badge">{{ badge }}</span></div><p class="fp-muted">只影响助手回复的详细程度，不改变任务、步骤或专注状态。</p><fieldset class="fp-preference-options" :disabled="locked"><legend class="fb-sr-only">选择回复风格</legend><label :class="{ 'is-selected': draft === '简短' }"><input v-model="draft" type="radio" name="reply-style" value="简短" /><span><strong>简短</strong><small>先给出要点，减少阅读负担。</small></span><WorkspaceIcon name="tasks" /></label><label :class="{ 'is-selected': draft === '详细' }"><input v-model="draft" type="radio" name="reply-style" value="详细" /><span><strong>详细</strong><small>补充解释，帮助理解建议的原因。</small></span><WorkspaceIcon name="book" /></label></fieldset><div class="fp-reply-preview"><span class="fp-overline">回复样例 · 固定文案</span><p>{{ draft === '简短' ? '先打开论文，标出一段你愿意分享的内容。' : '先打开论文，不需要从头读完。找出一段你愿意分享的内容并标记下来，再用一句话写下你想讨论的观点。这样可以先确定一个具体的起点。' }}</p></div><div class="fp-actions fp-separated"><button class="fb-button fb-button-primary" :disabled="!maySave" type="submit">保存偏好</button><span class="fp-muted">{{ !loaded ? '请先读取有效配置' : uncertain ? '请先核对本次操作结果' : draft === saved ? '当前选择与已保存记录一致' : '当前选择尚未保存' }}</span></div>
         <div class="fp-separated"><button class="fb-button fp-remove-preference" type="button" :disabled="locked || !saved" @click="confirmRemove = true">移除已保存的偏好</button><div v-if="confirmRemove" class="fp-confirm"><p>确认移除回复风格？仅清除这一项明确偏好。</p><div class="fp-actions"><button class="fb-button fb-button-secondary" type="button" :disabled="!!busy" @click="confirmRemove = false">保留</button><button class="fb-button fb-button-primary" type="button" @click="update('delete')" :disabled="locked">确认移除偏好</button></div></div></div>

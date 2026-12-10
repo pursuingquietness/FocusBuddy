@@ -22,6 +22,6 @@ function change(event) {
 </template>
 
 <style scoped>
-.fb-deadline-order { display: inline-flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: .875rem; }
-.fb-deadline-order select { font: inherit; color: inherit; background: #fff; border: 1px solid var(--fb-border); border-radius: 6px; padding: 4px 8px; }
+.fb-deadline-order { display: inline-flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--fb-text-muted); }
+.fb-deadline-order select { width: auto; min-width: 184px; max-width: 100%; color: var(--fb-text); }
 </style>

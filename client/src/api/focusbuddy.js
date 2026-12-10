@@ -88,7 +88,7 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
     chat: async ({ message, conversationId, category }, { requestId, ...options } = {}) => {
       const response = await request.post('/focusbuddy/chat', {
         message, ...(conversationId ? { conversationId } : {}), ...(category ? { category } : {})
-      }, { ...options, timeout: 35000,
+      }, { ...options, timeout: 75000,
         ...(requestId ? { headers: { ...options.headers, 'Idempotency-Key': requestId } } : {}) })
       return response.data
     },
@@ -96,7 +96,7 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
       '/focusbuddy/chat/jobs/' + encodeURIComponent(requestId), { ...options, timeout: 3000 })).data,
     chatStream: async ({ message, conversationId, category }, { signal, onEvent, requestId } = {}) => {
       const timeout = new AbortController()
-      const timer = setTimeout(() => timeout.abort(), 35000)
+      const timer = setTimeout(() => timeout.abort(), 75000)
       const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal
       try {
         const headers = new Headers({ Accept: 'text/event-stream, application/json', 'Content-Type': 'application/json' })

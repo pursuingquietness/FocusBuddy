@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readChatEvents } from '../src/api/chatStream.js'
-import { clearAssistantSessions, createTaskWorkspace } from '../src/composables/taskWorkspace.js'
+import { claimWorkspaceAutoSend, clearAssistantSessions, createTaskWorkspace, expandedPathQueueId,
+  workspaceAutoSendState } from '../src/composables/taskWorkspace.js'
 import { orderedSteps, fromLocalDeadline, toLocalDeadline, isOverdue } from '../src/constants/taskDeadlines.js'
 
 const user = { id: 7, displayName: 'Test A', identityMode: 'LOCAL_DEVELOPMENT' }
@@ -1409,48 +1410,197 @@ function assistantFixture(overrides = {}, storage = new Map(), options = {}) {
   })
 }
 
-test('assistant restores conversation, queued drafts, selected path and checkboxes after reopening', async () => {
+test('assistant restores conversation, independent path drafts and checkboxes after reopening', async () => {
   const requests = []
-  const { workspace: w, storage } = assistantFixture({ chat: async request => {
+  const outline = expandedPathQueueId(candidateKey, 0)
+  const read = expandedPathQueueId(candidateKey, 1)
+  const chat = async request => {
     requests.push(request)
     return chatReply([pathTool(candidateKey, completionPaths), pendingTool(secondCandidateKey)])
-  } })
+  }
+  const { workspace: w, storage } = assistantFixture({ chat })
   await w.open()
   w.state.description = 'Help plan two tasks'
   await w.sendChat()
-  assert.deepEqual(w.state.candidateQueue.map(item => item.id), [candidateKey, secondCandidateKey])
-  assert.equal(w.state.activeQueueId, candidateKey)
+  assert.deepEqual(w.state.candidateQueue, [])
+  assert.equal(w.state.activeQueueId, null)
+  for (const [id, path] of [[candidateKey, 0], [candidateKey, 1], [secondCandidateKey, null]]) {
+    assert.equal(w.isChatCandidateSelected(id, path), false)
+    assert.equal(w.toggleChatCandidate(id, path), true)
+    assert.equal(w.isChatCandidateSelected(id, path), true)
+  }
+  assert.deepEqual(w.state.candidateQueue.map(item => item.id), [outline, read, secondCandidateKey])
+  assert.deepEqual(w.state.candidateQueue.map(item => item.checked), [true, true, true])
+  assert.deepEqual(w.state.candidateQueue.map(item => item.paths[0].draft.title), ['Agent task · Outline', 'Read the source', 'Agent task'])
+  assert.equal(w.state.activeQueueId, secondCandidateKey)
+  w.selectQueueItem(outline)
   assert.deepEqual(w.state.messages[1].tools[0].paths[0], {
     label: 'Outline', approach: 'Start with a short outline.', title: 'Agent task', category: 'study', steps: ['List points', 'Write a heading']
   })
   w.state.draft.title = 'My outline'
   w.state.draft.deadlineAt = '2026-11-29T10:00:00.000Z'
   w.setDraftStepDeadline(1, '2026-11-29T09:30:00.000Z')
-  w.selectQueuePath(candidateKey, 1)
+  await w.useChatCandidate(candidateKey, 1)
+  assert.equal(w.state.activeQueueId, read)
   w.state.draft.steps[0] = 'Read the first section instead'
+  w.toggleQueueChecked(read)
   w.toggleQueueChecked(secondCandidateKey)
   w.state.description = 'A follow-up draft'
   w.dispose()
 
-  const { workspace: restored } = assistantFixture({ chat: async request => {
-    requests.push(request)
-    return chatReply([pendingTool(candidateKey), pendingTool(secondCandidateKey)])
-  } }, storage)
+  const { workspace: restored } = assistantFixture({ chat }, storage)
   await restored.open()
   assert.equal(restored.state.conversationId, conversation)
   assert.equal(restored.state.description, 'A follow-up draft')
   assert.deepEqual(restored.state.messages.map(entry => entry.role), ['user', 'assistant'])
-  assert.deepEqual(restored.state.candidateQueue.map(item => item.checked), [true, false])
-  assert.equal(restored.state.candidateQueue[0].selectedPathIndex, 1)
+  assert.deepEqual(restored.state.candidateQueue.map(item => item.checked), [true, false, false])
+  assert.equal(restored.state.activeQueueId, read)
   assert.equal(restored.state.draft.steps[0], 'Read the first section instead')
-  restored.selectQueuePath(candidateKey, 0)
+  await restored.useChatCandidate(candidateKey, 0)
   assert.deepEqual(restored.state.draft, { title: 'My outline', category: 'study', steps: ['List points', 'Write a heading'],
     deadlineAt: '2026-11-29T10:00:00.000Z', stepDeadlines: [null, '2026-11-29T09:30:00.000Z'] })
   await restored.sendChat()
   assert.deepEqual(requests[1], { message: 'A follow-up draft', conversationId: conversation })
-  assert.equal(restored.state.candidateQueue.length, 2)
+  assert.equal(restored.state.candidateQueue.length, 3)
   await restored.useChatCandidate(secondCandidateKey)
   assert.equal(restored.state.activeQueueId, secondCandidateKey)
+})
+
+test('reopening a missing path from the chat creates only that path card', async () => {
+  const first = assistantFixture({ chat: async () => chatReply([pathTool(candidateKey, completionPaths)]) })
+  await first.workspace.open()
+  first.workspace.state.description = 'Plan two paths'
+  await first.workspace.sendChat()
+  first.workspace.dispose()
+  const read = expandedPathQueueId(candidateKey, 1)
+
+  const { workspace: w } = assistantFixture({}, first.storage)
+  await w.open()
+  assert.equal(w.state.candidateQueue.length, 0)
+  await w.useChatCandidate(candidateKey, 1)
+  assert.deepEqual(w.state.candidateQueue.map(item => [item.id, item.checked]), [[read, true]])
+  assert.equal(w.state.activeQueueId, read)
+  assert.equal(w.state.draft.title, 'Read the source')
+  w.discardQueueItem(read)
+  await w.useChatCandidate(candidateKey, 1)
+  assert.deepEqual(w.state.candidateQueue.map(item => [item.status, item.checked]), [['pending', true]])
+})
+
+test('chat toggles restore discarded edits, remove unsaved choices and persist the next focused draft', async () => {
+  const { workspace: w, storage } = assistantFixture({
+    chat: async () => chatReply([pathTool(candidateKey, completionPaths), pendingTool(secondCandidateKey)])
+  })
+  await w.open()
+  w.state.description = 'Compare approaches'
+  await w.sendChat()
+  w.toggleChatCandidate(candidateKey, 0)
+  w.state.draft.title = 'My revised outline'
+  w.toggleChatCandidate(candidateKey, 1)
+  w.toggleChatCandidate(secondCandidateKey)
+  w.discardQueueItem(expandedPathQueueId(candidateKey, 0))
+  assert.equal(w.isChatCandidateSelected(candidateKey, 0), false)
+  assert.equal(w.toggleChatCandidate(candidateKey, 0), true)
+  assert.equal(w.state.draft.title, 'My revised outline')
+  assert.deepEqual([w.state.candidateQueue[0].status, w.state.candidateQueue[0].checked], ['pending', true])
+  assert.equal(w.toggleChatCandidate(secondCandidateKey), false)
+  assert.equal(w.isChatCandidateSelected(secondCandidateKey), false)
+  assert.equal(w.state.activeQueueId, expandedPathQueueId(candidateKey, 0))
+  w.state.draft.title = ''
+  await w.confirm()
+  assert.equal(w.state.candidateQueue[0].status, 'error')
+  assert.equal(w.toggleChatCandidate(candidateKey, 0), false)
+  assert.equal(w.isChatCandidateSelected(candidateKey, 0), false)
+  assert.equal(w.state.error, '')
+  assert.equal(w.state.draft.title, 'Read the source')
+
+  const { workspace: restored } = assistantFixture({}, storage)
+  await restored.open()
+  assert.deepEqual(restored.state.candidateQueue.map(item => item.id), [expandedPathQueueId(candidateKey, 1)])
+  assert.equal(restored.isChatCandidateSelected(candidateKey, 1), true)
+  assert.equal(restored.toggleChatCandidate(candidateKey, 1), false)
+  assert.equal(restored.state.activeQueueId, null)
+  assert.deepEqual(restored.state.candidateQueue, [])
+  assert.equal(restored.state.draft.title, '')
+})
+
+test('an unknown save outcome locks both adding and removing chat candidates, including after reload', async () => {
+  const { workspace: w, storage } = assistantFixture({
+    chat: async () => chatReply([pendingTool(), pendingTool(secondCandidateKey)]),
+    createTask: async () => { throw new Error('response lost') }
+  })
+  await w.open()
+  w.state.description = 'Plan two tasks'
+  await w.sendChat()
+  w.toggleChatCandidate(candidateKey)
+  await w.confirm()
+  const { workspace: restored } = assistantFixture({}, storage)
+  await restored.open()
+  for (const session of [w, restored]) {
+    const pending = session.state.pending
+    assert.ok(pending)
+    assert.equal(session.toggleChatCandidate(candidateKey), false)
+    assert.equal(session.toggleChatCandidate(secondCandidateKey), false)
+    assert.equal(session.isChatCandidateSelected(candidateKey), true)
+    assert.equal(session.isChatCandidateSelected(secondCandidateKey), false)
+    assert.equal(session.state.activeQueueId, candidateKey)
+    assert.equal(session.state.pending, pending)
+  }
+})
+
+test('assistant restores legacy v1 queue items with their selected completion path', async () => {
+  const paths = completionPaths.map(({ label, approach, ...path }) => ({ label: label.trim(), approach: approach.trim(),
+    draft: { title: 'Agent task', category: 'study', ...path } }))
+  const candidate = { title: 'Agent task', category: 'study', steps: ['Open paper', 'Write a question'] }
+  const tool = { kind: 'candidate', name: '任务候选', summary: '等待确认', requestId: candidateKey, durable: true,
+    candidate, paths: paths.map(({ label, approach, draft }) => ({ label, approach, ...draft })) }
+  const storage = new Map([[assistantStorageKey, JSON.stringify({ version: 1, userId: '7', conversationId: conversation,
+    description: '', messages: [{ role: 'assistant', text: '核对候选。', conversationId: conversation, tools: [tool], evidence: [] }],
+    activeQueueId: candidateKey,
+    candidateQueue: [{ id: candidateKey, requestId: candidateKey, source: 'agent', durable: true, checked: true,
+      status: 'pending', selectedPathIndex: 1, paths }] })]])
+  const { workspace: w } = assistantFixture({}, storage)
+
+  await w.open()
+
+  assert.equal(w.state.activeQueueId, candidateKey)
+  const [item] = w.state.candidateQueue
+  assert.equal(item.sourceRequestId, candidateKey)
+  assert.equal(item.pathIndex, null)
+  assert.equal(item.durable, true)
+  assert.equal(item.checked, true)
+  assert.equal(item.selectedPathIndex, 1)
+  assert.deepEqual(item.paths, paths)
+  assert.deepEqual(w.state.draft, paths[1].draft)
+  w.selectQueuePath(candidateKey, 0)
+  assert.deepEqual(w.state.draft, paths[0].draft)
+
+  const legacySaved = JSON.parse(storage.get(assistantStorageKey))
+  Object.assign(legacySaved.candidateQueue[0], { status: 'saved', savedTaskId: '70', checked: false, selectedPathIndex: 1 })
+  legacySaved.messages[0].tools[0].savedTaskId = '70'
+  storage.set(assistantStorageKey, JSON.stringify(legacySaved))
+  const { workspace: restored } = assistantFixture({}, storage)
+  await restored.open()
+  assert.deepEqual(restored.state.messages[0].tools[0].paths.map(path => path.savedTaskId), [undefined, '70'])
+})
+
+test('path titles preserve distinct titles and labels and clamp combined Unicode titles', async () => {
+  const baseTitle = '📝'.repeat(200)
+  const existingLabel = '📝'
+  const longTool = pathTool(candidateKey, [completionPaths[0], completionPaths[1], {
+    ...completionPaths[0], label: existingLabel
+  }])
+  longTool.result.pendingAction.candidate.title = baseTitle
+  const { workspace: w } = assistantFixture({ chat: async () => chatReply([longTool]) })
+  await w.open()
+  w.state.description = 'Plan three paths'
+  await w.sendChat()
+  for (const index of [0, 1, 2]) w.toggleChatCandidate(candidateKey, index)
+
+  const [composed, distinct, alreadyLabeled] = w.state.candidateQueue.map(item => item.paths[0].draft.title)
+  assert.equal(composed, `${'📝'.repeat(190)} · Outline`)
+  assert.equal([...composed].length, 200)
+  assert.equal(distinct, 'Read the source')
+  assert.equal(alreadyLabeled, baseTitle)
 })
 
 test('invalid completion paths fall back to the validated primary candidate', async () => {
@@ -1470,6 +1620,7 @@ test('invalid completion paths fall back to the validated primary candidate', as
     w.state.description = 'Plan a task'
     await w.sendChat()
     assert.equal(w.state.messages[1].tools[0].paths, undefined)
+    assert.equal(w.toggleChatCandidate(candidateKey), true)
     assert.deepEqual(w.state.candidateQueue[0].paths[0], {
       label: '', approach: '', draft: { title: 'Agent task', category: 'study', steps: ['Open paper', 'Write a question'] }
     })
@@ -1590,6 +1741,9 @@ test('single assistant save keeps the page active and focuses the next eligible 
   await w.open()
   w.state.description = 'Plan two tasks'
   await w.sendChat()
+  w.toggleChatCandidate(candidateKey)
+  w.toggleChatCandidate(secondCandidateKey)
+  w.selectQueueItem(candidateKey)
   w.state.draft.title = 'My first task'
   await w.confirm()
   assert.deepEqual(saved, ['70'])
@@ -1597,6 +1751,8 @@ test('single assistant save keeps the page active and focuses the next eligible 
   assert.equal(w.state.savedCandidateTaskId, null)
   assert.equal(w.state.candidateQueue[0].status, 'saved')
   assert.equal(w.state.candidateQueue[0].checked, false)
+  assert.equal(w.toggleChatCandidate(candidateKey), false)
+  assert.equal(w.isChatCandidateSelected(candidateKey), true)
   assert.equal(w.state.messages[1].tools[0].savedTaskId, '70')
   assert.equal(w.state.activeQueueId, secondCandidateKey)
   assert.equal(w.state.pending, null)
@@ -1709,10 +1865,56 @@ test('an older pending-task record takes precedence over any unrelated focused d
   assert.equal(w.state.draft.title, 'Unrelated unfinished draft')
 })
 
-test('durable assistant batch confirms each selected path with its own candidate request ID', async () => {
+test('assistant saves two checked paths with separate ordinary request keys even for durable chat jobs', async () => {
+  const requests = []
+  const thirdPath = { label: 'Rehearse', approach: 'Start with a rehearsal.', steps: ['Record a summary', 'Listen to the draft'] }
+  const paths = [...completionPaths, thirdPath]
+  const thirdKey = '35235885-162c-4cdd-9a1a-e5d3867f3593'
+  const keys = [key, secondCandidateKey, thirdKey]
+  const { workspace: w, storage } = assistantFixture({
+    chat: async (_request, options) => chatReply([pathTool(candidateKey, paths)], {
+      requestId: options.requestId, jobId: chatJobId, status: 'SUCCEEDED'
+    }),
+    createTask: async (payload, requestId, options) => {
+      requests.push([structuredClone(payload), requestId, Object.hasOwn(options, 'candidate')])
+      return { ...task, id: 70 + requests.length }
+    }
+  }, new Map(), { chatJobs: true, createRequestKey: () => keys.shift() })
+  await w.open()
+  w.state.description = 'Plan three durable paths'
+  await w.sendChat()
+  const [outline, read, rehearse] = paths.map((_, index) => expandedPathQueueId(candidateKey, index))
+  for (const index of [0, 1, 2]) w.toggleChatCandidate(candidateKey, index)
+  assert.deepEqual(w.state.candidateQueue.map(item => [item.id, item.requestId, item.durable, item.checked]),
+    [outline, read, rehearse].map(id => [id, null, false, true]))
+  w.toggleQueueChecked(read)
+  w.state.draft.steps[1] = 'Listen and revise one point'
+  await w.confirmSelected()
+
+  assert.deepEqual(requests, [
+    [{ title: 'Agent task · Outline', category: 'study', steps: ['List points', 'Write a heading'] }, secondCandidateKey, false],
+    [{ title: 'Agent task · Rehearse', category: 'study', steps: ['Record a summary', 'Listen and revise one point'] }, thirdKey, false]
+  ])
+  assert.equal(w.state.messages[1].tools[0].savedTaskId, undefined)
+  assert.deepEqual(w.state.messages[1].tools[0].paths.map(path => path.savedTaskId), ['71', undefined, '72'])
+  assert.equal(storage.has(pendingTaskStorageKey), false)
+  w.dispose()
+
+  const { workspace: restored } = assistantFixture({}, storage, { chatJobs: true })
+  await restored.open()
+  assert.deepEqual(restored.state.candidateQueue.map(item => [item.id, item.status, item.savedTaskId, item.checked]), [
+    [outline, 'saved', '71', false], [read, 'pending', null, false], [rehearse, 'saved', '72', false]
+  ])
+  assert.deepEqual(restored.state.messages[1].tools[0].paths.map(path => path.savedTaskId), ['71', undefined, '72'])
+  assert.equal(restored.state.activeQueueId, read)
+  assert.equal(restored.toggleChatCandidate(candidateKey, 0), false)
+  assert.equal(restored.isChatCandidateSelected(candidateKey, 0), true)
+})
+
+test('single-path durable assistant candidates retain their confirmation request ID and saved link', async () => {
   const requests = []
   const { workspace: w } = assistantFixture({
-    chat: async (_request, options) => chatReply([pendingTool(), pathTool(secondCandidateKey, completionPaths)], {
+    chat: async (_request, options) => chatReply([pathTool(candidateKey, completionPaths.slice(0, 1))], {
       requestId: options.requestId, jobId: chatJobId, status: 'SUCCEEDED'
     }),
     createTask: async (payload, requestId, options) => {
@@ -1725,14 +1927,141 @@ test('durable assistant batch confirms each selected path with its own candidate
     }
   }, new Map(), { chatJobs: true })
   await w.open()
-  w.state.description = 'Plan two durable candidates'
+  w.state.description = 'Plan one durable path'
   await w.sendChat()
-  w.selectQueuePath(secondCandidateKey, 1)
-  w.state.draft.steps[1] = 'Mark two sentences'
+  assert.equal(w.toggleChatCandidate(candidateKey), true)
+  assert.deepEqual(w.state.candidateQueue.map(item => [item.id, item.requestId, item.durable, item.checked]),
+    [[candidateKey, candidateKey, true, true]])
   await w.confirmSelected()
   assert.deepEqual(requests, [
-    [{ title: 'Agent task', category: 'study', steps: ['Open paper', 'Write a question'] }, candidateKey, true],
-    [{ title: 'Read the source', category: 'reading', steps: ['Read the abstract', 'Mark two sentences'] }, secondCandidateKey, true]
+    [{ title: 'Agent task', category: 'study', steps: ['List points', 'Write a heading'] }, candidateKey, true]
   ])
-  assert.deepEqual(w.state.messages[1].tools.map(tool => tool.savedTaskId), ['71', '72'])
+  assert.equal(w.state.messages[1].tools[0].savedTaskId, '71')
+})
+
+test('only a fresh workspace navigation marker can be claimed, once', () => {
+  const stale = workspaceAutoSendState()
+  const fresh = workspaceAutoSendState()
+  assert.equal(claimWorkspaceAutoSend(null), false)
+  assert.equal(claimWorkspaceAutoSend({ autoSend: true }), false)
+  assert.equal(claimWorkspaceAutoSend(stale), false)
+  assert.equal(claimWorkspaceAutoSend(fresh), true)
+  assert.equal(claimWorkspaceAutoSend(fresh), false)
+})
+
+test('workspace entry sends once via the normal stream and preserves restored chat and unsaved drafts', async () => {
+  const first = assistantFixture({ chat: async () => chatReply([pendingTool()]) })
+  await first.workspace.open()
+  first.workspace.state.description = 'Old task'
+  await first.workspace.sendChat()
+  first.workspace.toggleChatCandidate(candidateKey)
+  first.workspace.state.draft.title = 'Unsaved edit'
+  first.workspace.dispose()
+  const requests = []
+  const { workspace: w } = assistantFixture({ chatStream: async request => {
+    requests.push(request)
+    return chatReply([pathTool(secondCandidateKey, completionPaths)])
+  } }, first.storage, { streamChat: true })
+  await w.open()
+
+  assert.equal(await w.consumeWorkspaceDescription('  New workspace task  ', { autoSend: true }), true)
+  assert.deepEqual(requests, [{ message: 'New workspace task', conversationId: conversation }])
+  assert.deepEqual(w.state.messages.filter(entry => entry.role === 'user').map(entry => entry.text), ['Old task', 'New workspace task'])
+  assert.deepEqual(w.state.candidateQueue.map(item => item.id), [candidateKey])
+  assert.equal(w.state.activeQueueId, candidateKey)
+  assert.equal(w.isChatCandidateSelected(secondCandidateKey, 0), false)
+  assert.equal(w.state.candidateQueue[0].paths[0].draft.title, 'Unsaved edit')
+  assert.equal(w.state.description, '')
+})
+
+test('workspace entry prefills without a marker, while offline, or while an earlier operation is unresolved', async t => {
+  const cases = [
+    { name: 'prefill only', autoSend: false },
+    { name: 'offline', offline: true, notice: /网络已断开.*手动发送/ },
+    { name: 'save pending', pending: true, notice: /上次保存.*先处理保存/ },
+    { name: 'chat recovery', chatJobs: true, notice: /上次对话仍在恢复中.*查询或重试/ }
+  ]
+  for (const { name, autoSend = true, offline, pending, chatJobs, notice } of cases) {
+    await t.test(name, async () => {
+      const storage = new Map()
+      if (pending) storage.set(pendingTaskStorageKey, JSON.stringify({ userId: '7', key,
+        payload: { title: 'Earlier save', steps: ['One', 'Two'] } }))
+      if (chatJobs) storage.set(pendingChatStorage, key)
+      const calls = []
+      const { workspace: w } = assistantFixture({
+        chat: async () => { calls.push('chat'); return chatReply() },
+        chatStream: async () => { calls.push('stream'); return chatReply() },
+        getChatJob: async () => ({ requestId: key, jobId: chatJobId, status: 'RUNNING' })
+      }, storage, { chatJobs, streamChat: true, initiallyOnline: !offline })
+      await w.open()
+
+      assert.equal(await w.consumeWorkspaceDescription('Draft from workspace', { autoSend }), false)
+      assert.equal(w.state.description, 'Draft from workspace')
+      assert.equal(JSON.parse(storage.get(assistantStorageKey)).description, 'Draft from workspace')
+      assert.deepEqual(calls, [])
+      if (notice) assert.match(w.state.notice, notice)
+      else assert.equal(w.state.notice, '')
+    })
+  }
+})
+
+
+test('thinking stream groups rounds and tools, supports manual control and restores its snapshot', async () => {
+  const entered = deferred()
+  const done = deferred()
+  const first = assistantFixture({ chatStream: async (_, { onEvent }) => { entered.resolve(onEvent); return done.promise } }, new Map(), { streamChat: true })
+  const w = first.workspace
+  await w.open()
+  w.state.description = 'Thinking'
+  const pending = w.sendChat()
+  const emit = await entered.promise
+  emit({ type: 'reasoning', data: { round: 1, text: '第一' } })
+  emit({ type: 'reasoning', data: { round: 1, text: '步' } })
+  emit({ type: 'tool', data: { toolName: 'create_micro_task', phase: 'running' } })
+  emit({ type: 'tool', data: { toolName: 'create_micro_task', phase: 'finished' } })
+  emit({ type: 'reasoning', data: { round: 2, text: '第二步' } })
+  assert.deepEqual(w.state.chatPreview.thinkingSteps.map(step => step.label || step.name), ['分析需求', '任务候选', '整理回复'])
+  assert.equal(w.state.chatPreview.thinkingSteps[0].text, '第一步')
+  assert.equal(w.state.chatPreview.thinkingSteps[1].phase, 'finished')
+  emit({ type: 'delta', data: { text: '答' } })
+  assert.equal(w.state.chatPreview.thinkingOpen, false)
+  w.togglePreviewThinking()
+  emit({ type: 'delta', data: { text: '复' } })
+  assert.equal(w.state.chatPreview.thinkingOpen, true)
+  done.resolve(chatReply())
+  await pending
+  const thinking = JSON.parse(JSON.stringify(w.state.messages[1].thinking))
+  assert.deepEqual(thinking.map(step => step.label || step.name), ['分析需求', '任务候选', '整理回复'])
+  w.dispose()
+  const restored = assistantFixture({}, first.storage)
+  await restored.workspace.open()
+  assert.deepEqual(restored.workspace.state.messages[1].thinking, thinking)
+  restored.workspace.dispose()
+})
+
+test('thinking truncates preview and persistence and rejects invalid events', async () => {
+  const entered = deferred(); const done = deferred()
+  const { workspace: w } = fixture({ chatStream: async (_, { onEvent }) => { entered.resolve(onEvent); return done.promise } }, new Map(), { streamChat: true })
+  await w.open(); w.state.description = 'long'
+  const pending = w.sendChat(); const emit = await entered.promise
+  emit({ type: 'reasoning', data: { round: 1, text: 'x'.repeat(25000) } })
+  assert.equal(w.state.chatPreview.thinkingSteps[0].text.length, 24000)
+  done.resolve(chatReply()); await pending
+  assert.equal(w.state.messages[1].thinking[0].text, 'x'.repeat(12000) + '…')
+  for (const data of [{ round: 0, text: 'x' }, { round: 1, text: null }, {}]) {
+    const f = fixture({ chatStream: async (_, { onEvent }) => { onEvent({ type: 'reasoning', data }); return chatReply() } }, new Map(), { streamChat: true })
+    await f.workspace.open(); f.workspace.state.description = 'bad'; await f.workspace.sendChat()
+    assert.equal(f.workspace.state.messages[0].status, 'failed')
+    assert.equal(f.workspace.state.messages.length, 1)
+  }
+})
+
+test('restores an older assistant snapshot without thinking', async () => {
+  const first = assistantFixture({ chatStream: async () => chatReply() }, new Map(), { streamChat: true })
+  await first.workspace.open(); first.workspace.state.description = 'old'; await first.workspace.sendChat()
+  first.workspace.dispose()
+  const next = assistantFixture({}, first.storage)
+  await next.workspace.open()
+  assert.equal(next.workspace.state.messages[1].thinking, undefined)
+  next.workspace.dispose()
 })

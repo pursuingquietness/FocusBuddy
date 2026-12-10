@@ -163,7 +163,7 @@ test('chat uses non-streaming DTO fields, omits absent optionals and waits beyon
   assert.deepEqual(calls[0][1], { message: 'Hello' })
   assert.equal(calls[0][0], '/focusbuddy/chat')
   assert.equal(calls[0][2].signal, signal)
-  assert.equal(calls[0][2].timeout, 35000)
+  assert.equal(calls[0][2].timeout, 75000)
   await api.chat({ message: 'Continue', conversationId: '65b420cf-75fb-4c8d-9c9f-67c02bb30b28', category: 'study' })
   assert.deepEqual(calls[1][1], { message: 'Continue', conversationId: '65b420cf-75fb-4c8d-9c9f-67c02bb30b28', category: 'study' })
 })

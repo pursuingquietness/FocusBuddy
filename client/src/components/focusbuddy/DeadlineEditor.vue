@@ -19,7 +19,7 @@ watch(() => props.deadline, () => { editing.value = false })
   <button v-if="!editing" class="fb-button fb-button-secondary" type="button" :disabled="disabled" @click="open">{{ label }}</button>
   <form v-else class="fb-deadline-edit" @submit.prevent="emit('save', draft)">
     <fieldset :disabled="disabled">
-      <DeadlineInput v-model="draft" :label="label" />
+      <DeadlineInput v-model="draft" :label="label" :disabled="disabled" />
       <p v-if="afterDeadline(draft, taskDeadline)" class="fp-caption">此步骤晚于任务截止时间，仍可保存。</p>
       <div class="fp-actions">
         <button class="fb-button fb-button-primary" type="submit" :disabled="draft === (deadline ?? null)">保存</button>

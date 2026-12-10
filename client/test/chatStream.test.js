@@ -18,12 +18,14 @@ test('decodes split UTF-8 and CRLF frames and forwards stages, deltas and tools 
   const finalizing = { stage: 'FINALIZING', round: 1, code: 'EVIDENCE_VERIFIED', elapsedMs: 140 }
   const result = await readChatEvents(body(': ready\r\n\r\n'
     + `event: stage\r\ndata: ${JSON.stringify(thinking)}\r\n\r\n`
+    + 'event: reasoning\r\ndata: {"round":1,"text":"分析"}\r\n\r\n'
     + 'event: delta\r\ndata: {"text":"先打开"}\r\n\r\n'
     + 'event: tool\ndata: {"toolName":"get_task_status",\ndata: "phase":"running"}\n\n'
     + `event: stage\r\ndata: ${JSON.stringify(finalizing)}\r\n\r\n`
     + 'event: done\ndata: {"reply":"先打开"}\n\n', 1), event => seen.push(event))
   assert.deepEqual(seen, [
     { type: 'stage', data: thinking },
+    { type: 'reasoning', data: { round: 1, text: '分析' } },
     { type: 'delta', data: { text: '先打开' } },
     { type: 'tool', data: { toolName: 'get_task_status', phase: 'running' } },
     { type: 'stage', data: finalizing }
@@ -76,4 +78,13 @@ test('cancels the reader on a terminal reply without waiting for the socket to c
   })
   assert.deepEqual(await readChatEvents(open), { reply: 'ok' })
   assert.equal(cancelled, true)
+})
+
+
+test('reasoning frames retain strict size and JSON object validation', async () => {
+  const oversized = `event: reasoning\ndata: {"text":"${'x'.repeat(65536)}"}\n\n`
+  await assert.rejects(readChatEvents(body(oversized, 4096)), { code: 'INVALID_CHAT_RESPONSE' })
+  for (const data of ['null', '[]', '"text"', '{']) {
+    await assert.rejects(readChatEvents(body(`event: reasoning\ndata: ${data}\n\n`)), { code: 'INVALID_CHAT_RESPONSE' })
+  }
 })

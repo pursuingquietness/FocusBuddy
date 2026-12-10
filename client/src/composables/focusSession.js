@@ -12,11 +12,11 @@ function startIntent(value) {
   return { taskId: value.taskId, body: { durationSeconds: value.durationSeconds, ...(value.stepId != null ? { stepId: value.stepId } : {}) } }
 }
 function message(error) {
-  const code = error.response?.data?.code || error.code
+  const code = error.response?.status === 403 ? 'FORBIDDEN' : error.response?.data?.code || error.code
   return ({ INVALID_START: '请选择任务及 1–120 分钟的整数时长。', LOCAL_STORAGE: '无法保存本次请求记录，请检查浏览器存储后重试。',
     BROKEN_RECORD: '浏览器中的专注请求记录无法读取，已停止新建请求以免重复启动。',
-    INVALID_RESPONSE: '服务端返回的会话暂时无法识别，请重新读取。', IDENTITY_CHANGED: '本机身份已变化，请刷新后继续。原请求仍按原身份保留。',
-    FORBIDDEN: '本机开发身份不可用，请检查开发配置。', NOT_FOUND: '未找到当前身份可访问的记录。',
+    INVALID_RESPONSE: '暂时无法识别本次专注状态，请刷新后重试。', IDENTITY_CHANGED: '当前登录身份已变化，请刷新页面后继续。',
+    FORBIDDEN: '当前登录状态不可用，请重新登录或刷新页面。', NOT_FOUND: '未找到可查看的记录。',
     CONFLICT: '专注或任务状态已变化，请重新读取后操作。', OFFLINE: '网络已断开，恢复连接后将重新核对服务端状态。' })[code]
     || '请求未能完成，请重新读取后核对结果。不会自动重发写入请求。'
 }
@@ -27,12 +27,13 @@ export function createFocusSession(api, { storage, now = () => performance.now()
   let disposed = false
   let sequence = 0
   let controller
+  let quietController = null
   let owner = null
   let lastSessionId = null
   let sampledAt = 0
   let remainingAtSample = 0
   const storageKey = () => `focusbuddy:focus:v1:${owner}`
-  const current = operation => !disposed && operation.sequence === sequence
+  const current = operation => operation.isCurrent()
   function saveRecord(required = false) {
     try { storage.setItem(storageKey(), JSON.stringify({ userId: owner, lastSessionId, pendingStart: state.pendingStart, pendingFeedback: state.pendingFeedback })) }
     catch { if (required) throw problem('LOCAL_STORAGE'); state.notice = '会话已从服务器确认，但浏览器临时记录未保存；刷新后可重新读取活跃会话。' }
@@ -62,8 +63,7 @@ export function createFocusSession(api, { storage, now = () => performance.now()
     if (!current(operation)) return false
     if (!isTrustedUser(user)) throw problem('FORBIDDEN')
     if (state.user && state.user.id !== user.id) {
-      Object.assign(state, { user: null, session: null, task: null, feedback: null, pendingStart: null, pendingFeedback: null, loaded: false })
-      owner = null; lastSessionId = null
+      clearContext()
       throw problem('IDENTITY_CHANGED')
     }
     state.user = user
@@ -71,11 +71,22 @@ export function createFocusSession(api, { storage, now = () => performance.now()
     if (state.recoveryError) throw problem('BROKEN_RECORD')
     return true
   }
+  function clearContext() {
+    Object.assign(state, { user: null, session: null, task: null, feedback: null, pendingStart: null, pendingFeedback: null,
+      loaded: false, synchronized: false, recoveryError: false, remainingSeconds: 0, atDeadline: false, notice: '' })
+    owner = null; lastSessionId = null
+  }
+  function abortQuietRefresh() {
+    quietController?.abort()
+    quietController = null
+  }
   function begin(busy) {
+    abortQuietRefresh()
     controller?.abort()
     controller = new AbortController()
-    state.busy = busy; if (busy !== 'syncing') state.error = ''; state.synchronized = false
-    return { sequence: ++sequence, signal: controller.signal }
+    state.busy = busy; state.error = ''; state.synchronized = false
+    const startedSequence = ++sequence
+    return { signal: controller.signal, isCurrent: () => !disposed && sequence === startedSequence }
   }
   function finish(operation) { if (current(operation)) state.busy = '' }
   function report(operation, error) { if (current(operation)) state.error = message(error) }
@@ -121,7 +132,11 @@ export function createFocusSession(api, { storage, now = () => performance.now()
       if (quiet && terminal(state.session)) session = state.session
       else {
         try { session = await api.getSession(lastSessionId, { signal: operation.signal }) }
-        catch (error) { if (error.response?.status !== 404) throw error; lastSessionId = null; saveRecord() }
+        catch (error) {
+          if (error.response?.status !== 404) throw error
+          if (!current(operation)) return
+          lastSessionId = null; saveRecord()
+        }
       }
     }
     if (!current(operation)) return
@@ -143,8 +158,25 @@ export function createFocusSession(api, { storage, now = () => performance.now()
   async function refresh({ quiet = false } = {}) {
     if (disposed || state.busy) return
     if (!state.online) { state.synchronized = false; return }
-    const operation = begin(quiet ? 'syncing' : 'loading')
-    try { if (await identify(operation)) await readServer(operation, quiet) }
+    if (quiet && state.loaded && state.synchronized) {
+      if (quietController) return
+      const startedSequence = sequence
+      const activeController = quietController = new AbortController()
+      const { signal } = activeController
+      const quietCurrent = () => !disposed && !signal.aborted && startedSequence === sequence && quietController === activeController
+      const operation = { signal, isCurrent: quietCurrent }
+      try { if (await identify(operation)) await readServer(operation, true) }
+      catch (error) {
+        const code = error.response?.data?.code || error.code
+        if (quietCurrent() && (code === 'IDENTITY_CHANGED' || code === 'FORBIDDEN' || error.response?.status === 403)) {
+          clearContext()
+          report(operation, error)
+        }
+      } finally { if (quietController === activeController) quietController = null }
+      return
+    }
+    const operation = begin('loading')
+    try { if (await identify(operation)) await readServer(operation) }
     catch (error) { report(operation, error) } finally { finish(operation) }
   }
   async function start(value) {
@@ -169,7 +201,7 @@ export function createFocusSession(api, { storage, now = () => performance.now()
       accept(session)
       state.pendingStart = null; saveRecord()
       await readServer(operation)
-      if (current(operation)) state.notice = '专注会话已确认。计时开始不代表任务完成，也不会自动提交行动反馈。'
+      if (current(operation)) state.notice = '专注已开始。'
     } catch (error) {
       if (current(operation)) {
         if (!restored && posted && [400, 403, 409].includes(error.response?.status)) { state.pendingStart = null; saveRecord() }
@@ -211,7 +243,7 @@ export function createFocusSession(api, { storage, now = () => performance.now()
       if (!positiveId(row?.id) || row.taskId !== session.taskId || row.sessionId !== session.id || row.reportedStarted !== reportedStarted) throw problem('INVALID_RESPONSE')
       state.feedback = row; state.pendingFeedback = null; saveRecord()
       state.synchronized = true
-      state.notice = '已记录你的行动反馈。它与计时结束、任务完成分别保存。'
+      state.notice = '已记录你的行动反馈。'
     } catch (error) {
       if (current(operation)) {
         if (!posted || error.response?.status) { state.pendingFeedback = null; saveRecord() }
@@ -222,13 +254,14 @@ export function createFocusSession(api, { storage, now = () => performance.now()
   }
   function prepareNext() {
     if (disposed || state.recoveryError || state.busy || active(state.session) || state.pendingStart) return
+    abortQuietRefresh()
     Object.assign(state, { session: null, task: null, feedback: null, remainingSeconds: 0, atDeadline: false, notice: '' })
     lastSessionId = null; saveRecord()
   }
   function setOnline(online) {
     state.online = online; state.synchronized = false
-    if (!online) { controller?.abort(); sequence++; state.busy = '' }
+    if (!online) { abortQuietRefresh(); controller?.abort(); sequence++; state.busy = '' }
   }
-  function dispose() { disposed = true; sequence++; controller?.abort() }
+  function dispose() { disposed = true; sequence++; abortQuietRefresh(); controller?.abort() }
   return { state, refresh, start, act, submitFeedback, tick, prepareNext, setOnline, dispose }
 }

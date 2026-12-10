@@ -1,6 +1,6 @@
 export const statusLabels = { TODO: '待开始', IN_PROGRESS: '进行中', COMPLETED: '已完成', CANCELLED: '已取消' }
 export const focusBuddyBase = '/focusbuddy'
-export const wechatEnabled = import.meta.env?.VITE_FOCUSBUDDY_WECHAT_ENABLED !== 'false'
+export const wechatEnabled = import.meta.env?.VITE_FOCUSBUDDY_WECHAT_ENABLED === 'true'
 export const isActionableTask = task => task?.status === 'TODO' || task?.status === 'IN_PROGRESS'
 
 export function formatTaskDate(value) {
@@ -28,7 +28,7 @@ const count = value => Number.isSafeInteger(value) && value >= 0
 const instant = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT.+(?:Z|[+-]\d\d:\d\d)$/.test(value) && Number.isFinite(Date.parse(value))
 
 export function formatHistoryTime(value) {
-  return instant(value) ? new Date(value).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'shortOffset' }) : '—'
+  return instant(value) ? new Date(value).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—'
 }
 
 export function historyDateInput(date) {
@@ -120,12 +120,12 @@ export function scheduleFeedbackSource(data, requestedId) {
 }
 
 export function historyError(error, section) {
-  if (error?.response?.status === 404 && section === 'event') return '此证据不可见。它可能不存在、已删除，或不属于当前用户。'
+  if (error?.response?.status === 404 && section === 'event') return '此记录不可见，请从任务反馈重新打开。'
   if (error?.response?.status === 404) return '此任务或反馈不可见，请重新读取任务列表。'
   if (error?.code === 'IDENTITY_CHANGED') return '当前身份已变化，旧内容已清除；请刷新页面后重试。'
-  if (error?.code === 'FORBIDDEN' || error?.response?.status === 403) return '当前本机开发身份不可用，旧内容已清除。'
-  if (error?.code === 'INVALID_HISTORY_RANGE') return '请选择有效的开始和结束日期；结束日期不包含在内，时间窗最多 366 天。'
-  if (error?.code === 'INVALID_HISTORY_DATA') return '服务返回内容无法识别，未展示为有效记录，请重试。'
+  if (error?.code === 'FORBIDDEN' || error?.response?.status === 403) return '当前登录状态不可用，已清除旧内容，请刷新页面或重新登录。'
+  if (error?.code === 'INVALID_HISTORY_RANGE') return '请选择有效的开始和结束日期，统计范围最多 366 天。'
+  if (error?.code === 'INVALID_HISTORY_DATA') return '暂时无法显示这条记录，请重试。'
   return '暂时无法读取，请检查连接后重试。'
 }
 

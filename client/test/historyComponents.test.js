@@ -68,9 +68,21 @@ test('real history component reads all three data sources and follows its server
     assert.match(text(f.root), /真实证据/)
     assert.match(text(f.root), /未启动/)
     assert.doesNotMatch(text(f.root), /合成数据|示例日期/)
+    assert.doesNotMatch(text(f.root), /本机开发身份|Asia\/Shanghai|GMT\+|会话 #|事件 #|原始事件编号/)
     const more = find(f.root, el => el.tag === 'button' && text(el).includes('加载更多'))
     assert.ok(more); await more.props.onClick(); await flush()
     assert.deepEqual(f.calls.filter(call => call[0] === 'list'), [['list', undefined], ['list', 70]])
+  } finally { f.cleanup() }
+})
+
+test('the raw event lookup is available only when debug=1', async () => {
+  const f = await mount('/history?debug=1&eventId=21')
+  try {
+    assert.match(text(f.root), /原始事件编号/)
+    assert.match(text(f.root), /真实证据/)
+    await f.router.replace('/history?debug=0&eventId=21'); await flush()
+    assert.doesNotMatch(text(f.root), /原始事件编号/)
+    assert.match(text(f.root), /真实证据/)
   } finally { f.cleanup() }
 })
 
@@ -79,7 +91,7 @@ test('refreshing a deleted evidence ID removes the formerly displayed evidence',
   try {
     assert.match(text(f.root), /真实证据/)
     api.getEvent = async () => { throw failed(404) }
-    const refresh = find(f.root, el => el.tag === 'button' && text(el).includes('重新读取证据'))
+    const refresh = find(f.root, el => el.tag === 'button' && text(el).includes('刷新详情'))
     assert.ok(refresh); await refresh.props.onClick(); await flush()
     assert.doesNotMatch(text(f.root), /真实证据/)
     assert.match(text(f.root), /不可见/)
@@ -125,7 +137,7 @@ test('identity drift during an event read clears already displayed statistics an
     let resolve
     const wait = new Promise(done => { resolve = done })
     api.getEvent = async () => wait
-    const refresh = find(f.root, el => el.tag === 'button' && text(el).includes('重新读取证据'))
+    const refresh = find(f.root, el => el.tag === 'button' && text(el).includes('刷新详情'))
     const reading = refresh.props.onClick(); await flush()
     api.getMe = async () => ({ ...user, id: 8 }); resolve(event)
     await reading; await flush()
@@ -148,13 +160,24 @@ test('unmount aborts an in-flight event and removes this page network listeners'
 test('known invisible event also refreshes a matching feedback list so a deleted row is not retained', async () => {
   const f = await mount('/history?taskId=70&eventId=21')
   try {
-    assert.ok(find(f.root, el => el.tag === 'button' && text(el).includes('查看证据 #21')))
+    assert.ok(find(f.root, el => el.tag === 'button' && text(el).includes('查看详情')))
     api.getEvent = async () => { throw failed(404) }
     api.listFeedback = async () => ({ items: [] })
-    const refresh = find(f.root, el => el.tag === 'button' && text(el).includes('重新读取证据'))
+    const refresh = find(f.root, el => el.tag === 'button' && text(el).includes('刷新详情'))
     await refresh.props.onClick(); await flush()
-    assert.equal(!!find(f.root, el => el.tag === 'button' && text(el).includes('查看证据 #21')), false)
+    assert.equal(!!find(f.root, el => el.tag === 'button' && text(el).includes('查看详情')), false)
     assert.match(text(f.root), /此任务还没有用户自述反馈/)
+  } finally { f.cleanup() }
+})
+
+test('focus shows the current arrangement without identity, time zone or session numbers', async () => {
+  const f = await mount('/focusbuddy/focus', {
+    getActiveSession: async () => ({ id: 1, taskId: 70, status: 'PAUSED', durationSeconds: 60,
+      remainingSeconds: 45, serverTime: '2026-11-03T07:00:00Z' })
+  })
+  try {
+    assert.match(text(f.root), /专注时长 · 1 分钟/)
+    assert.doesNotMatch(text(f.root), /本机开发身份|Asia\/Shanghai|GMT\+|会话 #|任务 #|事件 #/)
   } finally { f.cleanup() }
 })
 

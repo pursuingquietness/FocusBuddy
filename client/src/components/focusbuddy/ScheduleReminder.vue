@@ -32,7 +32,7 @@ async function openFocus() {
         <p class="fp-overline">日程提醒</p>
         <p class="schedule-reminder-title">{{ notice.taskTitle }}</p>
         <p v-if="notice.stepTitle" class="schedule-reminder-step">{{ notice.stepTitle }}</p>
-        <p class="fp-caption">计划开始 <time :datetime="notice.startsAt">{{ plannedTime }}</time> · {{ notice.zone }}</p>
+        <p class="fp-caption">计划开始 <time :datetime="notice.startsAt">{{ plannedTime }}</time></p>
       </div>
       <button type="button" class="fb-icon-button" aria-label="关闭这条提醒" :disabled="state.busy" @click="reminders.act('DISMISS')"><WorkspaceIcon name="close" /></button>
     </div>

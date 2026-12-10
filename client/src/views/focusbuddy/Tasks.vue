@@ -12,12 +12,11 @@ const state = workspace.state
 <template>
   <div class="fp-page">
     <header class="fp-page-heading"><div><h1>我的任务</h1><p>看清下一步，一次推进一件事。</p></div><div class="fp-actions"><RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-schedule' }">按当前顺序安排日程</RouterLink><RouterLink class="fb-button fb-button-primary" :to="{ name: 'focusbuddy-assistant' }"><WorkspaceIcon name="plus" />创建任务</RouterLink></div></header>
-    <p class="fp-live-identity">{{ state.user ? `本机开发身份 · ${state.user.displayName}` : '正在核对本机开发身份' }}</p>
     <div v-if="state.error" class="fp-inline-feedback" role="alert">{{ state.error }}</div>
     <p v-if="!state.online" class="fp-caption" role="status">网络已断开，恢复后请手动重试。</p>
     <div class="fp-master-detail">
       <section aria-label="任务列表" :aria-busy="!!state.busy">
-        <div class="fp-panel-heading"><DeadlineOrder label="任务排序方式" :model-value="state.orderMode === 'deadline' ? state.deadlineOrder : state.orderMode" :disabled="!!state.busy || !state.online || !state.listLoaded" @change="workspace.setSort" /><button class="fb-button fb-button-secondary" :disabled="!!state.busy || !state.online" @click="workspace.loadTasks()">刷新列表</button></div>
+        <div class="fp-panel-heading fp-task-list-heading"><DeadlineOrder label="任务排序方式" :model-value="state.orderMode === 'deadline' ? state.deadlineOrder : state.orderMode" :disabled="!!state.busy || !state.online || !state.listLoaded" @change="workspace.setSort" /><button class="fb-button fb-button-secondary" :disabled="!!state.busy || !state.online" @click="workspace.loadTasks()">刷新列表</button></div>
         <button class="fb-button fb-button-secondary" type="button" :disabled="!!state.busy || !state.online || state.taskOrderVersion === null || !state.items.length"
           @click="workspace.reorder({ action: 'SHUFFLE' })">随机重排待执行任务</button>
         <p class="fp-caption">{{ state.orderMode === 'deadline' ? '未设截止时间排在末尾' : '已完成和已取消的任务显示在待执行任务之后' }} · 已加载 {{ state.items.length }} 项</p>
@@ -33,17 +32,17 @@ const state = workspace.state
           </div>
         </div>
         <button v-if="state.nextCursor !== null" class="fb-button fb-button-secondary fp-caption" :disabled="!!state.busy || !state.online" @click="workspace.loadTasks({ more: true })">加载更多</button>
-        <p v-if="state.listLoaded && state.items.length && state.nextCursor === null" class="fp-caption">已加载到列表末尾。</p>
       </section>
       <section class="fp-panel" aria-labelledby="task-preview-title">
-        <template v-if="state.savedTask"><div class="fp-panel-heading"><span class="fp-overline">任务预览</span><span class="fb-badge">{{ statusLabels[state.savedTask.status] }}</span></div><h2 id="task-preview-title" class="fp-detail-title">{{ state.savedTask.title }}</h2><p class="fp-muted">步骤完成与任务完成分别记录。</p><ol class="fp-step-list"><li v-for="(step, index) in state.savedTask.steps" :key="step.id"><span>{{ index + 1 }}. {{ step.description }}</span><span class="fb-badge">{{ step.status === 'COMPLETED' ? '已完成' : '待完成' }}</span></li></ol><RouterLink class="fb-button fb-button-primary fp-full" :to="{ name: 'focusbuddy-task', params: { taskId: String(state.savedTask.id) } }">打开详情与任务操作<WorkspaceIcon name="arrow" /></RouterLink></template>
-        <template v-else><h2 id="task-preview-title">选择一项任务</h2><p class="fp-caption">查看已保存的微步骤，再打开详情完成步骤、完成任务或取消任务。</p></template>
+        <template v-if="state.savedTask"><div class="fp-panel-heading"><span class="fp-overline">任务预览</span><span class="fb-badge">{{ statusLabels[state.savedTask.status] }}</span></div><h2 id="task-preview-title" class="fp-detail-title">{{ state.savedTask.title }}</h2><ol class="fp-step-list"><li v-for="(step, index) in state.savedTask.steps" :key="step.id"><span>{{ index + 1 }}. {{ step.description }}</span><span class="fb-badge">{{ step.status === 'COMPLETED' ? '已完成' : '待完成' }}</span></li></ol><RouterLink class="fb-button fb-button-primary fp-full" :to="{ name: 'focusbuddy-task', params: { taskId: String(state.savedTask.id) } }">查看任务详情<WorkspaceIcon name="arrow" /></RouterLink></template>
+        <template v-else><h2 id="task-preview-title">选择一项任务</h2><p class="fp-caption">从列表中选择任务，查看它的进度和微步骤。</p></template>
       </section>
     </div>
   </div>
 </template>
 
 <style scoped>
+.fp-task-list-heading { flex-wrap: wrap; }
 .fp-step-list li > span { min-width: 0; overflow-wrap: anywhere; }
 .fp-ranked-row > .fp-list-row { width: 100%; }
 </style>

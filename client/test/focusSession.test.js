@@ -55,6 +55,48 @@ test('pause freezes the server snapshot; resume and end are explicit requests wi
   assert.equal(f.engine.state.feedback, null)
 })
 
+test('a quiet read after synchronization keeps controls available, including after a temporary network failure', async () => {
+  const f = fixture()
+  f.setSession(running())
+  await f.engine.refresh()
+  let rejectRead
+  f.api.getActiveSession = () => new Promise((_, reject) => { rejectRead = reject })
+  const reading = f.engine.refresh({ quiet: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.engine.state.busy, '')
+  assert.equal(f.engine.state.synchronized, true)
+  rejectRead(new Error('connection lost'))
+  await reading
+  assert.equal(f.engine.state.busy, '')
+  assert.equal(f.engine.state.synchronized, true)
+  assert.equal(f.engine.state.error, '')
+  assert.equal(f.engine.state.session.status, 'RUNNING')
+})
+
+test('pause takes priority over a quiet read and ignores its late running snapshot', async () => {
+  const f = fixture()
+  f.setSession(running())
+  await f.engine.refresh()
+  const readActive = f.api.getActiveSession
+  let resolveRead, backgroundSignal
+  f.api.getActiveSession = ({ signal }) => {
+    if (backgroundSignal) return readActive()
+    backgroundSignal = signal
+    return new Promise(resolve => { resolveRead = resolve })
+  }
+  const reading = f.engine.refresh({ quiet: true })
+  await new Promise(resolve => setImmediate(resolve))
+  await f.engine.act('pause')
+  assert.equal(backgroundSignal.aborted, true)
+  assert.deepEqual(f.calls, [['pause', 2]])
+  assert.equal(f.engine.state.session.status, 'PAUSED')
+  resolveRead(running())
+  await reading
+  assert.equal(f.engine.state.session.status, 'PAUSED')
+  assert.equal(f.engine.state.remainingSeconds, 55)
+  assert.equal(f.engine.state.synchronized, true)
+})
+
 test('start sends only duration and optional step ID; a new confirmed intent receives a new key', async () => {
   const f = fixture(); await f.engine.refresh()
   await f.engine.start({ taskId: 70, durationSeconds: 60, stepId: 71 })
