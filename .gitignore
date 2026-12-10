@@ -5,6 +5,12 @@ tmp
 !/docs/development/
 /docs/development/*
 !/docs/development/LOCAL_DEVELOPMENT.md
+!/docs/images/
+/docs/images/*
+!/docs/images/preview-assistant.png
+!/docs/images/preview-focus.png
+!/docs/images/preview-schedule.png
+!/docs/images/preview-history.png
 /scripts/*
 !/scripts/CheckReleaseJar.java
 !/scripts/focusbuddy-demo.mjs

@@ -3,265 +3,275 @@
   <h2>FocusBuddy</h2>
 
   <p>
+    <a href="https://github.com/pursuingquietness/FocusBuddy/stargazers"><img src="https://img.shields.io/github/stars/pursuingquietness/FocusBuddy?style=flat-square" alt="GitHub Stars"></a>
     <img src="https://img.shields.io/badge/Java-21-E76F00?style=flat-square" alt="Java 21">
     <img src="https://img.shields.io/badge/Spring%20Boot-3.4.4-6DB33F?style=flat-square" alt="Spring Boot 3.4.4">
     <img src="https://img.shields.io/badge/Vue-3-42B883?style=flat-square" alt="Vue 3">
     <img src="https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat-square" alt="PostgreSQL 16">
-    <img src="https://img.shields.io/badge/Qwen-AI%20Agent-6D4AFF?style=flat-square" alt="Qwen AI Agent">
-    <img src="https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square" alt="Docker Compose">
+    <img src="https://img.shields.io/badge/Redis-7.4-DC382D?style=flat-square" alt="Redis 7.4">
+    <img src="https://img.shields.io/badge/Spring%20AI-Alibaba-6D4AFF?style=flat-square" alt="Spring AI Alibaba">
   </p>
 
-</div>
-
-<div align="center">
-
-面向任务启动与专注执行的 **AI Agent**。
-
-将「不知道从哪里开始」变成可确认的小步骤，并把任务、专注、日程与反馈连接成连续的行动过程。
-
-<!-- 仓库公开且地址确定后，可在这里增加 GitHub Stars 徽章与 Star History 图。 -->
+  <p><strong>基于 AI Agent 的个人任务规划与专注执行助手</strong></p>
 
 </div>
+
+面对复杂的大目标，人往往不知道从哪里下手，也很难把模糊的想法变成具体行动；即使列出了计划，也容易因为任务太重、缺少即时反馈而拖延，迟迟无法开始。
+
+FocusBuddy 通过「智能拆解 → 日程规划 → 专注执行 → 反馈调整」四个环节，协助完成个人任务规划与专注执行，把模糊想法逐步落到具体行动上。
 
 ## 项目预览
 
-用户登录后，可以在工作台描述一项尚未开始的任务，由 AI 提出可执行的步骤和建议时长；检查、调整并确认后，任务才会真正保存。随后可以针对任务或某个步骤开始短时间专注，查看完成记录，结合个人偏好和历史反馈获取下一步建议，并生成每天的计划。AI 负责提供候选与建议，任务状态与数据写入由后端业务规则控制。
+FocusBuddy 会把不知从何开始的目标拆成可以马上动手的小步骤：先由 AI 生成任务草稿，调整并确认后，再围绕具体任务安排专注和日程。
+
+### 1. 描述目标，生成任务草稿
+
+在 AI 助手中描述想做的事（例如“下周要做汇报，需要做一份PPT ”），助手会生成步骤草稿并先放入待确认区域；调整并确认保存后，才会成为正式任务。
+
+![AI 助手生成任务草稿与待确认区域](docs/images/preview-assistant.png)
+
+### 2. 选择任务，开始一段专注
+
+选择已保存的任务或具体步骤，设好时长就能开始专注；计时支持暂停、恢复或结束，刷新页面后也能重新读取当前状态。
+
+![专注模式与当前任务](docs/images/preview-focus.png)
+
+### 3. 查看日程，调整接下来的安排
+
+在每日日程中查看并安排当天任务；当原计划没有开始时，可以结合行动反馈调整后续安排。
+
+![每日日程与任务安排](docs/images/preview-schedule.png)
+
+### 4. 留下反馈，回顾实际进展
+
+专注结束后记录自己是否开始了行动；历史记录分别展示任务完成情况、专注结束情况和行动反馈，方便决定下一步动作。
+
+![历史记录与行动反馈](docs/images/preview-history.png)
+
+> AI 提供建议，是否保存和执行由你决定；专注计时结束也不会自动代表任务已经完成。
+
+## 为什么这样设计？
+
+| 对比维度 | 传统番茄钟 / 待办工具 | 直接与通用大模型对话 | FocusBuddy |
+| :--- | :--- | :--- | :--- |
+| **任务启动** | 需自行拆分步骤与估算时长 | 输出大段文字建议，缺少结构化约束 | AI 生成 2～5 步**可编辑草稿**（复杂目标支持多条可选路径），确认后入库 |
+| **计时与状态** | 专注计时与任务状态通常分开记录 | 无持久化任务库与服务端计时状态 | **后端维护番茄钟状态机**，刷新可恢复；计时结束不代表任务自动完成 |
+| **动态调整** | 未完成任务需手动重新安排 | 多轮对话易偏离真实历史或产生幻觉 | 基于**真实的「未开始」反馈**生成局部补排草稿，保留需锁定的安排；引用历史须回查数据库 |
 
 ## 核心功能
 
-对很多人来说，完成任务最困难的时刻不是执行中，而是**开始之前：目标模糊、下一步不清楚、执行过程容易中断**。FocusBuddy 围绕「任务启动 → 短时专注 → 日程安排 → 反馈调整」设计了四组能力。
+按「智能拆解 → 日程规划 → 专注执行 → 反馈调整」的主线，下面前三节介绍产品功能，第四节说明工程边界与护栏：
 
-### 🧩 从模糊目标到可靠任务
+### 🧩 AI 辅助任务拆解
 
-> AI 先提出可编辑的行动方案，用户确认后才写入任务；建议与正式业务操作有清晰边界。
+> 将模糊目标拆成可编辑的小步骤，经用户确认后再保存。
 
-- **AI 拆解与人工确认** — 将自然语言目标转成候选任务与微步骤，校验结构和时长；用户可以调整内容，再决定是否保存。
-- **幂等创建与事务写入** — 重试同一保存请求不会重复创建任务；任务、步骤和创建事件由后端事务保持一致。
-- **完整任务管理** — 支持任务与步骤分别完成、截止时间和顺序调整，避免把「专注结束」误认为「任务已完成」。
-
-### ⏱️ 服务端驱动的专注执行
-
-> 把一次专注当作可恢复的业务会话，而不是只在浏览器里运行的倒计时。
-
-- **短时间盒** — 可以从任务或具体微步骤发起专注，支持开始、暂停、恢复、结束和取消。
-- **明确的状态转换** — 由服务端记录会话状态、开始和截止时间；刷新页面后重新读取真实状态，自然到期与主动取消分别处理。
-- **执行反馈沉淀** — 将专注结果与任务事件关联，为后续历史回顾、提醒和日程调整提供真实依据。
+- **多任务 × 多路径拆解**：单次对话最多处理 4 个大目标，每个拆成 2～5 个具体微步骤（受模型输出与工具预算约束）；遇到抽象目标时，额外提供 1～3 条不同的完成路径供对比切换。
+- **编辑、批量确认与手动创建**：生成结果先存入按用户隔离、持久化的待确认队列，刷新页面也不会丢失；支持修改步骤、单条或批量勾选保存，也可以跳过 AI 直接手动创建和整理任务。
+- **幂等防重复保存**：确认保存时由后端计算并校验请求内容指纹，并在单事务中原子落库；同键重试原样返回结果，同键异内容返回 `409` 拒绝，批量确认支持部分成功并安全重试。
 
 ```text
-目标：完成论文初稿
-├── 明确论文结构          15 分钟
-├── 整理相关文献          20 分钟
-├── 写出方法部分提纲      15 分钟
-└── 开始第一个专注时间盒  → 记录过程与反馈
+待确认草稿（支持多路径切换，确认前不写业务库）
+任务：准备后端实习面试
+├── 路径 A：简历与项目复盘（15 min 梳理幂等账本讲稿 / 20 min 整理状态机追问）
+└── 路径 B：八股与手撕冲刺（20 min 复习并发与事务 / 25 min 练习高频算法题）
 ```
 
-*以上为使用场景示例，非固定的模型输出模板。*
+### ⏱️ 任务管理与后端番茄钟
 
-### 🤖 有业务边界的 AI Agent
+> 任务、步骤与计时统一由服务端维护，刷新可恢复状态，计时结束不等于任务完成。
 
-> 模型可以理解用户目标并调用受限工具，但不能把未经校验的模型描述直接当作数据库事实。
+- **截止时间与双层持久化排序**：任务与微步骤均支持独立截止时间（逾期提示与游标分页排序）；手动与随机排序分开持久化，步骤只在用户确认的可互换组内重排，已完成步骤保持固定。
+- **服务端唯一活跃会话**：可针对整个任务或单个步骤开始专注，支持暂停、恢复、手动结束与到期自动结算；数据库约束限制同一用户最多只能有 1 个进行中或已暂停的会话，防止并发创建多个活跃会话。
+- **到期与完成分离**：计时到期、任务完成和步骤完成分别独立记录，互不自动推导，避免一次倒计时结束把未完成任务误标为已完成。
+- **真实行动反馈**：专注结束后，可记录自己是否开始行动，为后续回顾和日程调整提供依据。
 
-- **工具调用** — 通过 `get_task_status`、`get_user_preferences`、`get_recent_task_records` 和 `create_micro_task` 访问明确授权的业务能力。
-- **可信数据边界** — 工具调用按当前登录用户读取数据；任务候选不会因为模型发出指令就直接写入正式任务。
-- **历史依据校验** — 对带有结构化历史引用的结果检查证据是否存在、是否属于当前用户，避免把无法核验的引用标为已验证。
-- **流式交互** — 通过 SSE 展示逐步生成的回答，支持用户主动取消；最终事实与预览输出按不同规则处理。
-- **执行预算** — 限制模型轮次、工具次数及调用时间，遇到异常时返回受控错误，不让 Agent 无限执行。
+### 📅 日程规划、提醒与反馈回顾
 
-### 📅 日程规划与反馈闭环
+> 将任务放进日程，基于真实卡壳记录生成局部补排，并用确定性规则兜底模型波动。
 
-> 计划不是一次性的静态清单，新的任务状态与执行反馈都可能改变当天的安排。
+- **日程草稿与规则降级**：结合可用时段、估时与排序生成每日日程草稿，草稿与已确认安排分离；读写拆为两段短事务（模型调用在事务外执行），在模型超时、异常或排程校验不通过时回退为确定性规则排程。
+- **基于「未开始」反馈的局部补排**：从历史页选择真实「未开始」反馈发起补排，后端复验归属后生成局部补排草稿，保留需要锁定的已有安排并避开活跃专注，经用户确认后再更新日程。
+- **账号级站内提醒**：提供 0 / 5 / 10 / 15 分钟提前量，页面可见时按服务端时间定期检查，支持延后、跳过、关闭以及一键跳转专注确认。
+- **三类独立统计与追问**：历史页将任务完成、计时结束原因与自述反馈按三类独立事实分别统计；向 AI 追问下一步建议时，涉及历史反馈的引用由后端查库核对。
 
-- **每日计划草稿** — 基于现有任务和可用时段生成日程建议；AI 日程可按配置启用，未启用或模型失败时保留规则路径。
-- **确认前校验** — 在保存正式计划前复核版本、可用时间与冲突；模型推理放在数据库事务之外，避免长时间占用事务资源。
-- **反馈驱动补排** — 可根据用户对未开始任务的反馈生成调整建议，再由用户决定是否确认。
-- **提醒与可恢复状态** — 在网页打开时提供站内提醒，支持查看、处理和延后；任务、日程和提醒数据持久化到 PostgreSQL。
+### 🛡️ 受控 AI、真源隔离与成本护栏
+
+> AI 只出草稿和建议，写库权限、事实核验、并发隔离与调用成本由后端控制。
+
+- **工具白名单与执行预算**：仅开放 1 个草稿工具与 3 个只读查询工具，禁止模型直接写库、改偏好或控制计时，聊天口头“确认”无效；单次对话硬限 3 轮模型调用 / 4 次工具调用 / 60 秒总超时，末轮强制禁工具防止无限循环。
+- **反幻觉复核、输出安检与流式观测**：历史引用按当前登录用户回查 PostgreSQL 原表逐字段复核，通过后由服务端模板生成「已核验」正文；默认开启的 `AgentOutputGuard` 可剥离 Markdown 代码围栏，并在预算内做单次格式纠偏（未通过数据库复核的引用直接拒收，不进入纠偏）；SSE 实时推送 5 个受控阶段并在终态返回耗时、TTFT 与 Token 摘要（缺失留空不伪造 `0`）。
+- **真源隔离、账户鉴权与代次保护**：密码与微信绑定共用统一用户身份并校验所有权，防止跨用户越权；持久化 AI 作业维护单调递增执行代次，按执行代次条件更新，防止租约过期后旧线程晚到覆盖新结果；用户偏好查询直接走 PostgreSQL 索引，不引入额外的 Redis 偏好缓存与一致性复杂度。
+- **Redis 成本护栏与故障隔离**：通过 Lua 脚本与主节点时钟实现两级滑动窗限流（单用户 5 次 / 60 秒、全局 30 次 / 60 秒）；Redis 不可用时拒绝新的付费 AI 请求（返回 `503`），依赖 PostgreSQL 的登录、手工任务、番茄钟与规则日程不受 Redis 故障影响；独立记录 Token 消耗并支持按历史均值做断网估算。
 
 ## 系统流程
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor User as 用户
-    participant Web as Vue 工作台
-    participant API as Spring Boot API
-    participant Model as Qwen
-    participant Agent as FocusBuddy Agent / Tools
-    participant DB as PostgreSQL
+    actor U as 用户
+    participant W as Vue 3 工作台
+    participant A as Spring Boot API
+    participant R as Redis 7.4 护栏
+    participant G as 受控 Agent / 日程服务
+    participant L as DashScope 模型
+    participant P as PostgreSQL 16
 
-    User->>Web: 描述需要开始的任务
-    Web->>API: 请求任务拆解建议
-    API->>Model: 生成结构化候选
-    Model-->>API: 返回建议步骤与时长
-    API-->>Web: 校验后展示可编辑草稿
-    User->>Web: 修改并确认保存
-    Web->>API: 创建任务（幂等请求键）
-    API->>DB: 事务写入任务、步骤和事件
-    DB-->>API: 返回已保存的任务
-    API-->>Web: 返回任务详情
+    U->>W: 输入模糊目标（支持单轮多任务）
+    W->>A: 发起 SSE 流式请求（带可信会话 Cookie）
+    A->>R: Lua 两级滑动窗限流 + 在途去重
 
-    User->>Web: 启动专注、记录执行反馈
-    Web->>API: 操作专注会话
-    API->>DB: 更新会话与事件状态
-    API-->>Web: 返回实际状态和剩余时间
-
-    User->>Web: 询问下一步或请求日程
-    Web->>API: 发起 Agent / 日程请求
-    alt Agent 对话
-        API->>Model: 发送上下文与可用工具
-        Model->>Agent: 选择业务工具（如有）
-        Agent->>DB: 按登录用户读取任务与历史
-        DB-->>Agent: 返回可信业务数据
-        Agent-->>Model: 返回工具结果
-        Model-->>API: 生成回答
-        API-->>Web: SSE 预览与最终消息
-    else 日程规划
-        API->>Model: 生成日程候选（启用时）
-        Model-->>API: 返回候选时间块
-        API-->>Web: 校验后返回日程草稿
-        User->>Web: 确认日程
-        Web->>API: 提交版本与确认请求
-        API->>DB: 检查冲突并保存正式日程
+    alt Redis 不可用或触发限流
+        R-->>A: 拒绝付费 AI（503 故障拒绝 / 429 限流）
+        A-->>W: 开流前返回标准 HTTP JSON 错误（手工业务不依赖 Redis）
+    else 准入通过
+        A->>G: 启动受控循环（3 轮 / 4 工具 / 60s 预算）
+        loop 预算内推理与只读查库
+            G->>L: 事务外远程推理（SSE 推送 5 个受控阶段）
+            opt 调用只读工具 / 引用历史反馈
+                G->>P: 按当前用户回查真源复核，通过由服务端模板生成正文
+            end
+            opt Output Guard 检出纯格式异常
+                G->>G: 剥离代码围栏；仍失败则在剩余预算内禁工具纠偏 1 次（非法引用直接拒收）
+            end
+        end
+        G-->>W: 返回可编辑多路径步骤草稿（不直接落库）
     end
-    Web-->>User: 展示下一步行动与计划
+
+    U->>W: 选择路径、编辑步骤并点击确认保存
+    W->>A: 提交确认（附幂等键与编辑后的任务）
+    A->>P: 后端计算并校验内容指纹，单事务幂等保存确认记录与任务（同键异容返 409）
+    A-->>W: 返回正式任务（支持批量部分成功安全重试）
+
+    U->>W: 开启番茄钟专注（整任务或单步骤）
+    A->>P: 后端状态机校验（单用户最多 1 个 RUNNING / PAUSED）
+    U->>W: 结束或卡壳后记录「还没有」行动反馈
+    A->>P: 持久化真实反馈事件
+
+    U->>W: 从历史页基于该反馈发起日程局部补排
+    A->>P: 短事务① 读取日程快照、活跃番茄钟与版本指纹
+    A->>L: 事务外生成补排草稿（保留需锁定安排，避开活跃专注）
+    alt 模型超时、异常或排程校验不通过
+        G->>G: 回退为确定性规则排程
+    end
+    A->>P: 短事务② 校验版本乐观锁，保存补排草稿
+    A-->>W: 展示差异预览，用户确认后原子更新日程与站内提醒
 ```
 
-## 技术栈
+## 架构与技术选型
 
-| 层次 | 技术 | 用途 |
+```mermaid
+flowchart TB
+    User(["用户浏览器"]) --> Web["Vue 3 工作台<br/>任务 · 番茄钟 · 日程 · AI 助手"]
+    Web -->|"REST + SSE 流式推送"| API
+
+    subgraph Backend["Spring Boot 单体后端"]
+        API["接口层<br/>登录鉴权 · 防越权 · AI 阶段推送"]
+        Core["业务层<br/>确认幂等 · 番茄钟状态机 · 日程与局部补排"]
+        Agent["受控 AI 助手<br/>4 个受限工具 · 轮次与超时上限<br/>输出安检 · 历史引用查库核对"]
+        Guard["AI 调度<br/>执行代次隔离 · Token 记录"]
+        API --> Core
+        API --> Agent
+        Agent --> Guard
+        Agent -.->|"只出草稿<br/>用户确认后才保存"| Core
+    end
+
+    Core -->|"本地事务 + 数据库约束"| PG[("PostgreSQL 16<br/>任务、番茄钟、登录态、确认记录的唯一真源")]
+    Guard -->|"作业状态 + 代次号"| PG
+    Guard -->|"两级限流 + 在途去重<br/>不可用时拒绝付费 AI"| Redis[("Redis 7.4<br/>成本护栏")]
+    Agent -->|"远程调用，不占数据库事务"| LLM["阿里云百炼 DashScope<br/>默认 glm-5.4"]
+```
+
+> **为什么用单体而不拆微服务？** 保存任务、切换番茄钟状态、记录执行反馈这些核心动作，都依赖同一个数据库里的本地强一致事务。按当前体量，单体开发快、好排错，也不用承担分布式事务和额外的运维复杂度。
+
+| 模块 | 技术 | 作用 |
 | :--- | :--- | :--- |
-| Web | Vue 3、Vue Router、Vite、Axios、SSE | 工作台、任务交互、日程展示与流式助手 |
-| API 与安全 | Java 21、Spring Boot 3.4.4、Spring Security、Spring Session | REST API、登录会话、Cookie 与 CSRF 防护 |
-| 业务与可靠性 | Spring JDBC、事务、幂等键、状态机 | 任务保存、防重复写入、专注状态与日程版本校验 |
-| 数据存储 | PostgreSQL 16 | 用户、任务、微步骤、会话、事件、日程与提醒 |
-| AI Agent | Spring AI、Spring AI Alibaba、阿里云百炼 Qwen | 任务拆解、受控工具调用、历史依据与 AI 日程 |
-| 测试与部署 | JUnit 5、Mockito、Node 测试、Docker Compose、Nginx | 自动化回归、容器运行、HTTPS 反向代理与 SSE 转发 |
+| **前端** | Vue 3.5、Vite 8、Axios、SSE | 任务工作台、番茄钟、日程与 AI 流式进度；不把浏览器当作数据权威，刷新可恢复状态 |
+| **后端** | Java 21、Spring Boot 3.4.4、Spring Security、Spring Session JDBC | 统一可信身份、防跨用户越权、业务事务与 SSE 推送 |
+| **数据库** | PostgreSQL 16、Spring JDBC（迁移脚本 `V001`–`V017`） | 任务、步骤、番茄钟、登录态、确认记录与 AI 作业 |
+| **限流与防重** | Redis 7.4（Lua 原子脚本 + 主节点 `TIME`） | 两级滑动窗限流与在途去重；不可用时拒绝付费 AI，依赖 PostgreSQL 的业务不受影响 |
+| **AI** | Spring AI Alibaba 1.0.0.2、阿里云百炼 DashScope（默认 `glm-5.4`，可配置 Qwen 等） | 多任务/多路径微步骤草稿、下一步建议与日程草稿；限制工具范围、预算与输出格式 |
+| **工程验证** | JUnit 5、Testcontainers（PostgreSQL + Redis + Toxiproxy）、Node Test、Python | 离线单测、真实中间件故障注入与离线对照评测 |
 
 ## 本地运行
 
 ### 环境要求
 
-| 组件 | 建议版本 / 要求 | 说明 |
+| 组件 | 要求 | 说明 |
 | :--- | :--- | :--- |
-| JDK | 21 | Spring Boot 后端 |
-| Node.js | 22.12 或兼容当前 Vite 的更新版本 | 前端依赖安装与开发服务器 |
-| Docker | Docker Engine + Compose v2 | 推荐用来启动隔离的 PostgreSQL 和验证容器 |
-| PostgreSQL | 16 | 可通过 Docker 启动，也可以使用独立测试实例 |
-| Qwen API Key | 使用百炼合法配置的专用密钥 | 仅运行真实 AI 功能时需要；需核对模型和地域 |
+| JDK | 21 | 后端自带 Maven Wrapper，无需单独安装 Maven |
+| Node.js | 22.12+ | 前端开发与构建 |
+| Docker | Engine + Compose v2 | 启动本地 PostgreSQL 16 |
+| PowerShell | 7 | 运行自动化验证脚本 |
+| DashScope API Key | 可选 | 仅开启真实 AI 功能时需要 |
 
-检查本机环境：
+### 1. 基础体验（无需大模型 Key 与 Redis）
 
-```powershell
-java -version
-node --version
-docker compose version
-```
+按以下步骤启动后，即可使用注册登录、手工任务、番茄钟、历史记录与规则日程：
 
-### 1. 准备配置
+1. **准备配置**：在项目根目录准备本地 `.env`（填写 `PGVECTOR_USERNAME` / `PGVECTOR_PASSWORD`）。**密钥只放在本地 `.env` 或后端环境变量里，不要写进前端 `VITE_*`，也不要提交到 Git。**
+2. **启动 PostgreSQL（宿主机端口 `15432`）**：
+   ```powershell
+   docker compose up -d db
+   docker compose ps
+   ```
+   > 停止请用 `docker compose stop db`；**不要对已有业务数据卷执行 `docker compose down -v`**。
+3. **启动后端（端口 `8123`，基础路径 `/api`）**：
+   ```powershell
+   $env:PGVECTOR_URL = 'jdbc:postgresql://127.0.0.1:15432/sharkat'
+   $env:PGVECTOR_USERNAME = 'sharkat' # 需与 .env 中的 PGVECTOR_USERNAME 保持一致
+   $env:PGVECTOR_PASSWORD = Read-Host '输入数据库密码'
+   cd server
+   .\mvnw.cmd spring-boot:run '-Dspring-boot.run.arguments=--server.address=127.0.0.1'
+   ```
+   另开终端检查：`Invoke-WebRequest http://127.0.0.1:8123/api/health`，返回 `200 ok` 即启动成功。
+4. **启动前端（端口 `3000`）**：
+   ```powershell
+   $env:VITE_FOCUSBUDDY_WECHAT_ENABLED = 'false'
+   cd client
+   npm ci
+   npm run dev
+   ```
+   浏览器访问 `http://127.0.0.1:3000/focusbuddy/login`，注册后即可体验。
 
-在项目根目录创建本地环境配置（PowerShell）：
+### 2. 启用真实 AI
 
-```powershell
-Copy-Item .env.example .env
-```
+如需在本地启用真实AI，除上述基础环境外，还需满足：
 
-根据 `.env.example` 填写数据库用户名与密码；如需使用真实 AI，再设置 `DASHSCOPE_API_KEY`。可选的 AI 日程功能通过 `FOCUSBUDDY_SCHEDULE_QWEN_ENABLED` 控制，微信扫码登录如未部署则保持关闭。
+1. 后端设置 `DASHSCOPE_API_KEY`；
+2. 启用并连接 Redis（Redis 不可用时付费 AI 请求按设计拒绝）；
+3. 按顺序执行 `V009`–`V017` 数据库迁移（Compose 首次初始化只执行 `V001`–`V008`，应用启动时不自动迁移）；
+4. 打开对应 AI 功能开关（`AgentOutputGuard` 已默认开启，可按需调整）。
 
-> `.env` 用于 Docker Compose 变量替换；若直接从终端运行 Maven，仍需使用操作系统环境变量或受保护的外置 Spring 配置提供数据库和模型凭据。密钥不得写入前端 `VITE_*` 变量、提交到 Git 或打入 JAR / 镜像。
-
-### 2. 启动数据库
-
-在项目根目录启动本地 PostgreSQL 服务：
-
-```powershell
-docker compose up -d db
-docker compose ps
-```
-
-默认开发编排使用名为 `db` 的 PostgreSQL 服务，并将容器内 5432 映射到宿主机 `127.0.0.1:15432`。首次创建**空数据卷**时会按项目 SQL 初始化所需的业务结构；已有数据卷不会自动重新执行初始化脚本。不要把初始化 SQL 直接重复执行到已有业务数据库。
-
-如果本机 15432 端口已经被其他进程使用，请先确认冲突来源，改用独立测试环境，不要停止或清理未知业务数据。
-
-### 3. 启动后端
-
-新开一个 PowerShell 终端：
-
-```powershell
-$env:PGVECTOR_URL = 'jdbc:postgresql://127.0.0.1:15432/sharkat'
-$env:PGVECTOR_USERNAME = 'sharkat' # 如已修改 .env，请填写相同用户名
-$env:PGVECTOR_PASSWORD = Read-Host '输入 .env 中设置的 PGVECTOR_PASSWORD'
-# 如需真实 AI，在本终端另行设置 DASHSCOPE_API_KEY；留空不会提供真实 AI 回答。
-cd server
-.\mvnw.cmd spring-boot:run '-Dspring-boot.run.arguments=--server.address=127.0.0.1'
-```
-
-直接从宿主机运行后端时，若使用上面的 Compose 数据库，须将 `PGVECTOR_URL` 设置为 `jdbc:postgresql://127.0.0.1:15432/sharkat`，并在该终端提供与 `.env` 一致的用户名和密码；应用默认的 5432 不指向该容器映射端口。后端需要能够读取步骤 1 中配置的数据库连接信息；在 Windows 上直接运行 Maven 时，请预先配置相应环境变量或外置 Spring 配置。默认 HTTP 服务端口为 **8123**，API 基础路径为 `/api`。
-
-启动后检查：
-
-```powershell
-Invoke-WebRequest http://127.0.0.1:8123/api/health
-```
-
-正常响应为 HTTP `200`，响应正文为 `ok`。健康检查通过只代表服务可达，不代表 Qwen 和所有业务功能均已验收。
-
-### 4. 启动前端
-
-再打开一个 PowerShell 终端：
-
-```powershell
-$env:VITE_FOCUSBUDDY_WECHAT_ENABLED = 'false'
-cd client
-npm ci
-npm run dev
-```
-
-浏览器访问 `http://127.0.0.1:3000/focusbuddy/login`，点击「注册新账户」创建自己的账户。开发环境通过 `/api` 代理到本机后端。未配置模型时，可手动创建任务并使用专注、历史及规则日程；AI 拆解和助手需要有效的百炼配置。上面的前端开关隐藏未配置的微信入口，与后端默认关闭微信保持一致。
+完整环境变量、Redis 启用与迁移步骤见 [本地开发文档](docs/development/LOCAL_DEVELOPMENT.md)。
 
 ### 常见问题
 
-| 现象 | 排查方法 |
+| 现象 | 处理方式 |
 | :--- | :--- |
-| 后端连接 PostgreSQL 失败 | 检查 `docker compose ps`、数据库地址、用户名和密码；宿主机连接用 15432，Compose 内部连接用 db:5432；Maven 不会自动加载根目录 .env |
-| 前端能打开但 API 失败 | 先检查 `/api/health`，再核对 Vite 中的 `/api` 代理目标及后端实际端口 |
-| 登录后提示 Cookie / CSRF 异常 | 检查当前 Profile、前端与 API 的 Origin、浏览器 Cookie，以及 HTTPS 反向代理的协议转发 |
-| AI 返回模型不可用 | 检查后端的百炼密钥、模型 ID、地域与模型接口地址；不要将真实密钥写入日志 |
-| Qwen 工具调用没有按提示触发 | 工具选择存在模型非确定性；应检查最终事实是否经过业务数据核验，而非只检查工具顺序 |
-| AI 日程未调用模型 | 核对日程 AI 功能开关；关闭时可能返回规则生成的建议，而不是 Qwen 草稿 |
-| SSE 一次性显示全部文本 | 检查 Nginx 代理缓冲配置、流式响应头及浏览器网络面板中的实际事件到达时序 |
-| Docker 容器冷启动失败 | 检查 Compose 是否使用固定容器 IP、重复端口或共享网络；优先使用服务名通信 |
+| 后端启动时连不上数据库 | `docker compose ps` 确认 `db` 状态正常；核对 `PGVECTOR_URL` 端口为 `15432`，`PGVECTOR_USERNAME` / 密码与 `.env` 一致 |
+| 页面提示无法连接后端 | 先访问 `http://127.0.0.1:8123/api/health`；前端开发代理固定把 `/api` 转发到 `127.0.0.1:8123` |
+| AI 请求返回 `503`（如 `GLOBAL_LIMITER_UNAVAILABLE`、`ADMISSION_UNAVAILABLE`） | Redis 未启用或不可用，付费 AI 按设计拒绝；启用方式见本地开发文档「可选 Redis」 |
+| AI 请求返回 `429` | 触发单用户 5 次 / 60 秒或全局 30 次 / 60 秒限流，稍后再试 |
+| AI 报错，但手工任务正常 | 检查后端是否设置了 `DASHSCOPE_API_KEY`、是否执行了 `V009`–`V017` 迁移；手工任务不依赖模型 |
 
-停止本地数据库：
+常用自动化验证入口（仓库根目录 PowerShell 7）：
 
 ```powershell
-# 在项目根目录执行
-docker compose stop db
+.\scripts\verify.ps1 backend   # 后端离线单测
+.\scripts\verify.ps1 frontend  # 前端单测与构建
+.\scripts\verify.ps1 eval      # 离线评测三套件
 ```
-
-该命令不会主动删除 PostgreSQL 数据卷。**不要对已有业务卷直接执行 `docker compose down -v`**；需要重置测试环境时，应先确认卷确实属于本次隔离测试。
-
-> 演示版的前后端与数据库还支持 Docker Compose 组合部署。正式对外访问时需要额外配置 HTTPS、生产凭据、数据库备份和 Qwen 调用额度。本 README 主要介绍本地开发运行，不把本机通过的测试视为公网验收。
 
 ## 目录结构
 
 ```text
 FocusBuddy/
-├── client/               # Vue 3 前端应用
-│   ├── src/              # 页面、组件、路由和 API 请求
-│   ├── package.json
-│   └── vite.config.js
-├── server/               # Spring Boot 后端应用
-│   ├── src/main/java/    # Controller、Service、Agent 与数据访问
-│   ├── src/main/resources/ # 应用配置和数据库 SQL
-│   ├── src/test/         # 后端测试
-│   ├── pom.xml
-│   └── mvnw.cmd
-├── scripts/              # 工程验证与 JAR 检查脚本
-├── docs/development/     # 本地开发与验证说明
-├── deploy/showcase/      # Linux HTTPS 展示部署输入
-├── licenses/             # Maven Wrapper 许可材料
-├── docker-compose.yml    # 本地容器编排
-├── .env.example          # 不含真实密钥的配置模板
+├── client/               # Vue 3 前端（页面、状态管理、SSE 客户端与 Node 测试）
+├── server/               # Spring Boot 后端（Controller、Service、Agent、输出安检、SQL 迁移与 Lua 脚本）
+├── scripts/              # 自动化验证、JAR 检查与 Python 单变量对照报告脚本
+├── docs/development/     # 本地开发与验证文档
+├── deploy/showcase/      # Linux HTTPS 展示版部署配置
+├── docker-compose.yml    # 本地开发容器编排
 └── README.md
 ```
-
-更多启动方式和自动化验证见[本地开发](docs/development/LOCAL_DEVELOPMENT.md)，Linux HTTPS 配置见[展示部署](deploy/showcase/README.md)。仓库仅公开必要的构建、部署、验证文件及许可材料；私人配置、数据库和原始验收回执不随源码分发。公网、真实微信与真实模型质量须在对应环境单独验收。

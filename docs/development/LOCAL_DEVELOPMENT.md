@@ -4,7 +4,7 @@
 
 ## 数据库和配置
 
-首次运行按[README](../../README.md#本地运行)复制 `.env.example`、设置数据库密码，再从根目录执行 `docker compose up -d db`。宿主机使用 `jdbc:postgresql://127.0.0.1:15432/sharkat`，容器中的 backend 使用 `db:5432`；应用本机默认 URL 的端口是 5432。`.env` 仅供 Compose 变量替换，宿主机 Maven 进程须另行设置环境变量或外置配置。首次空卷执行 V001–V008；已有卷不会重新初始化。不要对已有业务数据卷执行 `down -v`。
+首次运行按[README](../../README.md#本地运行)复制 `.env.example`、设置数据库密码，再从根目录执行 `docker compose up -d db`。宿主机使用 `jdbc:postgresql://127.0.0.1:15432/sharkat`，容器中的 backend 使用 `db:5432`；应用本机默认 URL 的端口是 15432。`.env` 仅供 Compose 变量替换，宿主机 Maven 进程须另行设置环境变量或外置配置。首次空卷执行 V001–V008；已有卷不会重新初始化。不要对已有业务数据卷执行 `down -v`。
 
 
 若使用自己安装的 PostgreSQL，则创建单独的空开发库和开发账号，按编号执行 [V001–V008](../../server/src/main/resources/db/focusbuddy) SQL，每个文件使用 `psql -X -v ON_ERROR_STOP=1 -f <文件>`。已有库先核对版本及备份。应用启动不自动执行这些迁移，不要再向已由 Compose 初始化的库重复执行。

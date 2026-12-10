@@ -1,7 +1,7 @@
 # 从仓库根目录复制为 server/config/application-local.yml，在本机填写；不要提交真实配置。
 spring:
   datasource:
-    url: ${PGVECTOR_URL:jdbc:postgresql://127.0.0.1:5432/sharkat}
+    url: ${PGVECTOR_URL:jdbc:postgresql://127.0.0.1:15432/sharkat}
     username: ${PGVECTOR_USERNAME:sharkat}
     password: ${PGVECTOR_PASSWORD:}
   data:
