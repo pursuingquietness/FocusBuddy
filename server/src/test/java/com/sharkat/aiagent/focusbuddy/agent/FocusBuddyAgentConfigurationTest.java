@@ -580,6 +580,47 @@ class FocusBuddyAgentConfigurationTest {
         assertThat(settled).containsExactly(Permit.State.APPROVED_UNSENT);
     }
 
+    private ApplicationContextRunner timeoutRunner(String... properties) {
+        return new ApplicationContextRunner().withUserConfiguration(FocusBuddyAgentConfiguration.class)
+                .withUserConfiguration(com.sharkat.aiagent.focusbuddy.redis.RedisRateLimitConfiguration.class)
+                .withInitializer(ctx -> ctx.getBeanFactory().setConversionService(
+                        org.springframework.boot.convert.ApplicationConversionService.getSharedInstance()))
+                .withPropertyValues("spring.profiles.active=focusbuddy-dev")
+                .withPropertyValues(properties)
+                .withBean(DashScopeConnectionProperties.class, this::connection)
+                .withBean(DashScopeChatProperties.class, () -> chat(false))
+                .withBean(CurrentUserProvider.class, () -> identity)
+                .withBean(ObjectMapper.class, () -> json)
+                .withBean(com.sharkat.aiagent.focusbuddy.service.EvidenceValidationService.class, AgentContextFixtures::validator)
+                .withBean(UserPreferenceService.class, () -> mock(UserPreferenceService.class))
+                .withBean(TaskHistoryService.class, () -> mock(TaskHistoryService.class))
+                .withBean("focusBuddyTools", ToolCallback[].class, this::tools);
+    }
+
+    @Test
+    void bindsBothTimeouts() {
+        timeoutRunner("focusbuddy.agent.timeout-seconds=73", "focusbuddy.agent.read-idle-timeout-seconds=39")
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(ctx.getBean(FocusBuddyAgent.class), "timeoutNanos"))
+                            .isEqualTo(Duration.ofSeconds(73).toNanos());
+                    var client = (reactor.netty.http.client.HttpClient) org.springframework.test.util.ReflectionTestUtils
+                            .getField(ctx.getBean(QwenCallTransport.class), "stream");
+                    assertThat(client.configuration().responseTimeout()).isEqualTo(Duration.ofSeconds(39));
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 181})
+    void rejectsInvalidTimeouts(int value) {
+        timeoutRunner("focusbuddy.agent.timeout-seconds=" + value).run(ctx ->
+                assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(IllegalArgumentException.class)
+                        .hasStackTraceContaining("timeoutSeconds must be between 1 and 180"));
+        timeoutRunner("focusbuddy.agent.read-idle-timeout-seconds=" + value).run(ctx ->
+                assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(IllegalArgumentException.class)
+                        .hasStackTraceContaining("readIdleTimeoutSeconds must be between 1 and 180"));
+    }
+
     @Test
     void ordinaryProfilesDoNotCreateAnAgentOrItsWorkers() {
         new ApplicationContextRunner().withUserConfiguration(FocusBuddyAgentConfiguration.class)

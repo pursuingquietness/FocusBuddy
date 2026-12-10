@@ -174,6 +174,7 @@ public class FocusBuddyChatController {
             return TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - startNanos));
         }
 
+        @Override public void reasoning(String text, int round) { event("reasoning", new ReasoningEvent(text, round)); }
         @Override public void delta(String text) { event("delta", Map.of("text", text)); }
         @Override public void tool(String name, String phase) { event("tool", new ToolEvent(name, phase)); }
         @Override public void heartbeat() { write(": keep-alive\n\n"); }
@@ -207,5 +208,6 @@ public class FocusBuddyChatController {
         }
     }
 
+    private record ReasoningEvent(String text, int round) { }
     private record ToolEvent(String toolName, String phase) { }
 }

@@ -49,8 +49,11 @@ public class FocusBuddyAgentConfiguration {
     }
 
     @Bean(destroyMethod = "close")
-    QwenCallTransport focusBuddyQwenTransport(ObjectMapper json, GlobalModelRateLimiter limiter) {
-        return new QwenCallTransport(json, limiter);
+    QwenCallTransport focusBuddyQwenTransport(ObjectMapper json, GlobalModelRateLimiter limiter,
+            @Value("${focusbuddy.agent.read-idle-timeout-seconds:45}") int readIdleTimeoutSeconds) {
+        if (readIdleTimeoutSeconds < 1 || readIdleTimeoutSeconds > 180)
+            throw new IllegalArgumentException("readIdleTimeoutSeconds must be between 1 and 180");
+        return new QwenCallTransport(json, limiter, Duration.ofSeconds(5), Duration.ofSeconds(readIdleTimeoutSeconds));
     }
 
     @Bean
@@ -58,9 +61,12 @@ public class FocusBuddyAgentConfiguration {
             @Qualifier("focusBuddyTools") ToolCallback[] tools, CurrentUserProvider identity, ObjectMapper json,
             @Qualifier("focusBuddyAgentWorkers") ExecutorService workers, FocusBuddyPromptContext context,
             EvidenceValidationService evidence, QwenCallTransport transport, AgentOutputGuard.OutputGuardPolicy outputGuardPolicy,
-            @Value("${focusbuddy.agent.max-tokens:3072}") int maxTokens) {
+            @Value("${focusbuddy.agent.max-tokens:3072}") int maxTokens,
+            @Value("${focusbuddy.agent.timeout-seconds:60}") int timeoutSeconds) {
+        if (timeoutSeconds < 1 || timeoutSeconds > 180)
+            throw new IllegalArgumentException("timeoutSeconds must be between 1 and 180");
         return new FocusBuddyAgent(createModel(connection, chat, transport, maxTokens), tools, identity, json, workers,
-                Duration.ofSeconds(25), 3, 4, context, evidence, outputGuardPolicy);
+                Duration.ofSeconds(timeoutSeconds), 3, 4, context, evidence, outputGuardPolicy);
     }
 
     // Keep this model private to the agent: no additional global ChatModel bean or mutation of shared defaults.

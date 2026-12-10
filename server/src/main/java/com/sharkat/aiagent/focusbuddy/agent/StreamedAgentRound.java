@@ -14,19 +14,33 @@ import static com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgentException.Reas
 
 /** DashScope merges fragmented tool calls in its adapter. Only complete calls reach the shared agent checks. */
 final class StreamedAgentRound {
+    private static final int MAX_REASONING_CHARS = 24576;
+    private int reasoningChars;
     private final StringBuilder text = new StringBuilder();
     private final List<AssistantMessage.ToolCall> calls = new ArrayList<>();
     private final ReplyPreview preview = new ReplyPreview();
     private String finish;
 
     void accept(ChatResponse chunk, int maxTools, Consumer<String> delta) {
+        accept(chunk, maxTools, delta, ignored -> {});
+    }
+
+    void accept(ChatResponse chunk, int maxTools, Consumer<String> delta, Consumer<String> reasoning) {
         if (chunk.getResults().isEmpty()) return; // Usage-only frame.
         if (chunk.getResults().size() != 1 || chunk.getResult().getOutput() == null) throw invalid();
         var result = chunk.getResult();
         var output = result.getOutput();
         String part = output.getText();
-        if ((part != null && !part.isEmpty()) || output.hasToolCalls()) {
+        Object rawReasoning = output.getMetadata().get("reasoningContent");
+        String reasoningPart = rawReasoning instanceof String s && !s.isEmpty() ? s : null;
+        if (reasoningPart != null || (part != null && !part.isEmpty()) || output.hasToolCalls()) {
             if (finish != null) throw invalid();
+        }
+        if (reasoningPart != null && reasoningChars < MAX_REASONING_CHARS) {
+            int allow = MAX_REASONING_CHARS - reasoningChars;
+            String forwarded = reasoningPart.length() <= allow ? reasoningPart : reasoningPart.substring(0, allow);
+            reasoningChars += forwarded.length();
+            reasoning.accept(forwarded);
         }
         calls.addAll(output.getToolCalls());
         if (calls.size() > maxTools) throw new FocusBuddyAgentException(AGENT_LIMIT_REACHED);

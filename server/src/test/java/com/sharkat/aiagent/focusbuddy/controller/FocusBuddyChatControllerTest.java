@@ -182,6 +182,20 @@ class FocusBuddyChatControllerTest {
     }
 
     @Test
+    void streamWritesCompactReasoningBeforeDone() {
+        json.enable(SerializationFeature.INDENT_OUTPUT);
+        var thinking = new ChatResponse(List.of(new Generation(new AssistantMessage("", Map.of("reasoningContent", "思考中"), List.of()),
+                ChatGenerationMetadata.builder().finishReason("").build())));
+        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(thinking, text("ready", "stop")));
+        runner(true).run(context -> {
+            var response = MockMvcBuilders.webAppContextSetup(context).build().perform(streamRequest("start"))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            assertThat(response).containsSubsequence("event: reasoning\ndata: {\"text\":\"思考中\",\"round\":1}\n\n", "event: done");
+            assertThat(eventData(response, "reasoning")).hasSize(1);
+        });
+    }
+
+    @Test
     void streamPublishesDecodedReplyPiecesAndReturnsTheValidatedResult() {
         json.enable(SerializationFeature.INDENT_OUTPUT);
         when(model.stream(any(Prompt.class))).thenReturn(Flux.just(
@@ -206,16 +220,21 @@ class FocusBuddyChatControllerTest {
 
     @Test
     void streamUsesTheSameToolConfirmationBoundaryAndKeepsArgumentsOutOfEvents() {
+        String explanation = "可以先从最短的路径开始，在下方勾选后到右侧确认保存。";
         when(model.stream(any(Prompt.class))).thenReturn(Flux.just(tool("create_micro_task",
-                "{\"title\":\"写提纲\",\"steps\":[\"打开资料\",\"" + PRIVATE_ARGUMENT + "\"]}")));
+                "{\"title\":\"写提纲\",\"steps\":[\"打开资料\",\"" + PRIVATE_ARGUMENT + "\"]}")),
+                Flux.just(chunk("{\"reply\":\"" + explanation, ""),
+                        chunk("\",\"evidence_record_ids\":[],\"evidence_claims\":[]}", "stop")));
         runner(true).run(context -> {
             var mvc = MockMvcBuilders.webAppContextSetup(context).build();
             String body = mvc.perform(streamRequest(PRIVATE_USER))
                     .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
-            assertStages(body, tuple("THINKING", 1, null), tuple("TOOL_CALLING", 1, null), tuple("FINALIZING", 1, null));
+            assertStages(body, tuple("THINKING", 1, null), tuple("TOOL_CALLING", 1, null), tuple("THINKING", 2, null),
+                    tuple("OUTPUT_VALIDATING", 2, null), tuple("FINALIZING", 2, null));
             assertThat(body).containsSubsequence("\"stage\":\"TOOL_CALLING\"", "event: tool", "\"phase\":\"running\"",
-                    "event: tool", "\"phase\":\"finished\"", "\"stage\":\"FINALIZING\"", "event: done", "PENDING_CONFIRMATION",
-                    PRIVATE_ARGUMENT);
+                    "event: tool", "\"phase\":\"finished\"", "\"stage\":\"THINKING\"", "event: delta", explanation,
+                    "\"stage\":\"OUTPUT_VALIDATING\"", "\"stage\":\"FINALIZING\"", "event: done", "PENDING_CONFIRMATION", PRIVATE_ARGUMENT);
+            assertThat(eventData(body, "done").getFirst().path("reply").asText()).isEqualTo(explanation);
             assertThat(body.substring(0, body.indexOf("event: done")))
                     .doesNotContain("写提纲", PRIVATE_ARGUMENT, "arguments", "call-1");
             verifyNoInteractions(tasks, sessions);
@@ -545,14 +564,16 @@ class FocusBuddyChatControllerTest {
 
     @Test
     void creationReturnsTheActualPendingActionAndNeverTreatsChatConfirmationAsWriteAuthority() {
+        String explanation = "先从会议笔记开始，在下方勾选方案后到右侧确认保存。";
         when(model.call(any(Prompt.class))).thenReturn(tool("create_micro_task",
-                "{\"title\":\" Meeting \",\"steps\":[\"Open notes\",\"Write an outline\"]}"));
+                "{\"title\":\" Meeting \",\"steps\":[\"Open notes\",\"Write an outline\"]}"), text(explanation, "stop"));
         runner(true).run(ctx -> MockMvcBuilders.webAppContextSetup(ctx).build()
                 .perform(request("{\"message\":\"确认创建会议任务\"}"))
+                .andExpect(jsonPath("$.reply").value(explanation))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.toolResults[0].result.code").value("PENDING_CONFIRMATION"))
                 .andExpect(jsonPath("$.toolResults[0].result.pendingAction.candidate.title").value("Meeting"))
                 .andExpect(jsonPath("$.toolResults[0].result.task").doesNotExist()));
-        verify(model, times(1)).call(any(Prompt.class));
+        verify(model, times(2)).call(any(Prompt.class));
         verifyNoInteractions(tasks, sessions);
     }
 

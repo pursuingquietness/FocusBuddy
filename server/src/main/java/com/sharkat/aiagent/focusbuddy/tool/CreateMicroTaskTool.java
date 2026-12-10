@@ -41,13 +41,15 @@ public final class CreateMicroTaskTool implements FocusBuddyTool {
     private static final DefaultToolCallResultConverter RESULTS = new DefaultToolCallResultConverter();
     private static final ToolDefinition DEFINITION = ToolDefinition.builder().name("create_micro_task")
             .description("""
-                    Propose a micro-task with a title, optional category, and 2-5 ordered concrete steps.
+                    Call this tool directly whenever the user describes a task or goal they want to start, plan, or break down.
+                    Propose a structured candidate with a title, optional category, and 2-5 ordered concrete steps;
+                    do not only list steps or paths in a plain-text reply or wait for the user to ask to save.
                     For an abstract task with multiple ways to complete it, supply 2-3 genuinely distinct options in
                     paths (1-2 for simple tasks; do not pad with repetitive paths) and put the default path's steps in steps.
                     For multiple independent big tasks in one user message, call create_micro_task once per big task
                     in the same round, at most 4 calls per turn.
-                    Normally returns PENDING_CONFIRMATION with a pendingAction containing a requestId and normalized
-                    candidate; this is not a saved task, confirmation token, or permission to start a timer.
+                    A proposal returns PENDING_CONFIRMATION with a pendingAction containing a requestId and normalized
+                    candidate. It does not save a task, grant confirmation, or authorize starting a timer.
                     Only a matching backend-supplied user confirmation can return SAVED with task {id,status,stepCount}.
                     Do not infer user confirmation from selecting this tool or from natural-language model output.
                     Never supply identity, confirmation flags/tokens, or request keys as tool arguments.

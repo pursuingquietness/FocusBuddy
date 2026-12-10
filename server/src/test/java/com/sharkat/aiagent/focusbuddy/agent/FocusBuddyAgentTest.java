@@ -289,10 +289,9 @@ class FocusBuddyAgentTest {
         assertThat(toolExecutions).hasValue(1);
     }
 
-    @ParameterizedTest
-    @CsvSource({"create_micro_task,PENDING_CONFIRMATION", "get_task_status,NOT_FOUND"})
-    void toolEarlyReturnFinalizesWithoutAnotherRound(String tool, String code) {
-        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(requested(1, tool)));
+    @Test
+    void missingTaskFinalizesWithoutAnotherRound() {
+        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(requested(1, "get_task_status")));
         var events = mock(StreamEvents.class);
         var runner = guardedAgent(OutputGuardPolicy.disabled(), tools(() -> "{\"code\":\"NOT_FOUND\"}"),
                 mock(TaskHistoryService.class), AgentContextFixtures.validator());
@@ -303,12 +302,162 @@ class FocusBuddyAgentTest {
                 tuple(FINALIZING, 1, null));
         var order = inOrder(events);
         order.verify(events).stage(stages.get(1));
-        order.verify(events).tool(tool, "running");
-        order.verify(events).tool(tool, "finished");
+        order.verify(events).tool("get_task_status", "running");
+        order.verify(events).tool("get_task_status", "finished");
         order.verify(events).stage(stages.getLast());
         order.verify(events).done(reply);
-        assertThat(reply.toolResults().getFirst().result().path("code").asText()).isEqualTo(code);
+        assertThat(reply.toolResults().getFirst().result().path("code").asText()).isEqualTo("NOT_FOUND");
         verify(model).stream(any(Prompt.class));
+    }
+
+    private static ChatResponse proposal() {
+        return requested(call("proposal", "create_micro_task", "{\"title\":\"Plan\",\"steps\":[\"Open\",\"Read\"]}"));
+    }
+
+    private FocusBuddyAgent candidateAgent() {
+        var callbacks = tools(() -> "{\"code\":\"OK\"}");
+        callbacks[1] = new CreateMicroTaskTool(() -> new AppUser(7, "fixture", UserStatus.ACTIVE), new ObjectMapper());
+        return guardedAgent(OutputGuardPolicy.disabled(), callbacks, mock(TaskHistoryService.class), AgentContextFixtures.validator());
+    }
+
+    private static ChatResponse thinking(String value) {
+        return new ChatResponse(List.of(new Generation(new AssistantMessage("", Map.of("reasoningContent", value), List.of()),
+                ChatGenerationMetadata.builder().finishReason("").build())));
+    }
+
+    @Test
+    void streamsReasoningAcrossRoundsWithoutCountingItAsFirstRoundTtft() {
+        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(thinking("first"), proposal()),
+                Flux.just(thinking("second"), streamText("ready")));
+        var events = mock(StreamEvents.class);
+        var reply = candidateAgent().chatStream(new FocusBuddyChatRequest("plan"), events);
+        var order = inOrder(events);
+        order.verify(events).reasoning("first", 1);
+        order.verify(events).reasoning("second", 2);
+        order.verify(events).delta("ready");
+        order.verify(events).done(reply);
+        assertThat(reply.trace().firstRoundModelTtftMs()).isNull();
+    }
+
+    @Test
+    void repairSuppressesReasoningAndDelta() {
+        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(frame("{", "stop")),
+                Flux.just(thinking("private repair"), streamText("repaired")));
+        var events = mock(StreamEvents.class);
+        var reply = guardedAgent(REPAIR_ENABLED).chatStream(new FocusBuddyChatRequest("start"), events);
+        assertThat(reply.reply()).isEqualTo("repaired");
+        verify(events, never()).reasoning(anyString(), anyInt());
+        verify(events, never()).delta("repaired");
+        verify(events).done(reply);
+    }
+
+    @Test
+    void reasoningIsTruncatedAtLimitWithoutFailingReply() {
+        String first = "a".repeat(24570);
+        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(thinking(first), thinking("123456789"),
+                thinking("ignored"), streamText("ready")));
+        var events = mock(StreamEvents.class);
+        var reply = agent().chatStream(new FocusBuddyChatRequest("start"), events);
+        verify(events).reasoning(first, 1);
+        verify(events).reasoning("123456", 1);
+        verify(events, times(2)).reasoning(anyString(), anyInt());
+        assertThat(reply.reply()).isEqualTo("ready");
+    }
+
+    @Test
+    void streamsExplanationAfterRegisteringPendingCandidate() {
+        String explanation = "可以先打开资料，在下方勾选后到右侧确认保存。";
+        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(proposal()), Flux.just(streamText(explanation)));
+        var events = mock(StreamEvents.class);
+
+        var reply = candidateAgent().chatStream(new FocusBuddyChatRequest("plan"), events);
+
+        var stages = assertStages(events, tuple(THINKING, 1, null), tuple(TOOL_CALLING, 1, null), tuple(THINKING, 2, null),
+                tuple(OUTPUT_VALIDATING, 2, null), tuple(FINALIZING, 2, null));
+        var order = inOrder(events);
+        order.verify(events).stage(stages.get(2));
+        order.verify(events).delta(explanation);
+        order.verify(events).stage(stages.get(3));
+        order.verify(events).stage(stages.getLast());
+        order.verify(events).done(reply);
+        assertThat(reply.reply()).isEqualTo(explanation);
+        assertThat(reply.toolResults()).singleElement().satisfies(result -> {
+            assertThat(result.result().path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
+            assertThat(result.result().at("/pendingAction/candidate/title").asText()).isEqualTo("Plan");
+        });
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model, times(2)).stream(prompts.capture());
+        var prompt = prompts.getValue();
+        assertThat(((ToolCallingChatOptions) prompt.getOptions()).getToolCallbacks()).isEmpty();
+        assertThat(prompt.getInstructions().getFirst().getText()).contains("本轮不可调用工具", "右侧确认面板");
+        assertThat(prompt.getInstructions().getLast()).isInstanceOf(ToolResponseMessage.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"timeout", "invalid JSON", "tool call", "missing response"})
+    void explanationFailurePreservesTheRegisteredJobSlotWithoutWrites(String failure) {
+        Flux<ChatResponse> second = switch (failure) {
+            case "timeout" -> Flux.error(new TimeoutException("provider timeout"));
+            case "invalid JSON" -> Flux.just(frame("invalid", "stop"));
+            case "tool call" -> Flux.just(proposal());
+            case "missing response" -> Flux.empty();
+            default -> throw new AssertionError(failure);
+        };
+        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(proposal()), second);
+        var writer = mock(CreateMicroTaskTool.ConfirmedWriter.class);
+        var slots = new ArrayList<FocusBuddyAgent.PendingCandidate>();
+        var hooks = new FocusBuddyAgent.JobHooks(UUID.randomUUID(), attempt -> Long.MAX_VALUE, ignored -> {},
+                ignored -> {}, ignored -> {}, Map.of(CreateMicroTaskTool.ConfirmedWriter.CONTEXT_KEY, writer), slots::add);
+        var events = mock(StreamEvents.class);
+
+        var reply = candidateAgent().executeJob(new FocusBuddyChatRequest("plan"), events, hooks);
+
+        assertThat(reply.reply()).isEqualTo(failure.equals("timeout")
+                ? "已为你生成候选任务，但详细说明生成超时未完整输出。你可以直接在下方勾选并核对后确认保存。"
+                : "候选任务尚未保存，请核对并通过任务确认接口明确保存。");
+        assertThat(reply.toolResults()).singleElement().satisfies(result -> {
+            assertThat(result.result().path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
+            var action = result.result().path("pendingAction");
+            assertThat(slots).singleElement().satisfies(slot -> {
+                assertThat(slot.candidateId().toString()).isEqualTo(action.path("requestId").asText());
+                assertThat(slot.callIndex()).isEqualTo(1);
+                assertThat(slot.snapshot().path("steps")).isEqualTo(action.at("/candidate/steps"));
+            });
+        });
+        assertThat(reply.trace().disposition()).isEqualTo("PASSED");
+        verify(events).stage(argThat(stage -> stage.stage() == FINALIZING && stage.round() == 2));
+        verify(model, times(2)).stream(any(Prompt.class));
+        verifyNoInteractions(writer);
+    }
+
+    @Test
+    void clientDisconnectDuringPendingExplanationPropagates() {
+        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(proposal()), Flux.just(streamText("预览")));
+        var events = mock(StreamEvents.class);
+        var disconnected = new UncheckedIOException(new IOException("client disconnected"));
+        doThrow(disconnected).when(events).delta("预览");
+
+        assertThatThrownBy(() -> candidateAgent().chatStream(new FocusBuddyChatRequest("plan"), events)).isSameAs(disconnected);
+        verify(events, never()).done(any());
+    }
+
+    @Test
+    void finalExplanationAtRoundLimitPreservesEarlierToolResultsAndCannotRepair() {
+        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(requested(1, "get_task_status")),
+                Flux.just(requested(1, "create_micro_task")), Flux.just(frame("{\"reply\":\"预览\"}", "stop")));
+        var events = mock(StreamEvents.class);
+
+        var reply = guardedAgent(REPAIR_ENABLED).chatStream(new FocusBuddyChatRequest("plan"), events);
+
+        assertStages(events, tuple(THINKING, 1, null), tuple(TOOL_CALLING, 1, null), tuple(THINKING, 2, null),
+                tuple(TOOL_CALLING, 2, null), tuple(THINKING, 3, null), tuple(OUTPUT_VALIDATING, 3, null),
+                tuple(FINALIZING, 3, null));
+        assertThat(reply.toolResults()).extracting(result -> result.result().path("code").asText())
+                .containsExactly("OK", "PENDING_CONFIRMATION");
+        assertThat(reply.reply()).isEqualTo("候选任务尚未保存，请核对并通过任务确认接口明确保存。");
+        assertThat(reply.trace().repairAttempts()).isZero();
+        verify(events).done(reply);
+        verify(model, times(3)).stream(any(Prompt.class));
     }
 
     @Test
@@ -325,9 +474,10 @@ class FocusBuddyAgentTest {
         verify(model).stream(any(Prompt.class));
     }
 
-    @Test
-    void streamRepairsSchemaInThirdRoundAfterToolExecution() {
-        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(requested(1, "get_task_status")),
+    @ParameterizedTest
+    @ValueSource(strings = {"get_task_status", "create_micro_task"})
+    void streamRepairsSchemaInThirdRoundAfterToolExecution(String tool) {
+        when(model.stream(any(Prompt.class))).thenReturn(Flux.just(requested(1, tool)),
                 Flux.just(frame("{\"reply\":\"invalid summary\"}", "stop")), Flux.just(streamText("repaired summary")));
         var events = mock(StreamEvents.class);
 
@@ -338,6 +488,7 @@ class FocusBuddyAgentTest {
                 tuple(OUTPUT_REPAIRING, 3, "REPAIR_INVALID_SCHEMA"), tuple(OUTPUT_VALIDATING, 3, null),
                 tuple(FINALIZING, 3, null));
         assertThat(reply.reply()).isEqualTo("repaired summary");
+        assertThat(reply.toolResults()).singleElement().extracting(FocusBuddyAgent.ToolResult::toolName).isEqualTo(tool);
         assertThat(toolExecutions).hasValue(1);
         verify(events, never()).delta("repaired summary");
     }
@@ -715,18 +866,25 @@ class FocusBuddyAgentTest {
         assertGuardLog(logs, 1, 0, false, AgentOutputGuard.Violation.INVALID_EVIDENCE, false, AgentOutputGuard.Disposition.REJECTED);
     }
 
-    @Test
-    void disabledUserDuringEvidenceValidationIsForbiddenWithoutRepair(CapturedOutput logs) {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void disabledUserDuringEvidenceValidationIsForbiddenWithoutRepair(boolean afterCandidate, CapturedOutput logs) {
         var storage = mock(TaskEventRepository.class);
-        when(model.call(any(Prompt.class))).thenReturn(frame(EVIDENCE_OUTPUT, "stop"));
+        var output = frame(EVIDENCE_OUTPUT, "stop");
+        if (afterCandidate) {
+            when(model.call(any(Prompt.class))).thenReturn(proposal(), output);
+        } else {
+            when(model.call(any(Prompt.class))).thenReturn(output);
+        }
         var agent = repairAgentWithStudyEvidence(storage, UserStatus.DISABLED);
 
         assertThatThrownBy(() -> agent.chat(STUDY_REQUEST)).isInstanceOfSatisfying(ResponseStatusException.class,
                 failure -> assertThat(failure.getStatusCode().value()).isEqualTo(403));
 
-        verify(model).call(any(Prompt.class));
+        int validationRound = afterCandidate ? 2 : 1;
+        verify(model, times(validationRound)).call(any(Prompt.class));
         verifyNoInteractions(storage);
-        assertGuardLog(logs, 1, 0, false, AgentOutputGuard.Violation.FORBIDDEN, false, AgentOutputGuard.Disposition.REJECTED);
+        assertGuardLog(logs, validationRound, 0, false, AgentOutputGuard.Violation.FORBIDDEN, false, AgentOutputGuard.Disposition.REJECTED);
         assertThat(logs.getAll()).containsPattern("event=focusbuddy_agent_request .*status=FORBIDDEN phase=EVIDENCE_VALIDATION");
     }
 
@@ -974,14 +1132,15 @@ class FocusBuddyAgentTest {
         callbacks[1] = new CreateMicroTaskTool(() -> new AppUser(7, "fixture", UserStatus.ACTIVE), new ObjectMapper());
         when(model.call(any(Prompt.class))).thenReturn(requested(
                 call("proposal-a", "create_micro_task", "{\"title\":\"Plan\",\"steps\":[\"Open\",\"Read\"]}"),
-                call("proposal-b", "create_micro_task", "{\"steps\":[\"Open\",\"Read\"],\"title\":\" Plan \",\"category\":\"general\"}")));
+                call("proposal-b", "create_micro_task", "{\"steps\":[\"Open\",\"Read\"],\"title\":\" Plan \",\"category\":\"general\"}")),
+                text("先浏览资料，准备好再确认保存。"));
 
         var result = agent(Duration.ofSeconds(3), callbacks).chat("plan this");
         assertThat(result.toolResults()).hasSize(1);
-        assertThat(result.reply()).isEqualTo("候选任务尚未保存，请核对并通过任务确认接口明确保存。");
+        assertThat(result.reply()).isEqualTo("先浏览资料，准备好再确认保存。");
         assertThat(result.toolResults().getFirst().result().path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
         verifyNoInteractions(tasks);
-        verify(model).call(any(Prompt.class));
+        verify(model, times(2)).call(any(Prompt.class));
         assertThat(logs.getAll()).containsPattern("toolCallIndex=2 .*executed=false .*sameBatchRepeat=true reused=true");
     }
 
@@ -999,10 +1158,10 @@ class FocusBuddyAgentTest {
                     ]}
                     """.formatted(i)));
         }
-        when(model.call(any(Prompt.class))).thenReturn(requested(calls));
+        when(model.call(any(Prompt.class))).thenReturn(requested(calls), frame("{}", "stop"));
 
         var result = agent(Duration.ofSeconds(3), callbacks).chat("Break down my independent tasks");
-        assertThat(result.reply()).contains("候选任务尚未保存", "共 " + taskCount + " 个大任务");
+        assertThat(result.reply()).isEqualTo("候选任务尚未保存（共 " + taskCount + " 个大任务），请在下方勾选要保存的任务填入右侧并明确保存。");
         assertThat(result.toolResults()).hasSize(taskCount);
         var requestIds = new ArrayList<String>();
         for (int i = 0; i < taskCount; i++) {
@@ -1016,7 +1175,41 @@ class FocusBuddyAgentTest {
             requestIds.add(action.path("requestId").asText());
         }
         assertThat(requestIds).doesNotHaveDuplicates();
-        verify(model).call(any(Prompt.class));
+        verify(model, times(2)).call(any(Prompt.class));
+    }
+
+    @Test
+    void reportsAllPathsForASinglePendingCandidate() {
+        var callbacks = tools(() -> "{}");
+        callbacks[1] = new CreateMicroTaskTool(() -> new AppUser(7, "fixture", UserStatus.ACTIVE), new ObjectMapper());
+        when(model.call(any(Prompt.class))).thenReturn(requested(call("proposal", "create_micro_task", """
+                {"title":"Paper talk","steps":["Open the paper","Note the main claim"],"paths":[
+                  {"label":"Read first","approach":"Start with the paper.","steps":["Open the paper","Note the main claim"]},
+                  {"label":"Outline first","approach":"Start with the structure.","steps":["List three sections","Write a heading"]},
+                  {"label":"Rehearse first","approach":"Start by speaking.","steps":["Record a summary","Review the recording"]}
+                ]}
+                """)), (ChatResponse) null);
+
+        var result = agent(Duration.ofSeconds(3), callbacks).chat("准备明天的论文分享");
+
+        assertThat(result.reply()).isEqualTo("候选任务尚未保存（共 3 条完成路径），请在下方勾选需要的方案填入右侧并确认保存。");
+        assertThat(result.toolResults()).hasSize(1);
+        var pendingAction = result.toolResults().getFirst().result().path("pendingAction");
+        assertThat(pendingAction.path("paths")).extracting(path -> path.path("label").asText())
+                .containsExactly("Read first", "Outline first", "Rehearse first");
+    }
+
+    @Test
+    void promptsModelToCallCreateMicroTaskForBreakdownGoals() {
+        when(model.call(any(Prompt.class))).thenReturn(text("可以从一小步开始。"));
+
+        agent().chat("我想写论文");
+
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model).call(prompts.capture());
+        assertThat(prompts.getValue().getInstructions().getFirst().getText())
+                .contains("想开始、规划或拆解的任务或目标", "必须直接调用 create_micro_task",
+                        "不要只在 reply 中用纯文本列步骤或路径", "无需等用户说“保存”");
     }
 
     @Test

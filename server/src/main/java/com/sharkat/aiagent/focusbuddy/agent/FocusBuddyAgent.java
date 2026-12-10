@@ -71,9 +71,18 @@ public final class FocusBuddyAgent {
             "INVALID_ARGUMENT", "FORBIDDEN", "NOT_FOUND", "UNAVAILABLE", "CONFLICT");
     private static final String FINAL_ROUND_INSTRUCTION =
             "\n本轮不可调用工具。请根据已获得的信息直接按约定的 JSON 格式给出最终回答。";
+    private static final String PENDING_CANDIDATE_FINAL_INSTRUCTION = """
+
+            create_micro_task 已生成待确认的候选任务或完成路径，尚未保存到数据库。本轮不可调用工具。
+            请在 reply 中用温和、简洁的中文介绍候选；有多个选项时比较它们的区别，建议一个容易开始的小步骤。
+            引导用户在下方勾选想用的任务或方案，填入右侧确认面板后确认保存。不要声称任务已保存或计时已开始。
+            只输出包含 reply、evidence_record_ids、evidence_claims 的纯 JSON 对象，流式输出时将 reply 放在首位。
+            本轮专注介绍待确认候选任务，若无需引用历史记录，将 evidence_record_ids 和 evidence_claims 置为空数组 []。
+            """;
     private static final String SYSTEM_PROMPT = """
             你是 FocusBuddy 任务启动与专注助手。用简洁、支持性、可行动的中文帮助用户，不责备、不诊断、不承诺疗效。
-            可直接回答任务问题；需要保存任务建议时调用 create_micro_task，拆成 2–5 个具体动作；
+            用户表达想开始、规划或拆解的任务或目标时（例如“我想写论文”“准备明天的论文分享”），必须直接调用 create_micro_task，生成包含 2–5 个具体动作的结构化候选。不要只在 reply 中用纯文本列步骤或路径。
+            调用 create_micro_task 只生成待确认候选，不会保存到数据库，无需等用户说“保存”。单纯问答、产品问题和没有新拆解请求的只读查询，直接回答或使用对应的只读工具，不调用 create_micro_task。
             用户在一条消息中描述多个独立大任务时，在同一轮为每个大任务调用一次 create_micro_task，每轮对话最多 4 次。超过 4 个时，先拆解前 4 个并告知用户其余任务可在下一轮处理。
             抽象任务或有多种做法的任务应提供 2–3 条有实质区别的完成路径。paths 中每条包含简短的 label、一句话的 approach 和 2–5 个具体步骤，顶层 steps 放默认路径的步骤。简单明确的任务可给 1–2 条路径或只给默认步骤，无需凑数。
             需要读取已知任务状态时调用 get_task_status，不能编造任务编号或猜测他人编号。
@@ -237,15 +246,8 @@ public final class FocusBuddyAgent {
                 var response = callRound(prompt, start, events, suppressDelta, trace, currentRound);
                 var answer = response.getResult().getOutput();
                 if (!answer.hasToolCalls()) {
-                    emitStage(events, AgentStage.OUTPUT_VALIDATING, currentRound, null, trace);
-                    long guardStart = System.nanoTime();
-                    var check = outputGuard.check(answer.getText(), supplied, evidence);
-                    trace.formatCleaned |= check.formatCleaned();
+                    var check = validateOutput(answer.getText(), supplied, events, trace, entryPoint, currentRound, repairsUsed);
                     if (!check.passed()) {
-                        trace.phase = check.failurePhase();
-                        trace.exceptionType = check.exceptionType();
-                        logOutputGuard(entryPoint, trace.requestId, round + 1, repairRound ? repairsUsed : 0, false,
-                                check.violation(), check.formatCleaned(), check.disposition(), ModelCallLog.elapsedMs(guardStart));
                         if (check.repairable() && outputGuard.policy().maxRepairs() > 0
                                 && repairsUsed == 0 && round + 1 < maxModelCalls) {
                             remaining(start);
@@ -267,11 +269,6 @@ public final class FocusBuddyAgent {
                         };
                     }
                     var disposition = repairRound ? AgentOutputGuard.Disposition.REPAIRED_PASSED : check.disposition();
-                    logOutputGuard(entryPoint, trace.requestId, round + 1, repairRound ? repairsUsed : 0, true,
-                            check.violation(), check.formatCleaned(), disposition, ModelCallLog.elapsedMs(guardStart));
-                    if (check.formatCleaned()) {
-                        emitStage(events, AgentStage.OUTPUT_VALIDATING, currentRound, STAGE_CODE_CLEANED_FENCE, trace);
-                    }
                     var output = check.output();
                     var verified = check.verifiedEvidence();
                     trace.phase = "EVIDENCE_PRESENTATION";
@@ -300,11 +297,7 @@ public final class FocusBuddyAgent {
                 var calls = answer.getToolCalls();
                 if (finalRound || repairRound) {
                     trace.phase = "MODEL_ROUND_BUDGET";
-                    for (var call : calls) {
-                        String name = call.name();
-                        logRejectedTool(trace, entryPoint, round + 1,
-                                name != null && ALLOWED_TOOLS.contains(name) ? name : ModelCallLog.UNAVAILABLE, "TOOL_ROUND_CLOSED");
-                    }
+                    logClosedTools(calls, trace, entryPoint, currentRound);
                     throw new FocusBuddyAgentException(AGENT_LIMIT_REACHED);
                 }
                 trace.phase = "TOOL_BUDGET";
@@ -374,19 +367,17 @@ public final class FocusBuddyAgent {
                         for (var record : data.get("records")) supplied.add(json.treeToValue(record, RecentTaskRecordsTool.Evidence.class));
                     }
                 }
-                // Return the actual candidate immediately; a later model response cannot erase or invent a pending action.
-                long pendingCount = outcomes.stream()
-                        .filter(result -> "PENDING_CONFIRMATION".equals(result.result().path("code").asText())).count();
-                if (pendingCount > 0) {
-                    if (trace.hooks != null) trace.hooks.evidenceShown().accept(List.copyOf(supplied));
-                    trace.outcome = "PENDING_CONFIRMATION";
-                    emitStage(events, AgentStage.FINALIZING, currentRound, null, trace);
-                    trace.disposition = AgentOutputGuard.Disposition.PASSED;
-                    String reply = pendingCount <= 1
-                            ? "候选任务尚未保存，请核对并通过任务确认接口明确保存。"
-                            : "候选任务尚未保存（共 " + pendingCount + " 个大任务），请在右侧勾选要保存的任务、选择完成路径并明确保存。";
-                    return complete(new Reply(reply, outcomes, prepared.conversationId(),
-                            List.of(), EvidenceStatus.GENERAL_ADVICE, List.of(), trace.summary()), events, trace);
+                var pendingCandidates = outcomes.stream()
+                        .filter(result -> CANDIDATE_TOOL.equals(result.toolName())
+                                && "PENDING_CONFIRMATION".equals(result.result().path("code").asText())).toList();
+                if (!pendingCandidates.isEmpty()) {
+                    List<ToolResult> lockedOutcomes = List.copyOf(outcomes);
+                    if (currentRound < maxModelCalls) {
+                        return explainPendingCandidates(messages, options, events, trace, entryPoint, prepared.conversationId(),
+                                start, currentRound, supplied, lockedOutcomes, pendingCandidates);
+                    }
+                    return deliverPendingFallback(events, trace, prepared.conversationId(), currentRound, supplied,
+                            lockedOutcomes, pendingCandidates, false);
                 }
                 if (outcomes.stream().anyMatch(result -> !Set.of("OK", "SAVED").contains(result.result().path("code").asText()))) {
                     if (trace.hooks != null) throw new FocusBuddyAgentException(TOOL_FAILURE);
@@ -427,6 +418,130 @@ public final class FocusBuddyAgent {
         }
     }
 
+    private AgentOutputGuard.CheckResult validateOutput(String text, List<RecentTaskRecordsTool.Evidence> supplied,
+                                                        StreamEvents events, RequestTrace trace, String entryPoint,
+                                                        int round, int repairsUsed) {
+        emitStage(events, AgentStage.OUTPUT_VALIDATING, round, null, trace);
+        long guardStart = System.nanoTime();
+        var check = outputGuard.check(text, supplied, evidence);
+        trace.formatCleaned |= check.formatCleaned();
+        var disposition = check.passed() && repairsUsed > 0 ? AgentOutputGuard.Disposition.REPAIRED_PASSED : check.disposition();
+        logOutputGuard(entryPoint, trace.requestId, round, repairsUsed, check.passed(), check.violation(),
+                check.formatCleaned(), disposition, ModelCallLog.elapsedMs(guardStart));
+        if (!check.passed()) {
+            trace.phase = check.failurePhase();
+            trace.exceptionType = check.exceptionType();
+        } else if (check.formatCleaned()) {
+            emitStage(events, AgentStage.OUTPUT_VALIDATING, round, STAGE_CODE_CLEANED_FENCE, trace);
+        }
+        return check;
+    }
+
+    private Reply explainPendingCandidates(List<Message> messages, ToolCallingChatOptions options, StreamEvents events,
+                                           RequestTrace trace, String entryPoint, UUID conversationId, long start,
+                                           int currentRound, List<RecentTaskRecordsTool.Evidence> supplied,
+                                           List<ToolResult> lockedOutcomes, List<ToolResult> pendingCandidates) {
+        int explainRound = currentRound + 1;
+        AgentOutputGuard.Violation repair = null;
+        boolean timedOut = false;
+        while (true) {
+            AgentOutputGuard.CheckResult check;
+            String replyText;
+            try {
+                if (repair == null) {
+                    emitStage(events, AgentStage.THINKING, explainRound, null, trace);
+                } else {
+                    emitStage(events, AgentStage.OUTPUT_REPAIRING, explainRound, repair == AgentOutputGuard.Violation.INVALID_JSON
+                            ? STAGE_CODE_REPAIR_INVALID_JSON : STAGE_CODE_REPAIR_INVALID_SCHEMA, trace);
+                }
+                var response = callRound(pendingCandidatePrompt(messages, options), start, events, repair != null, trace, explainRound);
+                var answer = response.getResult().getOutput();
+                if (answer.hasToolCalls()) {
+                    logClosedTools(answer.getToolCalls(), trace, entryPoint, explainRound);
+                    break;
+                }
+                check = validateOutput(answer.getText(), supplied, events, trace, entryPoint, explainRound, trace.repairAttempts);
+                if (!check.passed()) {
+                    if (check.violation() == AgentOutputGuard.Violation.FORBIDDEN) {
+                        throw check.cause() instanceof BusinessDataException bde ? bde
+                                : new BusinessDataException(BusinessDataException.Reason.FORBIDDEN);
+                    }
+                    if (check.repairable() && outputGuard.policy().maxRepairs() > 0 && trace.repairAttempts == 0
+                            && explainRound < maxModelCalls) {
+                        remaining(start);
+                        repair = check.violation();
+                        messages = repairMessages(messages, repair);
+                        trace.repairAttempts++;
+                        trace.exceptionType = ModelCallLog.UNAVAILABLE;
+                        explainRound++;
+                        continue;
+                    }
+                    break;
+                }
+                replyText = check.verifiedEvidence().isEmpty() ? check.output().reply() : verifiedReply(check.verifiedEvidence());
+                remaining(start);
+            } catch (NotClaimed | TransactionException | UncheckedIOException | ResponseStatusException failure) {
+                throw failure;
+            } catch (RuntimeException failure) {
+                if (failure instanceof BusinessDataException bde && bde.reason() == BusinessDataException.Reason.FORBIDDEN) throw bde;
+                timedOut = failure instanceof FocusBuddyAgentException agentFailure && agentFailure.reason() == MODEL_TIMEOUT;
+                LOG.warn("event=focusbuddy_pending_explanation_failed requestId={} round={} exceptionType={}",
+                        trace.requestId, explainRound, failure.getClass().getSimpleName());
+                break;
+            }
+
+            var verified = check.verifiedEvidence();
+            boolean hasEvidence = !verified.isEmpty();
+            trace.replySource = hasEvidence ? "VERIFIED_FACTS" : "MODEL_TEXT";
+            trace.phase = "DELIVERY";
+            trace.outcome = "PENDING_CONFIRMATION";
+            trace.disposition = repair == null ? check.disposition() : AgentOutputGuard.Disposition.REPAIRED_PASSED;
+            emitStage(events, AgentStage.FINALIZING, explainRound, hasEvidence ? STAGE_CODE_EVIDENCE_VERIFIED : null, trace);
+            if (trace.hooks != null) trace.hooks.evidenceShown().accept(List.copyOf(supplied));
+            return complete(new Reply(replyText, lockedOutcomes, conversationId, check.output().evidenceRecordIds(),
+                    hasEvidence ? EvidenceStatus.VERIFIED_REFERENCES : EvidenceStatus.GENERAL_ADVICE,
+                    verified, trace.summary()), events, trace);
+        }
+        return deliverPendingFallback(events, trace, conversationId, explainRound, supplied, lockedOutcomes, pendingCandidates, timedOut);
+    }
+
+    private void logClosedTools(List<ToolCall> calls, RequestTrace trace, String entryPoint, int round) {
+        for (var call : calls) {
+            String name = call.name();
+            logRejectedTool(trace, entryPoint, round,
+                    name != null && ALLOWED_TOOLS.contains(name) ? name : ModelCallLog.UNAVAILABLE, "TOOL_ROUND_CLOSED");
+        }
+    }
+
+    private static Reply deliverPendingFallback(StreamEvents events, RequestTrace trace, UUID conversationId, int lastRound,
+                                                List<RecentTaskRecordsTool.Evidence> supplied, List<ToolResult> lockedOutcomes,
+                                                List<ToolResult> pendingCandidates, boolean timedOut) {
+        trace.phase = "DELIVERY";
+        trace.exceptionType = ModelCallLog.UNAVAILABLE;
+        trace.outcome = "PENDING_CONFIRMATION";
+        trace.disposition = AgentOutputGuard.Disposition.PASSED;
+        trace.replySource = "PENDING_FALLBACK";
+        if (trace.hooks != null) trace.hooks.evidenceShown().accept(List.copyOf(supplied));
+        emitStage(events, AgentStage.FINALIZING, lastRound, null, trace);
+        return complete(new Reply(fallbackPendingReply(pendingCandidates, timedOut), lockedOutcomes, conversationId,
+                List.of(), EvidenceStatus.GENERAL_ADVICE, List.of(), trace.summary()), events, trace);
+    }
+
+    private static String fallbackPendingReply(List<ToolResult> pendingCandidates, boolean timedOut) {
+        int pendingCount = pendingCandidates.size();
+        if (pendingCount > 1) {
+            if (timedOut) return "已为你生成候选任务（共 " + pendingCount + " 个大任务），但详细说明生成超时未完整输出。你可以直接在下方勾选要保存的任务，填入右侧确认并保存。";
+            return "候选任务尚未保存（共 " + pendingCount + " 个大任务），请在下方勾选要保存的任务填入右侧并明确保存。";
+        }
+        var paths = pendingCandidates.getFirst().result().path("pendingAction").path("paths");
+        if (paths.isArray() && paths.size() > 1) {
+            if (timedOut) return "已为你生成候选任务（共 " + paths.size() + " 条完成路径），但详细说明生成超时未完整输出。你可以直接在下方勾选需要的方案，填入右侧确认并保存。";
+            return "候选任务尚未保存（共 " + paths.size() + " 条完成路径），请在下方勾选需要的方案填入右侧并确认保存。";
+        }
+        if (timedOut) return "已为你生成候选任务，但详细说明生成超时未完整输出。你可以直接在下方勾选并核对后确认保存。";
+        return "候选任务尚未保存，请核对并通过任务确认接口明确保存。";
+    }
+
     private Map<String, Object> toolContext(JobHooks hooks, long start) {
         if (hooks == null) return Map.of();
         var context = new HashMap<>(hooks.toolContext());
@@ -446,10 +561,18 @@ public final class FocusBuddyAgent {
     }
 
     private static Prompt finalPrompt(List<Message> messages, ToolCallingChatOptions options) {
+        return toolFreePrompt(messages, options, FINAL_ROUND_INSTRUCTION);
+    }
+
+    private static Prompt pendingCandidatePrompt(List<Message> messages, ToolCallingChatOptions options) {
+        return toolFreePrompt(messages, options, PENDING_CANDIDATE_FINAL_INSTRUCTION);
+    }
+
+    private static Prompt toolFreePrompt(List<Message> messages, ToolCallingChatOptions options, String instruction) {
         var finalOptions = (ToolCallingChatOptions) options.copy();
         finalOptions.setToolCallbacks(List.of());
         var finalMessages = new ArrayList<>(messages);
-        finalMessages.set(0, new SystemMessage(messages.getFirst().getText() + FINAL_ROUND_INSTRUCTION));
+        finalMessages.set(0, new SystemMessage(messages.getFirst().getText() + instruction));
         return new Prompt(finalMessages, finalOptions);
     }
 
@@ -487,7 +610,7 @@ public final class FocusBuddyAgent {
         trace.phase = "MODEL_REQUEST";
         try {
             var response = events == null ? callModel(prompt, start, call)
-                    : callStreamingModel(prompt, start, events, suppressDelta, call);
+                    : callStreamingModel(prompt, start, events, suppressDelta, call, round);
             complete = response != null;
             if (events == null) call.observe(response);
             remaining(start);
@@ -693,7 +816,7 @@ public final class FocusBuddyAgent {
     }
 
     private ChatResponse callStreamingModel(Prompt prompt, long start, StreamEvents events, boolean suppressDelta,
-                                            ModelCallLog call) {
+                                            ModelCallLog call, int roundNumber) {
         var queue = new ArrayBlockingQueue<ChatResponse>(8);
         Future<?> pending = null;
         var round = new StreamedAgentRound();
@@ -724,6 +847,8 @@ public final class FocusBuddyAgent {
                             events.delta(text);
                             call.visibleToken();
                         }
+                    }, reasoningText -> {
+                        if (!suppressDelta) events.reasoning(reasoningText, roundNumber);
                     });
                 }
                 else if (!pending.isDone()) events.heartbeat();
@@ -756,6 +881,9 @@ public final class FocusBuddyAgent {
             if (cause instanceof NotClaimed lost) throw lost;
             if (cause instanceof DataAccessException storage) throw storage;
             if (cause instanceof TransactionException storage) throw storage;
+            if (cause instanceof UncheckedIOException disconnected) throw disconnected;
+            if (cause instanceof ResponseStatusException status) throw status;
+            if (cause instanceof BusinessDataException bde && bde.reason() == BusinessDataException.Reason.FORBIDDEN) throw bde;
         }
         if (ModelCallLog.isTimeout(failure)) return new FocusBuddyAgentException(MODEL_TIMEOUT);
         if (call.hasSendFence() && ModelCallLog.classify(failure) == ModelCallLog.Failure.UPSTREAM_DISCONNECT) {
@@ -890,6 +1018,7 @@ public final class FocusBuddyAgent {
 
     public interface StreamEvents {
         default void stage(StageEvent event) { }
+        default void reasoning(String text, int round) { }
         void delta(String text);
         void tool(String name, String phase);
         void heartbeat();

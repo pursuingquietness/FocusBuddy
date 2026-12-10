@@ -26,7 +26,7 @@ spring:
       initialize-schema: never
       table-name: ${focusbuddy.database.schema:focusbuddy}.spring_session
   datasource:
-    url: ${PGVECTOR_URL:jdbc:postgresql://127.0.0.1:5432/sharkat}
+    url: ${PGVECTOR_URL:jdbc:postgresql://127.0.0.1:15432/sharkat}
     username: ${PGVECTOR_USERNAME:sharkat}
     password: ${PGVECTOR_PASSWORD:}
   ai:
@@ -40,16 +40,18 @@ spring:
       api-key: ${DASHSCOPE_API_KEY:not-configured}
       chat:
         options:
-          model: deepseek-v4.1-flash
-          # 此模型需走多模态接口；切换纯文本模型时应设为 false。
+          model: glm-5.4
+          # glm-5.4 需走多模态接口且百炼强制开启思考模式；切换其他模型时按实际约束调整。
           multi-model: true
-          enable-thinking: false
+          enable-thinking: true
 focusbuddy:
   agent:
     max-tokens: 3072
+    timeout-seconds: 60
+    read-idle-timeout-seconds: 45
     output-guard:
-      clean-markdown-fence: false
-      max-repairs: 0
+      clean-markdown-fence: true
+      max-repairs: 1
   redis:
     enabled: ${FOCUSBUDDY_REDIS_ENABLED:false}
   wechat:
