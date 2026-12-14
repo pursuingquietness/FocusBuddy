@@ -18,18 +18,18 @@ test('history API uses only actual GET endpoints, original event IDs and from/to
 })
 
 test('date inputs become local midnights expressed as an explicit UTC half-open window', () => {
-  assert.deepEqual(view.historyTimeWindow('2026-11-03', '2026-11-04'), { from: '2026-11-02T16:00:00.000Z', to: '2026-11-03T16:00:00.000Z' })
-  assert.deepEqual(view.historyTimeWindow('2024-01-01', '2025-01-01'), { from: '2023-12-31T16:00:00.000Z', to: '2024-12-31T16:00:00.000Z' })
+  assert.deepEqual(view.historyTimeWindow('2026-11-03', '2026-11-03'), { from: '2026-11-02T16:00:00.000Z', to: '2026-11-03T16:00:00.000Z' })
+  assert.deepEqual(view.historyTimeWindow('2024-01-01', '2024-12-31'), { from: '2023-12-31T16:00:00.000Z', to: '2024-12-31T16:00:00.000Z' })
 })
 
 test('invalid dates, reversed endpoints and more than 366 actual days never reach statistics reads', () => {
-  for (const pair of [['2026-02-30', '2026-03-02'], ['', '2026-11-04'], ['2026-11-04', '2026-11-03'], ['2026-11-03', '2026-11-03'], ['2024-01-01', '2025-01-02']]) assert.throws(() => view.historyTimeWindow(...pair))
+  for (const pair of [['2026-02-30', '2026-03-02'], ['', '2026-11-04'], ['2026-11-04', '2026-11-03'], ['2024-01-01', '2025-01-01'], ['9999-12-31', '9999-12-31']]) assert.throws(() => view.historyTimeWindow(...pair))
 })
 
 test('statistics preserve the five independent server counts and confirm the returned time window', () => {
-  assert.deepEqual(view.statisticsView(stats(), view.historyTimeWindow('2026-11-03', '2026-11-04')), { from: '2026-11-02T16:00:00Z', to: '2026-11-03T16:00:00Z', completed: 1, expired: 2, userEnded: 3, started: 4, notStarted: 5 })
-  assert.equal(view.statisticsView(stats({ tasks: { completed_count: 0 } }), view.historyTimeWindow('2026-11-03', '2026-11-04')).completed, 0)
-  for (const bad of [stats({ from: '2026-01-01T00:00:00Z' }), stats({ tasks: { completed_count: -1 } }), stats({ self_reports: { started_count: '4', not_started_count: 0 } }), stats({ sessions: null })]) assert.throws(() => view.statisticsView(bad, view.historyTimeWindow('2026-11-03', '2026-11-04')))
+  assert.deepEqual(view.statisticsView(stats(), view.historyTimeWindow('2026-11-03', '2026-11-03')), { from: '2026-11-02T16:00:00Z', to: '2026-11-03T16:00:00Z', completed: 1, expired: 2, userEnded: 3, started: 4, notStarted: 5 })
+  assert.equal(view.statisticsView(stats({ tasks: { completed_count: 0 } }), view.historyTimeWindow('2026-11-03', '2026-11-03')).completed, 0)
+  for (const bad of [stats({ from: '2026-01-01T00:00:00Z' }), stats({ tasks: { completed_count: -1 } }), stats({ self_reports: { started_count: '4', not_started_count: 0 } }), stats({ sessions: null })]) assert.throws(() => view.statisticsView(bad, view.historyTimeWindow('2026-11-03', '2026-11-03')))
 })
 
 test('event projection preserves exact decimal IDs, false self-report and drops private/unknown payload', () => {
@@ -75,6 +75,7 @@ test('mismatched IDs, malformed facts and unknown events cannot be displayed as 
 
 test('ended timer distinguishes expiry from manual end and allows an absent current deadline', () => {
   const result = view.eventView(event({ event_type: 'SESSION_ENDED', session_id: '9', payload: { schema_version: 1, remaining_seconds: 25, end_reason: 'USER_ENDED', scheduled_due_at: null, processed_at: '2026-11-03T07:00:00Z' } }), '9223372036854775807')
+  assert.ok(result.facts.some(row => row.value === '0 分 25 秒'))
   assert.ok(result.facts.some(row => row.value === '用户手动结束'))
   assert.ok(result.facts.some(row => row.value === '无当前截止时间'))
   assert.throws(() => view.eventView(event({ event_type: 'SESSION_ENDED', session_id: '9', payload: { schema_version: 1, remaining_seconds: 1, end_reason: 'EXPIRED', scheduled_due_at: null, processed_at: '2026-11-03T07:00:00Z' } }), '9223372036854775807'))
@@ -110,4 +111,16 @@ test('invalid time display and invalid event IDs never invent a timestamp or ref
   assert.equal(view.formatHistoryTime('bad'), '—')
   for (const id of ['0', '01', '-1', '9223372036854775808', ['21']]) assert.equal(view.isBusinessId(id), false)
   assert.equal(view.isBusinessId('9223372036854775807'), true)
+})
+
+test('inclusive local dates cross month, year and daylight saving boundaries', () => {
+  const zone = process.env.TZ
+  try {
+    process.env.TZ = 'America/New_York'
+    for (const [date, hours] of [['2026-03-08', 23], ['2026-11-01', 25]]) {
+      const { from, to } = view.historyTimeWindow(date, date)
+      assert.equal((Date.parse(to) - Date.parse(from)) / 3600000, hours)
+    }
+    assert.equal(view.historyTimeWindow('2026-12-31', '2027-01-01').to, '2027-01-02T05:00:00.000Z')
+  } finally { process.env.TZ = zone }
 })

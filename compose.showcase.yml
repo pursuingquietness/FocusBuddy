@@ -48,6 +48,7 @@ services:
         condition: service_healthy
     environment:
       SPRING_PROFILES_ACTIVE: prod
+      JAVA_OPTS: ${SHOWCASE_JAVA_OPTS:--Xms256m -Xmx1024m}
       SPRING_APPLICATION_JSON: >-
         {"server":{"forward-headers-strategy":"native","tomcat":{"remoteip":{
         "internal-proxies":"\\Q${SHOWCASE_PROXY_IP:-172.29.91.2}\\E",
@@ -79,6 +80,7 @@ services:
       SHOWCASE_HTTPS_PORT: ${SHOWCASE_HTTPS_PORT:-8443}
       NGINX_ENVSUBST_FILTER: ^SHOWCASE_
     ports:
+      - "${SHOWCASE_BIND_IP:-127.0.0.1}:${SHOWCASE_HTTP_PORT:-8080}:8080"
       - "${SHOWCASE_BIND_IP:-127.0.0.1}:${SHOWCASE_HTTPS_PORT:-8443}:8443"
     volumes:
       - ./deploy/showcase/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro

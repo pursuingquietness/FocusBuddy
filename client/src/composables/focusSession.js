@@ -21,8 +21,9 @@ function message(error) {
     || '请求未能完成，请重新读取后核对结果。不会自动重发写入请求。'
 }
 
-export function createFocusSession(api, { storage, now = () => performance.now(), createRequestKey = () => crypto.randomUUID() } = {}) {
-  const state = reactive({ user: null, session: null, task: null, feedback: null, pendingStart: null, pendingFeedback: null,
+export function createFocusSession(api, { storage, accountId, now = () => performance.now(), createRequestKey = () => crypto.randomUUID() } = {}) {
+  const state = reactive({ user: null, accountChanged: false, session: null, task: null, feedback: null, pendingStart: null, feedbackQueue: [], feedbackKeys: false, retrySession: null,
+    get pendingFeedback() { return this.feedbackQueue.find(item => item.sessionId === this.session?.id) ?? null },
     remainingSeconds: 0, atDeadline: false, recoveryError: false, online: true, synchronized: false, loaded: false, busy: '', error: '', notice: '' })
   let disposed = false
   let sequence = 0
@@ -35,7 +36,7 @@ export function createFocusSession(api, { storage, now = () => performance.now()
   const storageKey = () => `focusbuddy:focus:v1:${owner}`
   const current = operation => operation.isCurrent()
   function saveRecord(required = false) {
-    try { storage.setItem(storageKey(), JSON.stringify({ userId: owner, lastSessionId, pendingStart: state.pendingStart, pendingFeedback: state.pendingFeedback })) }
+    try { storage.setItem(storageKey(), JSON.stringify({ userId: owner, lastSessionId, pendingStart: state.pendingStart, feedbackQueue: state.feedbackQueue })) }
     catch { if (required) throw problem('LOCAL_STORAGE'); state.notice = '会话已从服务器确认，但浏览器临时记录未保存；刷新后可重新读取活跃会话。' }
   }
   function restoreRecord() {
@@ -50,29 +51,38 @@ export function createFocusSession(api, { storage, now = () => performance.now()
         if (!uuid(pending.key)) throw problem('BROKEN_RECORD')
         state.pendingStart = freezeStart(normalized, pending.key)
       }
-      if (record.pendingFeedback) {
-        const pending = record.pendingFeedback
-        if (!positiveId(pending.taskId) || !positiveId(pending.sessionId) || typeof pending.reportedStarted !== 'boolean') throw problem('BROKEN_RECORD')
-        state.pendingFeedback = pending
+      const queue = record.feedbackQueue ?? (record.pendingFeedback ? [record.pendingFeedback] : [])
+      if (!Array.isArray(queue)) throw problem('BROKEN_RECORD')
+      for (const pending of queue) {
+        if (!positiveId(pending.taskId) || !positiveId(pending.sessionId) || typeof pending.reportedStarted !== 'boolean'
+            || (pending.key != null && !uuid(pending.key))) throw problem('BROKEN_RECORD')
       }
+      state.feedbackQueue = queue
       lastSessionId = record.lastSessionId ?? null
     } catch { state.recoveryError = true; throw problem('BROKEN_RECORD') }
   }
   async function identify(operation) {
-    const user = await api.getMe({ signal: operation.signal })
+    let user
+    try { user = await api.getMe({ signal: operation.signal }) }
+    catch (error) {
+      if (current(operation) && [401, 403].includes(error.response?.status)) clearContext()
+      throw error
+    }
     if (!current(operation)) return false
-    if (!isTrustedUser(user)) throw problem('FORBIDDEN')
-    if (state.user && state.user.id !== user.id) {
+    if (!isTrustedUser(user)) { clearContext(); throw problem('FORBIDDEN') }
+    if ((accountId != null && accountId !== user.id) || (state.user && state.user.id !== user.id)) {
+      state.accountChanged = true
       clearContext()
       throw problem('IDENTITY_CHANGED')
     }
+    state.accountChanged = false
     state.user = user
     if (owner !== String(user.id)) { owner = String(user.id); state.recoveryError = false; restoreRecord() }
     if (state.recoveryError) throw problem('BROKEN_RECORD')
     return true
   }
   function clearContext() {
-    Object.assign(state, { user: null, session: null, task: null, feedback: null, pendingStart: null, pendingFeedback: null,
+    Object.assign(state, { user: null, session: null, task: null, feedback: null, pendingStart: null, feedbackQueue: [], feedbackKeys: false, retrySession: null,
       loaded: false, synchronized: false, recoveryError: false, remainingSeconds: 0, atDeadline: false, notice: '' })
     owner = null; lastSessionId = null
   }
@@ -84,7 +94,7 @@ export function createFocusSession(api, { storage, now = () => performance.now()
     abortQuietRefresh()
     controller?.abort()
     controller = new AbortController()
-    state.busy = busy; state.error = ''; state.synchronized = false
+    state.busy = busy; state.error = ''; state.notice = ''; state.synchronized = false
     const startedSequence = ++sequence
     return { signal: controller.signal, isCurrent: () => !disposed && sequence === startedSequence }
   }
@@ -102,7 +112,7 @@ export function createFocusSession(api, { storage, now = () => performance.now()
         || (session.stepId != null && !positiveId(session.stepId)) || !Number.isInteger(session.remainingSeconds) || session.remainingSeconds < 0 || session.remainingSeconds > session.durationSeconds
         || !Number.isFinite(Date.parse(session.serverTime))
         || (session.status === 'RUNNING' && !Number.isFinite(Date.parse(session.dueAt)))) throw problem('INVALID_RESPONSE')
-    if (state.session?.id !== session.id) state.feedback = null
+    if (state.session?.id !== session.id) { state.feedback = null; state.feedbackKeys = false }
     if (state.task?.id !== session.taskId) state.task = null
     state.session = session
     lastSessionId = session.id
@@ -112,15 +122,38 @@ export function createFocusSession(api, { storage, now = () => performance.now()
     tick()
     saveRecord()
   }
+  function removeFeedback(sessionId) {
+    state.feedbackQueue = state.feedbackQueue.filter(entry => entry.sessionId !== sessionId)
+    saveRecord()
+  }
+  function matchesFeedback(row, entry) {
+    return positiveId(row?.id) && row.taskId === entry.taskId && row.sessionId === entry.sessionId
+      && row.reportedStarted === entry.reportedStarted
+  }
   async function readFeedback(operation, taskId, sessionId) {
-    const page = await api.listFeedback(taskId, { signal: operation.signal })
+    const pending = state.feedbackQueue.find(entry => entry.sessionId === sessionId)
+    const options = { signal: operation.signal }
+    let row
+    if (pending?.key) {
+      try { row = await api.getFeedbackRequest(taskId, pending.key, options) }
+      catch (error) {
+        if (error.response?.status !== 404) throw error
+        return
+      }
+      if (!matchesFeedback(row, pending)) throw problem('INVALID_RESPONSE')
+    } else {
+      const page = await api.listFeedback(taskId, options)
+      if (!current(operation)) return
+      if (!Array.isArray(page?.items)) throw problem('INVALID_RESPONSE')
+      if (sessionId === state.session?.id) state.feedbackKeys = page.supportsRequestKeys === true
+      row = page.items.find(item => pending ? matchesFeedback(item, pending)
+        : item.sessionId === sessionId && item.taskId === taskId && typeof item.reportedStarted === 'boolean')
+    }
     if (!current(operation)) return
-    if (!Array.isArray(page?.items)) throw problem('INVALID_RESPONSE')
-    const row = page.items.find(item => item.sessionId === sessionId && item.taskId === taskId && typeof item.reportedStarted === 'boolean')
     if (state.session?.id === sessionId) state.feedback = row || null
-    if (row && state.pendingFeedback?.sessionId === sessionId && row.reportedStarted === state.pendingFeedback.reportedStarted) {
-      state.pendingFeedback = null
-      saveRecord()
+    if (row && pending) {
+      removeFeedback(sessionId)
+      if (!pending.key) state.notice = '最近记录中有相同自述，旧请求没有请求号，无法确认是否为同一次提交。'
     }
   }
   async function readServer(operation, quiet = false) {
@@ -148,11 +181,15 @@ export function createFocusSession(api, { storage, now = () => performance.now()
         if (task?.id !== session.taskId) throw problem('INVALID_RESPONSE')
         state.task = task
       }
-      if (terminal(session) && (!quiet || !state.feedback || state.pendingFeedback)) await readFeedback(operation, session.taskId, session.id)
+      if (terminal(session) && (!quiet || !state.feedback || state.pendingFeedback)) {
+        try { await readFeedback(operation, session.taskId, session.id) }
+        catch (error) {
+          if (!current(operation)) return
+          if (!state.pendingFeedback || [401, 403].includes(error.response?.status)) throw error
+          state.notice = '上次反馈暂时无法核对，稍后可单独查询。'
+        }
+      }
     } else Object.assign(state, { session: null, task: null, feedback: null, remainingSeconds: 0, atDeadline: false })
-    if (state.pendingFeedback && state.pendingFeedback.sessionId !== state.session?.id) {
-      await readFeedback(operation, state.pendingFeedback.taskId, state.pendingFeedback.sessionId)
-    }
     if (current(operation)) { state.synchronized = true; state.loaded = true }
   }
   async function refresh({ quiet = false } = {}) {
@@ -201,7 +238,8 @@ export function createFocusSession(api, { storage, now = () => performance.now()
       accept(session)
       state.pendingStart = null; saveRecord()
       await readServer(operation)
-      if (current(operation)) state.notice = '专注已开始。'
+      if (current(operation)) state.notice = active(state.session) && state.session.id === session.id
+        ? '专注已开始。' : '已核对原启动请求，请以当前会话状态为准。'
     } catch (error) {
       if (current(operation)) {
         if (!restored && posted && [400, 403, 409].includes(error.response?.status)) { state.pendingStart = null; saveRecord() }
@@ -214,7 +252,7 @@ export function createFocusSession(api, { storage, now = () => performance.now()
     } finally { finish(operation) }
   }
   async function act(action) {
-    if (disposed || state.busy || !state.online || !state.synchronized || state.pendingStart || !active(state.session)) return
+    if (disposed || state.busy || !state.online || !state.synchronized || !active(state.session)) return
     if (!['pause', 'resume', 'end', 'cancel'].includes(action) || (action === 'pause' && (state.session.status !== 'RUNNING' || state.atDeadline))
         || (action === 'resume' && state.session.status !== 'PAUSED')) return
     const operation = begin(action)
@@ -228,29 +266,67 @@ export function createFocusSession(api, { storage, now = () => performance.now()
       await readServer(operation)
     } catch (error) { report(operation, error) } finally { finish(operation) }
   }
+  async function postFeedback(operation, entry, retry) {
+    const { taskId, sessionId, reportedStarted, key } = entry
+    let posted = false
+    try {
+      saveRecord(true)
+      posted = true
+      const row = await api.reportFeedback(taskId, { sessionId, reportedStarted }, { signal: operation.signal, requestId: key })
+      if (!current(operation)) return
+      if (!matchesFeedback(row, entry)) throw problem('INVALID_RESPONSE')
+      if (sessionId === state.session?.id) state.feedback = row
+      removeFeedback(sessionId)
+      state.notice = '已记录你的行动反馈。'
+    } catch (error) {
+      if (current(operation) && !retry && (!posted || [400, 401, 403, 404, 409].includes(error.response?.status))) {
+        removeFeedback(sessionId)
+      }
+      throw error
+    }
+  }
   async function submitFeedback(reportedStarted) {
     if (disposed || state.busy || !state.online || !state.synchronized || !terminal(state.session) || state.feedback || state.pendingFeedback || typeof reportedStarted !== 'boolean') return
     const operation = begin('feedback')
-    let posted = false
     try {
       if (!await identify(operation)) return
       const session = state.session
-      state.pendingFeedback = { taskId: session.taskId, sessionId: session.id, reportedStarted }
-      saveRecord(true)
-      posted = true
-      const row = await api.reportFeedback(session.taskId, { sessionId: session.id, reportedStarted }, { signal: operation.signal })
-      if (!current(operation)) return
-      if (!positiveId(row?.id) || row.taskId !== session.taskId || row.sessionId !== session.id || row.reportedStarted !== reportedStarted) throw problem('INVALID_RESPONSE')
-      state.feedback = row; state.pendingFeedback = null; saveRecord()
-      state.synchronized = true
-      state.notice = '已记录你的行动反馈。'
-    } catch (error) {
-      if (current(operation)) {
-        if (!posted || error.response?.status) { state.pendingFeedback = null; saveRecord() }
-        report(operation, error)
-        if (error.response?.status === 409) state.error = '任务可能已完成或取消，暂时无法提交反馈。请重新读取任务状态。'
+      const entry = { taskId: session.taskId, sessionId: session.id, reportedStarted }
+      if (state.feedbackKeys) {
+        entry.key = createRequestKey()
+        if (!uuid(entry.key)) throw problem('LOCAL_STORAGE')
       }
+      state.feedbackQueue.push(entry)
+      await postFeedback(operation, entry, false)
+      if (current(operation)) state.synchronized = true
+    } catch (error) {
+      report(operation, error)
+      if (current(operation) && error.response?.status === 409) state.error = '任务或反馈请求已变化，请重新读取任务状态。'
     } finally { finish(operation) }
+  }
+  async function checkFeedback(sessionId, retry = false) {
+    const entry = state.feedbackQueue.find(item => item.sessionId === sessionId)
+    if (!entry || disposed || state.busy || !state.online || (retry && !entry.key)) return
+    const synced = state.synchronized
+    const operation = begin('checking')
+    try {
+      if (!await identify(operation)) return
+      await readFeedback(operation, entry.taskId, sessionId)
+      if (!current(operation)) return
+      if (!state.feedbackQueue.includes(entry)) { state.notice ||= '已查到对应反馈。'; return }
+      state.notice = '尚未查到对应反馈，原请求结果仍不确定。'
+      if (!entry.key) return
+      const page = await api.listFeedback(entry.taskId, { signal: operation.signal })
+      if (!current(operation) || !await identify(operation)) return
+      state.retrySession = page.supportsRequestKeys === true ? sessionId : null
+      if (retry && state.retrySession === sessionId) await postFeedback(operation, entry, true)
+    } catch (error) {
+      if (current(operation)) state.retrySession = null
+      report(operation, error)
+    } finally {
+      if (current(operation) && state.user) state.synchronized = synced
+      finish(operation)
+    }
   }
   function prepareNext() {
     if (disposed || state.recoveryError || state.busy || active(state.session) || state.pendingStart) return
@@ -263,5 +339,5 @@ export function createFocusSession(api, { storage, now = () => performance.now()
     if (!online) { abortQuietRefresh(); controller?.abort(); sequence++; state.busy = '' }
   }
   function dispose() { disposed = true; sequence++; abortQuietRefresh(); controller?.abort() }
-  return { state, refresh, start, act, submitFeedback, tick, prepareNext, setOnline, dispose }
+  return { state, refresh, start, act, submitFeedback, checkFeedback, tick, prepareNext, setOnline, dispose }
 }

@@ -1,15 +1,23 @@
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { DRAFT_SHELF, useDraftShelf } from '../composables/draftShelf.js'
+import { useAlerts } from '../composables/alerts.js'
+import { LOCAL_OPTIONS, localOptions } from '../composables/localOptions.js'
 import WorkspaceIcon from '../components/focusbuddy/WorkspaceIcon.vue'
 import ScheduleReminder from '../components/focusbuddy/ScheduleReminder.vue'
-import api from '../api/focusbuddy.js'
+import { FOCUS_SESSION, createLiveFocus } from '../composables/useFocusSession.js'
+import { formatFocusTime, isActiveSession } from '../constants/focusbuddy.js'
 import { SCHEDULE_REMINDERS, useScheduleReminders } from '../composables/useScheduleReminders.js'
-import '../styles/focusbuddy.css'
-import '../styles/focusbuddy-pages.css'
+
 const route = useRoute()
 const router = useRouter()
-const reminders = useScheduleReminders()
+const account = route.meta.accountId
+const shelf = useDraftShelf(account)
+provide(DRAFT_SHELF, shelf)
+const options = localOptions(account)
+provide(LOCAL_OPTIONS, options)
+const reminders = useScheduleReminders(options.state)
 provide(SCHEDULE_REMINDERS, reminders)
 const base = '/focusbuddy'
 const navigation = [
@@ -23,8 +31,21 @@ const navigation = [
 const menuOpen = ref(false)
 const menuButton = ref(null)
 const sidebar = ref(null)
-const displayName = ref('')
-const profileRequest = new AbortController()
+const focus = createLiveFocus(account)
+provide(FOCUS_SESSION, focus)
+const alertNotice = useAlerts(account, options.state, focus, reminders, router)
+const timer = focus.state
+const displayName = computed(() => timer.user?.id === account ? timer.user.displayName?.trim() : '')
+const running = computed(() => timer.session?.status === 'RUNNING')
+const active = computed(() => timer.user?.id === account && isActiveSession(timer.session))
+watch(() => timer.accountChanged, changed => {
+  if (changed && route.meta.accountId === account) router.replace({ path: base, force: true })
+})
+watch([() => route.fullPath, active, running, () => timer.remainingSeconds], () => {
+  if (route.meta.requiresAuth) document.title = active.value
+    ? (running.value ? '专注中 ' : '已暂停 ') + formatFocusTime(timer.remainingSeconds)
+    : route.meta.title
+}, { immediate: true })
 async function closeMenu(restoreFocus = false) {
   menuOpen.value = false
   if (restoreFocus) { await nextTick(); menuButton.value?.focus() }
@@ -33,7 +54,7 @@ async function toggleMenu() {
   if (menuOpen.value) return closeMenu(true)
   menuOpen.value = true
   await nextTick()
-  sidebar.value?.querySelector('button')?.focus()
+  sidebar.value?.querySelector('button, a[href]')?.focus()
 }
 async function focusWorkspace() {
   await nextTick()
@@ -43,11 +64,13 @@ async function focusWorkspace() {
   } else window.scrollTo(0, 0)
 }
 watch(() => route.path, focusWorkspace, { flush: 'post' })
-async function navigate(item) {
+async function onNavClick(path, event) {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
   await closeMenu()
-  const previous = route.path
-  await router.push(item.path)
-  if (route.path === previous) await focusWorkspace()
+  if (route.path === path) await focusWorkspace()
+}
+function isActiveNav(path) {
+  return path === base + '/tasks' ? route.path.startsWith(path) : route.path === path
 }
 function onKeydown(event) {
   if (!menuOpen.value) return
@@ -63,12 +86,8 @@ function onResize() { if (window.innerWidth > 760) menuOpen.value = false }
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', onResize)
-  api.getMe({ signal: profileRequest.signal, suppressSessionRedirect: true }).then(user => {
-    if (!profileRequest.signal.aborted && typeof user?.displayName === 'string') displayName.value = user.displayName.trim()
-  }).catch(() => {})
 })
 onBeforeUnmount(() => {
-  profileRequest.abort()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', onResize)
 })
@@ -82,11 +101,11 @@ onBeforeUnmount(() => {
       <div class="fb-brand"><span class="fb-brand-mark"><WorkspaceIcon name="check" /></span><span>FocusBuddy<span class="fb-brand-caption">让开始，简单一点</span></span><button class="fb-icon-button fb-mobile-only" aria-label="关闭导航" @click="closeMenu(true)"><WorkspaceIcon name="close" /></button></div>
       <div class="fb-space-label">个人工作空间</div>
       <nav aria-label="主导航">
-        <button v-for="item in navigation" :key="item.label" class="fb-nav-item" :class="{ 'is-active': item.path === base + '/tasks' ? route.path.startsWith(item.path) : route.path === item.path }" :aria-current="(item.path === base + '/tasks' ? route.path.startsWith(item.path) : route.path === item.path) ? 'page' : undefined" @click="navigate(item)"><WorkspaceIcon :name="item.icon" /><span>{{ item.label }}</span></button>
+        <RouterLink v-for="item in navigation" :key="item.label" class="fb-nav-item" :class="{ 'is-active': isActiveNav(item.path) }" :aria-current="isActiveNav(item.path) ? 'page' : undefined" :to="item.path" @click="onNavClick(item.path, $event)"><WorkspaceIcon :name="item.icon" /><span>{{ item.label }}</span></RouterLink>
       </nav>
       <div class="fb-sidebar-bottom">
-        <button class="fb-nav-item" :class="{ 'is-active': route.path === base + '/settings' }" :aria-current="route.path === base + '/settings' ? 'page' : undefined" @click="navigate({ path: base + '/settings' })"><WorkspaceIcon name="settings" /><span>偏好设置</span></button>
-        <button class="fb-nav-item" :class="{ 'is-active': route.path === base + '/account' }" :aria-current="route.path === base + '/account' ? 'page' : undefined" @click="navigate({ path: base + '/account' })"><WorkspaceIcon name="user" /><span>我的账户</span></button>
+        <RouterLink class="fb-nav-item" :class="{ 'is-active': route.path === base + '/settings' }" :aria-current="route.path === base + '/settings' ? 'page' : undefined" :to="base + '/settings'" @click="onNavClick(base + '/settings', $event)"><WorkspaceIcon name="settings" /><span>偏好设置</span></RouterLink>
+        <RouterLink class="fb-nav-item" :class="{ 'is-active': route.path === base + '/account' }" :aria-current="route.path === base + '/account' ? 'page' : undefined" :to="base + '/account'" @click="onNavClick(base + '/account', $event)"><WorkspaceIcon name="user" /><span>我的账户</span></RouterLink>
       </div>
     </aside>
 
@@ -94,6 +113,14 @@ onBeforeUnmount(() => {
       <header class="fb-topbar">
         <div class="fb-breadcrumb"><button ref="menuButton" class="fb-icon-button fb-mobile-only" aria-label="打开导航" aria-controls="preview-sidebar" :aria-expanded="menuOpen" @click="toggleMenu"><WorkspaceIcon name="menu" /></button><span class="fb-desktop-only">个人空间</span><span class="fb-desktop-only fb-breadcrumb-divider">/</span><span>{{ route.meta.previewLabel }}</span></div>
         <div class="fb-topbar-actions">
+          <div v-if="active && route.path !== base + '/focus'" class="mini-focus" :class="running ? 'is-running' : 'is-paused'">
+            <RouterLink class="mini-focus-link" to="/focusbuddy/focus" aria-label="返回专注">
+              <span class="fb-status-dot" :class="running ? 'is-live' : 'is-paused'" aria-hidden="true" />
+              <span>{{ formatFocusTime(timer.remainingSeconds) }} · 返回专注</span>
+            </RouterLink>
+            <button class="fb-button fb-button-secondary" :disabled="!!timer.busy || !timer.online || !timer.synchronized || timer.atDeadline"
+              @click="focus.act(running ? 'pause' : 'resume')">{{ running ? '暂停' : '恢复' }}</button>
+          </div>
           <RouterLink v-if="displayName" class="fb-user-chip" to="/focusbuddy/account">
             <span class="fb-avatar" aria-hidden="true">{{ Array.from(displayName)[0].toUpperCase() }}</span>
             <span class="fb-user-name">{{ displayName }}</span>
@@ -101,9 +128,28 @@ onBeforeUnmount(() => {
         </div>
       </header>
       <main id="workspace" class="fb-workspace" :class="{ 'fb-workspace-assistant': route.name === 'focusbuddy-assistant' }" tabindex="-1">
+        <div v-if="alertNotice" role="status" class="fp-inline-feedback">{{ alertNotice }}
+          <RouterLink class="fb-link" to="/focusbuddy/focus">查看专注</RouterLink><button class="fb-button fb-button-secondary" @click="alertNotice = ''">知道了</button>
+        </div>
         <ScheduleReminder :reminders="reminders" />
         <RouterView :key="route.path" />
       </main>
     </div>
   </div>
 </template>
+
+<style scoped>
+.mini-focus {
+  display: flex; align-items: center; gap: 8px; white-space: nowrap; font-variant-numeric: tabular-nums;
+  padding: 2px 3px 2px 10px; border: 1px solid var(--fb-border); border-radius: 999px; background: var(--fb-bg);
+}
+.mini-focus.is-running { border-color: var(--fb-success-border); background: var(--fb-success-bg); }
+.mini-focus.is-paused { border-color: var(--fb-warning-border); background: var(--fb-warning-bg); }
+.mini-focus-link {
+  display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600;
+  color: var(--fb-text); padding: 4px 4px 4px 0; border-radius: 999px;
+}
+.mini-focus-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.mini-focus .fb-button { min-height: 28px; padding: 0 10px; border-radius: 999px; font-size: 12px; }
+@media (max-width: 580px) { .mini-focus + .fb-user-chip { display: none; } }
+</style>

@@ -21,6 +21,7 @@ services:
       - ./server/src/main/resources/db/focusbuddy/V006__persistent_task_order.sql:/docker-entrypoint-initdb.d/60-V006.sql:ro
       - ./server/src/main/resources/db/focusbuddy/V007__daily_schedule.sql:/docker-entrypoint-initdb.d/70-V007.sql:ro
       - ./server/src/main/resources/db/focusbuddy/V008__schedule_reminders.sql:/docker-entrypoint-initdb.d/80-V008.sql:ro
+      - ./server/src/main/resources/db/focusbuddy/V018__feedback_request_id.sql:/docker-entrypoint-initdb.d/90-V018.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d sharkat"]
       interval: 5s

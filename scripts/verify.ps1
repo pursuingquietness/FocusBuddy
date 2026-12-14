@@ -255,6 +255,7 @@ try {
         $exitCode = 1
         $nodeReport = Join-Path $resultDirectory 'node-tests.xml'
         Invoke-Checked $NodeCommand @('--test', '--test-reporter=junit', "--test-reporter-destination=$nodeReport",
+            'test/contracts.test.js',
             'test/taskWorkspace.test.js', 'test/focusbuddyApi.test.js', 'test/routes.test.js', 'test/focusSession.test.js', 'test/historyModule.test.js', 'test/historyComponents.test.js', 'test/preferences.test.js', 'test/demoRuntime.test.js', 'test/scheduleTime.test.js', 'test/scheduleReminders.test.js', 'test/scheduleJobs.test.js', 'test/chatStream.test.js', 'test/datePicker.test.js') 'Frontend Node tests'
         if (-not (Test-Path -LiteralPath $nodeReport)) { throw 'Missing current Node test report.' }
         [xml]$nodeXml = Get-Content -LiteralPath $nodeReport -Raw

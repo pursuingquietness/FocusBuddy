@@ -4,10 +4,12 @@
 
 ## 数据库和配置
 
-首次运行按[README](../../README.md#本地运行)复制 `.env.example`、设置数据库密码，再从根目录执行 `docker compose up -d db`。宿主机使用 `jdbc:postgresql://127.0.0.1:15432/sharkat`，容器中的 backend 使用 `db:5432`；应用本机默认 URL 的端口是 15432。`.env` 仅供 Compose 变量替换，宿主机 Maven 进程须另行设置环境变量或外置配置。首次空卷执行 V001–V008；已有卷不会重新初始化。不要对已有业务数据卷执行 `down -v`。
+首次运行按[README](../../README.md#本地运行)复制 `.env.example`、设置数据库密码，再从根目录执行 `docker compose up -d db`。宿主机使用 `jdbc:postgresql://127.0.0.1:15432/sharkat`，容器中的 backend 使用 `db:5432`；应用本机默认 URL 的端口是 15432。`.env` 仅供 Compose 变量替换，宿主机 Maven 进程须另行设置环境变量或外置配置。首次空卷执行 V001–V008 和 V018；已有卷不会重新初始化。不要对已有业务数据卷执行 `down -v`。
 
 
-若使用自己安装的 PostgreSQL，则创建单独的空开发库和开发账号，按编号执行 [V001–V008](../../server/src/main/resources/db/focusbuddy) SQL，每个文件使用 `psql -X -v ON_ERROR_STOP=1 -f <文件>`。已有库先核对版本及备份。应用启动不自动执行这些迁移，不要再向已由 Compose 初始化的库重复执行。
+若使用自己安装的 PostgreSQL，则创建单独的空开发库和开发账号，按编号执行 [V001–V008 和 V018](../../server/src/main/resources/db/focusbuddy) SQL，每个文件使用 `psql -X -v ON_ERROR_STOP=1 -f <文件>`。已有库先核对版本及备份。应用启动不自动执行这些迁移，不要再向已由 Compose 初始化的库重复执行。
+
+反馈请求号依赖 [V018](../../server/src/main/resources/db/focusbuddy/V018__feedback_request_id.sql)，可直接应用于已完成 V008 的库，不要求启用 AI 作业。已有库先确认目标、备份和授权，再单独执行未应用的 V018。先迁移，再更新所有后端实例，最后启用新版页面。混用新旧后端可能使旧实例忽略请求号。回退页面时保留反馈事件和请求号。
 
 从 [本地配置模板](../../server/config/application-local.yml.example) 复制为 `server/config/application-local.yml`，按本机开发环境填写，或设置 `PGVECTOR_URL`、`PGVECTOR_USERNAME`、`PGVECTOR_PASSWORD`。真实 Qwen 使用后端环境变量 `DASHSCOPE_API_KEY`。本机配置和实际密钥应留在 Git 之外。
 
@@ -51,7 +53,7 @@ npm run dev
 `backend` 使用明确的离线白名单，不访问真实模型。`LocalCorsTest` 和 `LocalIdentitySecurityTest` 是 [ReleaseSecurityTest.java](../../server/src/test/java/com/sharkat/aiagent/focusbuddy/auth/ReleaseSecurityTest.java) 中的顶层测试类，同文件并不表示测试不存在；验证脚本逐类检查本轮报告。
 
 
-在根目录使用 PowerShell 7。
+在根目录使用 PowerShell 7。`frontend` 包含[跨层契约检查](../../client/test/contracts.test.js)，安装前端依赖后可单跑 `node --test client/test/contracts.test.js`。它将客户端模拟请求与 Spring 源码映射比对，并检查部分导入、请求字段、HTML 绑定、配色和迁移约束。需要完整源码树，无需启动后端。静态检查无法验证运行时鉴权、事务和实际数据库结构。
 
 ```powershell
 ./scripts/verify.ps1 backend
@@ -74,7 +76,7 @@ $env:DOCKER_HOST = docker context inspect desktop-linux --format '{{.Endpoints.d
 
 ### 隔离微任务生成作业
 
-作业专项在独立 PostgreSQL 16 上应用 V001–V015，现有 Compose 初始化仍到 V008。应用启动不执行迁移。手动验证时仅在确认归属的隔离测试库用 `psql -X -v ON_ERROR_STOP=1 -f` 按顺序执行 SQL。
+作业专项在独立 PostgreSQL 16 上应用 V001–V015，本地 Compose 另含 V018，不含 V009–V017。应用启动不执行迁移。手动验证时仅在确认归属的隔离测试库用 `psql -X -v ON_ERROR_STOP=1 -f` 按顺序执行 SQL。
 
 后端开关 `focusbuddy.ai.task-suggestion-jobs.enabled` 默认关闭。隔离启动使用 `local`、`server.address=127.0.0.1`、`server.forward-headers-strategy=none`。设置 `spring.ai.dashscope.chat.base-url=http://127.0.0.1:<port>` 指向本地 HTTP 替身，并将 `spring.ai.dashscope.chat.api-key` 和 `spring.ai.dashscope.api-key` 均设为测试占位符 `focusbuddy-r2a-local-fixture`。HTTP 接口使用正常登录和 CSRF。Vite dev 通过原有 `/api` 代理访问，在启用后端后设置 `VITE_FOCUSBUDDY_TASK_SUGGESTION_JOBS_ENABLED=true`。使用正式环境和固定开发身份时均不注册新路由。
 
@@ -133,7 +135,7 @@ V016 将候选槽与作业成功结果同事务提交，且按现有 `PendingAct
 
 ### 隔离 Agent 聊天作业
 
-默认关闭 `focusbuddy.ai.agent-jobs.enabled` 和 `VITE_FOCUSBUDDY_AGENT_JOBS_ENABLED`。隔离验证沿用上面的 `local` 配置、回环假 Qwen、JDBC 会话和 CSRF，先为隔离库应用 V001–V017，再分别启用两个开关。测试套件使用动态端口的专用数据库和 Redis。现有 Compose 初始化范围保持 V008，`paid_ai_upgrade_ready=false`。
+默认关闭 `focusbuddy.ai.agent-jobs.enabled` 和 `VITE_FOCUSBUDDY_AGENT_JOBS_ENABLED`。隔离验证沿用上面的 `local` 配置、回环假 Qwen、JDBC 会话和 CSRF，先为隔离库应用 V001–V017，再分别启用两个开关。测试套件使用动态端口的专用数据库和 Redis。本地 Compose 初始化 V001–V008 和 V018，`paid_ai_upgrade_ready=false`。
 
 启用后，同步与 SSE 的 POST 共用 `Idempotency-Key` UUID。连接中断后可通过 `GET /api/focusbuddy/chat/jobs/{requestId}` 查询。相同请求键的跨通道复用沿用已保存结果，同键改参数返回 409。一个成功受理的作业占一次用户额度，每次模型发送分别占一次全局额度。
 
@@ -142,7 +144,7 @@ V016 将候选槽与作业成功结果同事务提交，且按现有 `PendingAct
 ### Redis 联合验收与恢复
 
 1. 从待验收提交创建独立干净检出。前端使用 `npm ci --prefer-offline --no-audit --no-fund`。给 Maven 指定独立可写缓存的绝对路径，依次运行前端、离线后端、旧 PostgreSQL 与认证日程、上文 10 类真实中间件白名单。旧 PostgreSQL 测试可在无宿主端口的容器中运行，让 Maven 容器共享其网络命名空间，沿用旧测试的回环连接。每类用例数须大于零，失败、错误和跳过均须为零。
-2. 本地与展示 Compose 的空卷初始化到 V008。隔离验收分别对空库顺序执行 V001–V017，对 V008 测试库备份后只追加 V009–V017，逐文件检查 `psql -X -v ON_ERROR_STOP=1 -f` 的退出码。升级后核对旧记录、约束、索引及应用角色访问权。展示版的初始化授权仅覆盖当时已有对象，手工迁移后需核对新增表和序列的授权。应用启动时无需重复应用迁移。
+2. 本地 Compose 的空卷初始化 V001–V008 和 V018。展示环境需单独核对 V018 迁移。隔离验收分别对空库顺序执行 V001–V017，对 V008 测试库备份后只追加 V009–V017，逐文件检查 `psql -X -v ON_ERROR_STOP=1 -f` 的退出码。升级后核对旧记录、约束、索引及应用角色访问权。展示版的初始化授权仅覆盖当时已有对象，手工迁移后需核对新增表和序列的授权。应用启动时无需重复应用迁移。
 3. 归档本轮 Surefire XML 后再用 Wrapper 执行 `-DskipTests clean package`。动态定位可执行 JAR，运行 `java scripts/CheckReleaseJar.java <JAR>`，记录它与 `client/dist` 的 SHA-256 摘要。用独立回环端口启动 JAR 和静态产物，同源代理 `/api` 并关闭 SSE 缓冲。核对 `/api/health`、Redis 探针和 PostgreSQL Session。隔离作业仅使用回环假 Qwen，默认与生产配置的升级链路保持关闭。
 4. Redis 故障时查看 Compose 健康和应用 `redis_status`，核对密码、网络及命令超时。系统拒绝新付费作业和模型发送，手工路径和已持久作业查询可继续。动态发布的宿主端口在容器重新启动后可能改变，复测前用 `docker compose port redis 6379` 核对实际映射。恢复后用原键核对 PostgreSQL 状态与工具结果。Redis 重启会重置限流窗口，供应商结果未知的作业保留原记录。日志只留状态、计数和耗时。必要时关闭隔离作业开关并重启对应实例，保留数据库记录，按已验证备份处理数据库回退。验收结束只按归属清理本轮资源。
 

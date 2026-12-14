@@ -35,6 +35,7 @@ public class FocusBuddyChatExceptionHandler {
         return switch (failure.getStatusCode().value()) {
             case 403 -> error(HttpStatus.FORBIDDEN, "FORBIDDEN", "当前身份或请求来源不可用。");
             case 404 -> error(HttpStatus.NOT_FOUND, "NOT_FOUND", "未找到对话作业。");
+            case 409 -> error(HttpStatus.CONFLICT, "HELP_CONTEXT_STALE", "任务、步骤或专注已变化，请重新选择。");
             default -> error(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "暂时无法处理对话。");
         };
     }

@@ -28,6 +28,8 @@ import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
 import java.util.UUID;
 import java.time.Duration;
+import java.time.OffsetDateTime;
+import com.sharkat.aiagent.focusbuddy.dto.StatisticsRange;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -112,6 +114,65 @@ class TaskApiPostgresTest {
 
     private long count(String table, long userId) {
         return jdbc.queryForObject("SELECT count(*) FROM " + schema + "." + table + " WHERE user_id=?", Long.class, userId);
+    }
+
+    private MockHttpServletRequestBuilder feedback(String url, UUID key, boolean started) {
+        var request = local(post(url)).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"reportedStarted\":" + started + "}");
+        return key == null ? request : request.header("Idempotency-Key", key.toString());
+    }
+
+    @Test
+    void feedbackKeysAreOwnerScopedAndReplayBeyondTheLatestPageAndTaskClosure() {
+        UUID key = UUID.randomUUID();
+        long[] task = new long[1];
+        runner(userA).run(context -> {
+            var client = mvc(context);
+            task[0] = body(client.perform(create(UUID.randomUUID(), INPUT)).andReturn()).path("id").asLong();
+            String base = "/api/focusbuddy/tasks/" + task[0];
+            String url = base + "/feedback";
+            String lookup = url + "/requests/" + key;
+            client.perform(local(get(lookup))).andExpect(status().isNotFound());
+            client.perform(feedback(url, null, false).header("Idempotency-Key", "bad")).andExpect(status().isBadRequest());
+            var barrier = new java.util.concurrent.CyclicBarrier(2);
+            java.util.concurrent.Callable<JsonNode> send = () -> {
+                barrier.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                return body(client.perform(feedback(url, key, false)).andExpect(status().isOk()).andReturn());
+            };
+            var first = suggestionWorkers.submit(send);
+            var second = suggestionWorkers.submit(send);
+            var original = first.get(20, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(second.get(20, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(original);
+            client.perform(feedback(url, key, true)).andExpect(status().isConflict());
+            client.perform(feedback(url, key, false).content("{\"reportedStarted\":false,\"sessionId\":12}"))
+                    .andExpect(status().isConflict());
+            var other = body(client.perform(create(UUID.randomUUID(), INPUT)).andReturn()).path("id").asLong();
+            var otherUrl = "/api/focusbuddy/tasks/" + other + "/feedback";
+            client.perform(feedback(otherUrl, key, false)).andExpect(status().isConflict());
+            client.perform(local(get(otherUrl + "/requests/" + key))).andExpect(status().isNotFound());
+            for (int i = 0; i < 20; i++) {
+                client.perform(feedback(url, i < 2 ? null : UUID.randomUUID(), true)).andExpect(status().isOk());
+            }
+            var page = body(client.perform(local(get(url)).param("limit", "20"))
+                    .andExpect(header().string("FocusBuddy-Feedback-Keys", "v1")).andReturn());
+            assertThat(page.path("items").size()).isEqualTo(20);
+            var now = OffsetDateTime.now().withNano(0);
+            var counts = context.getBean(TaskEventRepository.class).countSelfReports(userA,
+                    new StatisticsRange(now.minusDays(1), now.plusDays(1)));
+            assertThat(counts.notStartedCount()).isOne();
+            assertThat(counts.startedCount()).isEqualTo(20);
+            client.perform(local(post(base + "/cancel"))).andExpect(status().isOk());
+            assertThat(body(client.perform(local(get(lookup))).andExpect(status().isOk()).andReturn())).isEqualTo(original);
+            assertThat(body(client.perform(feedback(url, key, false)).andExpect(status().isOk()).andReturn())).isEqualTo(original);
+            client.perform(feedback(url, UUID.randomUUID(), false)).andExpect(status().isConflict());
+        });
+        runner(userB).run(context -> {
+            var client = mvc(context);
+            client.perform(local(get("/api/focusbuddy/tasks/" + task[0] + "/feedback/requests/" + key)))
+                    .andExpect(status().isNotFound());
+            long own = body(client.perform(create(UUID.randomUUID(), INPUT)).andReturn()).path("id").asLong();
+            client.perform(feedback("/api/focusbuddy/tasks/" + own + "/feedback", key, true)).andExpect(status().isOk());
+        });
     }
 
     @Test

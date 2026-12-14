@@ -51,13 +51,15 @@ async function openFocus() {
 </template>
 
 <style scoped>
-.schedule-reminder { position: sticky; top: 12px; z-index: 4; margin-bottom: 18px; padding: 14px 16px; border: 1px solid var(--fb-border); border-radius: var(--fb-radius-control); background: var(--fb-sidebar-bg); }
+.schedule-reminder {
+  position: sticky; top: calc(var(--fb-header-height) + 12px); z-index: 15;
+  margin-bottom: 20px; padding: 16px; border: 1px solid var(--fb-border); border-left: 3px solid var(--fb-warning-dot);
+  border-radius: var(--fb-radius-card); background: var(--fb-bg); box-shadow: var(--fb-shadow-soft);
+}
 .schedule-reminder-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; overflow-wrap: anywhere; }
 .schedule-reminder-heading p { margin: 0 0 4px; }
-.schedule-reminder-title { font-weight: 650; }
-.schedule-reminder-step { font-size: .9rem; }
-.schedule-reminder-actions { margin-top: 8px; }
-.schedule-reminder-actions label { display: flex; align-items: center; gap: 6px; font-size: .85rem; }
-.schedule-reminder-actions select { padding: 6px 8px; border: 1px solid var(--fb-border); border-radius: 6px; color: inherit; background: white; }
-.schedule-reminder button, .schedule-reminder select { min-height: 44px; }
+.schedule-reminder-title { font-weight: 600; font-size: 15px; }
+.schedule-reminder-step { font-size: 13px; color: var(--fb-text-muted); }
+.schedule-reminder-actions { margin-top: 12px; }
+.schedule-reminder-actions label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 </style>

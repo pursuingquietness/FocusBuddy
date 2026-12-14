@@ -131,7 +131,7 @@ function completed() {
         <p>校验码 <strong>{{ ticket.confirmationCode }}</strong></p>
         <p class="fb-auth-muted">仅确认你在这台设备上主动发起的请求。小程序上的校验码须与这里一致。</p>
       </template>
-      <p v-if="error" role="alert">{{ error }}</p>
+      <p v-if="error" class="fb-auth-error" role="alert">{{ error }}</p>
       <form v-if="retryStates.includes(state)" class="fb-auth-form" @submit.prevent="generate">
         <label v-if="binding">当前密码
           <input v-model="password" type="password" required maxlength="72" autocomplete="current-password" />
@@ -142,5 +142,3 @@ function completed() {
     </dialog>
   </Teleport>
 </template>
-
-<style src="../../styles/focusbuddy-auth.css"></style>

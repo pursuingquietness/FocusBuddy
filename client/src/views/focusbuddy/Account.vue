@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { DRAFT_SHELF } from '../../composables/draftShelf.js'
+import { computed, inject, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import api from '../../api/focusbuddy.js'
 import { authApi, authMessage } from '../../api/auth.js'
@@ -9,6 +10,7 @@ import { wechatEnabled } from '../../constants/focusbuddy.js'
 import { clearAssistantSessions } from '../../composables/taskWorkspace.js'
 
 const router = useRouter()
+const shelf = inject(DRAFT_SHELF)
 const account = ref(null)
 const username = ref('')
 const currentPassword = ref('')
@@ -52,8 +54,9 @@ function savePassword() {
 function logout() {
   return run(async () => {
     await authApi.logout()
+    const cleared = !shelf.state.enabled || await shelf.configure(false)
     try { clearAssistantSessions(window.sessionStorage) } catch {}
-    await router.replace({ name: 'focusbuddy-login' })
+    await router.replace({ name: 'focusbuddy-login', state: { draftCleanupFailed: !cleared } })
   })
 }
 
@@ -70,7 +73,7 @@ async function onBound() {
       <div><h1>我的账户</h1><p>管理你的个人信息、登录方式与账户安全。</p></div>
     </header>
     <div v-if="error" class="fp-inline-feedback" role="alert">{{ error }}</div>
-    <div v-else-if="notice" class="fp-inline-feedback" role="status">{{ notice }}</div>
+    <div v-else-if="notice" class="fp-inline-feedback is-success" role="status">{{ notice }}</div>
     <template v-if="account">
       <section class="fp-panel fp-account-profile" aria-labelledby="account-profile-title">
         <div class="fp-account-person">
@@ -81,8 +84,8 @@ async function onBound() {
           </div>
         </div>
         <div class="fp-account-status">
-          <span class="fb-badge">用户名密码 {{ account.passwordEnabled ? '已设置' : '未设置' }}</span>
-          <span v-if="wechatEnabled" class="fb-badge">微信 {{ account.wechatBound ? '已绑定' : '未绑定' }}</span>
+          <span class="fb-badge" :class="account.passwordEnabled ? 'fb-badge-success' : ''">用户名密码 {{ account.passwordEnabled ? '已设置' : '未设置' }}</span>
+          <span v-if="wechatEnabled" class="fb-badge" :class="account.wechatBound ? 'fb-badge-success' : ''">微信 {{ account.wechatBound ? '已绑定' : '未绑定' }}</span>
         </div>
       </section>
       <div v-if="authenticated" class="fp-account-grid">
@@ -95,7 +98,7 @@ async function onBound() {
                 <input v-model="currentPassword" type="password" required autocomplete="current-password" maxlength="72" />
               </label>
               <label v-else>用户名
-                <input v-model="username" required pattern="[A-Za-z0-9_]{3,32}" maxlength="32" autocomplete="username" />
+                <input v-model="username" required spellcheck="false" autocapitalize="off" pattern="[A-Za-z0-9_]{3,32}" maxlength="32" autocomplete="username" />
               </label>
               <label>{{ account.passwordEnabled ? '新密码' : '密码' }}
                 <input v-model="password" type="password" required minlength="8" maxlength="72" autocomplete="new-password" />
@@ -114,7 +117,7 @@ async function onBound() {
           </section>
           <section class="fp-panel" aria-labelledby="account-logout-title">
             <h2 id="account-logout-title">退出登录</h2>
-            <p class="fp-account-copy">退出当前设备上的账户。</p>
+            <p class="fp-account-copy">退出当前设备上的账户。退出成功后将关闭并清除此账号的本机草稿，待核对的提交请求仍保留。</p>
             <button class="fb-button fb-button-secondary" type="button" :disabled="busy" @click="logout">
               <WorkspaceIcon name="logout" />退出登录
             </button>

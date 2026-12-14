@@ -385,6 +385,12 @@ class BusinessDataPostgresTest {
         long taskId = saved.task().id();
         var own = service.createSession(new CreateSessionCommand(taskId, saved.steps().getFirst().id(), 60));
         var reported = service.reportFeedback(taskId, new FeedbackRequest(own.id(), true));
+        var key = UUID.randomUUID();
+        var keyed = service.reportFeedback(taskId, new FeedbackRequest(own.id(), true), key);
+        assertThat(keyed.id()).isNotEqualTo(reported.id());
+        assertThat(service.reportFeedback(taskId, new FeedbackRequest(own.id(), true), key).id()).isEqualTo(keyed.id());
+        assertReason(() -> service.reportFeedback(taskId, new FeedbackRequest(null, true), key),
+                BusinessDataException.Reason.CONFLICT);
         assertThat(reported.sessionId()).isEqualTo(own.id());
         assertThat(reported.payload().path("session_id").asLong()).isEqualTo(own.id());
 

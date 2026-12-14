@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.sharkat.aiagent.focusbuddy.dto.SessionResponse;
+import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatRequest.HelpContext;
 import com.sharkat.aiagent.focusbuddy.model.SessionStatus;
 import com.sharkat.aiagent.focusbuddy.model.StepStatus;
 import com.sharkat.aiagent.focusbuddy.model.TaskStatus;
@@ -21,6 +22,8 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
 import java.time.Clock;
+import java.util.List;
+import java.util.Objects;
 
 /** Read-only projection; the shared services obtain and validate CurrentUserProvider on every read. */
 public final class TaskStatusTool implements FocusBuddyTool {
@@ -77,6 +80,59 @@ public final class TaskStatusTool implements FocusBuddyTool {
                     ? taskId.longValue() : null;
         } catch (IOException failure) {
             return null;
+        }
+    }
+
+    // Only an explicit UI selection permits sending step text. Model-supplied IDs retain the summary view.
+    public HelpStatus forHelp(HelpContext target) {
+        try {
+            var rows = tasks.executionSteps(target.taskId());
+            if (rows.isEmpty()) throw stale();
+            var session = sessions.active().filter(s -> s.taskId() == target.taskId()).orElse(null);
+            if (target.sessionId() != null && (session == null || target.sessionId() != session.id()
+                    || !Objects.equals(session.stepId(), target.stepId()))) throw stale();
+            var steps = rows.stream().map(row -> new HelpStep(row.stepId(), row.description(),
+                    row.stepStatus(), Objects.toString(row.stepDeadline(), null), row.stepEstimate())).toList();
+            Long selected = target.stepId() != null ? target.stepId() : session == null ? null : session.stepId();
+            if (steps.stream().noneMatch(step -> "TODO".equals(step.status())
+                    && (selected == null || selected.equals(step.id())))) throw stale();
+            var now = clock.instant();
+            var timer = session == null ? null : SessionResponse.from(session, now);
+            if (timer != null && timer.remainingSeconds() <= 0) throw stale();
+            var task = rows.getFirst();
+            return new HelpStatus(task.title(), task.taskStatus(), Objects.toString(task.taskDeadline(), null),
+                    task.taskEstimate(), steps, selected, timer == null ? null : timer.stepId(),
+                    timer == null ? null : timer.status(), timer == null ? null : timer.remainingSeconds(),
+                    now.toString(), timer == null || timer.dueAt() == null ? null : timer.dueAt().toInstant().toString(),
+                    session == null ? null : session.id(), session == null ? null : session.version());
+        } catch (BusinessDataException failure) {
+            if (failure.reason() == BusinessDataException.Reason.FORBIDDEN)
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+            throw stale();
+        }
+    }
+
+    private static ResponseStatusException stale() {
+        return new ResponseStatusException(HttpStatus.CONFLICT);
+    }
+
+    public record HelpStep(long id, String description, String status, String deadlineAt, Integer estimatedMinutes) {}
+    public record HelpStatus(String title, String status, String deadlineAt, Integer estimatedMinutes,
+                             List<HelpStep> steps, Long selectedStepId, Long focusStepId, SessionStatus timerStatus,
+                             Integer remainingSeconds, String serverTime, String dueAt,
+                             @com.fasterxml.jackson.annotation.JsonIgnore Long sessionId,
+                             @com.fasterxml.jackson.annotation.JsonIgnore Long sessionVersion) {
+        public Result summary(long taskId) {
+            int completed = (int) steps.stream().filter(step -> "COMPLETED".equals(step.status())).count();
+            var task = new TaskState(taskId, TaskStatus.valueOf(status), steps.size(), completed);
+            var session = sessionId == null ? null : new SessionState(sessionId, focusStepId, timerStatus, remainingSeconds, dueAt);
+            return new Result("OK", "Execution help", task, session, serverTime);
+        }
+
+        public void verifyCurrent(HelpStatus latest) {
+            if (!steps.equals(latest.steps) || !status.equals(latest.status) || !Objects.equals(deadlineAt, latest.deadlineAt)
+                    || !Objects.equals(estimatedMinutes, latest.estimatedMinutes) || !Objects.equals(sessionId, latest.sessionId)
+                    || !Objects.equals(sessionVersion, latest.sessionVersion)) throw stale();
         }
     }
 

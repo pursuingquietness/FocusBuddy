@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readChatEvents } from '../src/api/chatStream.js'
-import { claimWorkspaceAutoSend, clearAssistantSessions, createTaskWorkspace, expandedPathQueueId,
+import { copyTaskDraft, claimWorkspaceAutoSend, clearAssistantSessions, createTaskWorkspace, expandedPathQueueId,
   workspaceAutoSendState } from '../src/composables/taskWorkspace.js'
 import { orderedSteps, fromLocalDeadline, toLocalDeadline, isOverdue } from '../src/constants/taskDeadlines.js'
 
@@ -642,6 +642,33 @@ const candidateKey = '35235885-162c-4cdd-9a1a-e5d3867f3591'
 const pendingTool = (requestId = candidateKey) => ({ toolName: 'create_micro_task', result: { code: 'PENDING_CONFIRMATION',
   pendingAction: { type: 'CREATE_MICRO_TASK', requestId,
     candidate: { title: 'Agent task', category: 'study', steps: ['Open paper', 'Write a question'] } }, task: null } })
+
+test('execution help validates the selected step and keeps the original context on retry', async () => {
+  const { helpTarget, helpLabel } = await import('../src/composables/taskHelp.js')
+  const target = helpTarget({ helpTask: '41', helpStep: '12', helpSession: '9' })
+  assert.deepEqual(target, { taskId: 41, stepId: 12, sessionId: 9 })
+  assert.equal(helpTarget({ helpTask: '41', helpStep: ['12'] }), null)
+  assert.equal(helpTarget({ helpTask: '9007199254740992' }), null)
+  const task = { id: 41, title: '实验', status: 'IN_PROGRESS', steps: [
+    { id: 11, description: '画图', status: 'COMPLETED' }, { id: 12, description: '分析', status: 'TODO' }] }
+  assert.equal(helpLabel(task, target), '实验 · 分析')
+  assert.equal(helpLabel(task, { ...target, stepId: 11 }), '')
+  assert.equal(helpLabel({ ...task, status: 'COMPLETED' }, target), '')
+  const sent = []
+  const { workspace: w, calls } = fixture({ chat: async payload => {
+    sent.push(payload)
+    if (sent.length === 1) throw new Error('offline')
+    return chatReply()
+  } })
+  await w.open()
+  w.state.description = '我不知道怎么解释结果'
+  await w.sendChat({ context: target })
+  await w.sendChat({ retry: true })
+  assert.deepEqual(sent[0], { message: '我不知道怎么解释结果', context: target })
+  assert.deepEqual(sent[1], sent[0])
+  assert.equal(w.state.candidateQueue.length, 0)
+  assert.equal(calls.length, 0)
+})
 
 test('chat posts only a message then continues the returned conversation, never saving or starting', async () => {
   const sent = []
@@ -1486,7 +1513,7 @@ test('reopening a missing path from the chat creates only that path card', async
   assert.deepEqual(w.state.candidateQueue.map(item => [item.status, item.checked]), [['pending', true]])
 })
 
-test('chat toggles restore discarded edits, remove unsaved choices and persist the next focused draft', async () => {
+test('chat toggles restore discarded edits, retain unchecked edits and persist focus', async () => {
   const { workspace: w, storage } = assistantFixture({
     chat: async () => chatReply([pathTool(candidateKey, completionPaths), pendingTool(secondCandidateKey)])
   })
@@ -1511,16 +1538,16 @@ test('chat toggles restore discarded edits, remove unsaved choices and persist t
   assert.equal(w.toggleChatCandidate(candidateKey, 0), false)
   assert.equal(w.isChatCandidateSelected(candidateKey, 0), false)
   assert.equal(w.state.error, '')
-  assert.equal(w.state.draft.title, 'Read the source')
-
+  assert.equal(w.state.draft.title, '')
   const { workspace: restored } = assistantFixture({}, storage)
   await restored.open()
-  assert.deepEqual(restored.state.candidateQueue.map(item => item.id), [expandedPathQueueId(candidateKey, 1)])
+  assert.deepEqual(restored.state.candidateQueue.map(item => item.checked), [false, true, false])
   assert.equal(restored.isChatCandidateSelected(candidateKey, 1), true)
   assert.equal(restored.toggleChatCandidate(candidateKey, 1), false)
-  assert.equal(restored.state.activeQueueId, null)
-  assert.deepEqual(restored.state.candidateQueue, [])
+  assert.equal(restored.toggleChatCandidate(candidateKey, 0), true)
+  assert.equal(restored.state.activeQueueId, expandedPathQueueId(candidateKey, 0))
   assert.equal(restored.state.draft.title, '')
+  assert.equal(restored.state.candidateQueue[1].paths[0].draft.title, 'Read the source')
 })
 
 test('an unknown save outcome locks both adding and removing chat candidates, including after reload', async () => {
@@ -2064,4 +2091,60 @@ test('restores an older assistant snapshot without thinking', async () => {
   await next.workspace.open()
   assert.equal(next.workspace.state.messages[1].thinking, undefined)
   next.workspace.dispose()
+})
+
+test('workspace conflict preserves both drafts through reload and sends only the selected one', async () => {
+  const { workspace: first, storage } = assistantFixture()
+  await first.open()
+  first.state.description = 'A'
+  assert.equal(await first.consumeWorkspaceDescription('B', { autoSend: true }), false)
+  first.dispose()
+  const calls = []
+  const { workspace: w } = assistantFixture({ chat: async r => { calls.push(r.message); return chatReply() } }, storage)
+  await w.open()
+  assert.equal(w.state.description, 'A')
+  assert.deepEqual(calls, [])
+  await w.useInboxMessage(0, true)
+  assert.deepEqual(calls, ['B'])
+  assert.equal(w.state.inbox[0].message, 'A')
+})
+
+test('more than twenty editable drafts survive reload and quota failures are visible', async () => {
+  const { workspace: w, storage } = assistantFixture()
+  await w.open()
+  for (let n = 0; n < 21; n++) {
+    w.addManualQueueItem()
+    w.state.draft.title = 'Draft ' + n
+  }
+  w.persistAssistantSession()
+  const restored = assistantFixture({}, storage).workspace
+  await restored.open()
+  assert.equal(restored.state.candidateQueue.length, 21)
+  assert.equal(restored.state.candidateQueue[0].paths[0].draft.title, 'Draft 0')
+  storage.set = () => { throw new Error('quota') }
+  restored.persistAssistantSession()
+  assert.match(restored.state.storageWarning, /无法保存/)
+})
+
+test('copy keeps editable content and deadlines without ids, status or request metadata', () => {
+  const deadlineAt = '2026-01-01T08:00:00.000Z'
+  const source = { ...task, category: '阅读', deadlineAt, status: 'COMPLETED', requestId: key,
+    steps: [{ ...task.steps[0], deadlineAt, status: 'COMPLETED' }, task.steps[1]] }
+  const draft = copyTaskDraft(source)
+  assert.deepEqual(draft, { title: task.title, category: '阅读', deadlineAt, steps: candidate.steps, stepDeadlines: [deadlineAt, null] })
+  draft.steps[0] = 'changed'
+  assert.equal(source.steps[0].description, 'Open notes')
+  assert.throws(() => copyTaskDraft({ ...source, steps: source.steps.slice(1) }))
+  assert.throws(() => copyTaskDraft({ ...source, title: '字'.repeat(201) }))
+})
+
+test('an editor opened earlier cannot overwrite a later unknown submission', async () => {
+  const { workspace, storage, calls } = fixture()
+  await workspace.open()
+  workspace.state.draft = copyTaskDraft(task)
+  storage.set('focusbuddy:pending-task:v1:7', 'unresolved')
+  await workspace.confirm()
+  assert.equal(storage.get('focusbuddy:pending-task:v1:7'), 'unresolved')
+  assert.equal(calls.some(call => call[0] === 'create'), false)
+  assert.ok(workspace.state.error)
 })

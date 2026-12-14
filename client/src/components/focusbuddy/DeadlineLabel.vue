@@ -27,5 +27,9 @@ onBeforeUnmount(() => clearTimeout(timer))
 </template>
 
 <style scoped>
-.fb-deadline-overdue { color: #9c251f; margin-inline-start: .35em; white-space: nowrap; }
+.fb-deadline-overdue {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 5px;
+  background: var(--fb-danger-bg); border: 1px solid var(--fb-danger-border); color: var(--fb-danger-text);
+  font-size: 12px; font-weight: 500; margin-inline-start: 6px; white-space: nowrap;
+}
 </style>

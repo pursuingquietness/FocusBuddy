@@ -178,10 +178,11 @@ class LocalCorsTest extends ReleaseSecurityHttpTest {
         assertThat(response.headers().firstValue("Access-Control-Allow-Origin")).contains(origin);
     }
 
-    @Test
-    void localChatPreflightAllowsItsIdempotencyHeader() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"/focusbuddy/chat/stream", "/focusbuddy/tasks/70/feedback"})
+    void localPreflightAllowsIdempotencyHeader(String path) throws Exception {
         String origin = "http://127.0.0.1:3000";
-        var response = send(request("/focusbuddy/chat/stream").header("Origin", origin)
+        var response = send(request(path).header("Origin", origin)
                 .header("Access-Control-Request-Method", "POST")
                 .header("Access-Control-Request-Headers", "Content-Type, X-CSRF-TOKEN, Idempotency-Key")
                 .method("OPTIONS", HttpRequest.BodyPublishers.noBody()));

@@ -85,16 +85,16 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
       if (result.status !== 204) throw Object.assign(new Error('Invalid deletion response'), { code: 'INVALID_PREFERENCE_RESPONSE' })
     },
     getMe: async (options = {}) => (await request.get('/focusbuddy/me', options)).data,
-    chat: async ({ message, conversationId, category }, { requestId, ...options } = {}) => {
+    chat: async ({ message, conversationId, category, context }, { requestId, ...options } = {}) => {
       const response = await request.post('/focusbuddy/chat', {
-        message, ...(conversationId ? { conversationId } : {}), ...(category ? { category } : {})
+        message, ...(conversationId ? { conversationId } : {}), ...(category ? { category } : {}), ...(context ? { context } : {})
       }, { ...options, timeout: 75000,
         ...(requestId ? { headers: { ...options.headers, 'Idempotency-Key': requestId } } : {}) })
       return response.data
     },
     getChatJob: async (requestId, options = {}) => (await request.get(
       '/focusbuddy/chat/jobs/' + encodeURIComponent(requestId), { ...options, timeout: 3000 })).data,
-    chatStream: async ({ message, conversationId, category }, { signal, onEvent, requestId } = {}) => {
+    chatStream: async ({ message, conversationId, category, context }, { signal, onEvent, requestId } = {}) => {
       const timeout = new AbortController()
       const timer = setTimeout(() => timeout.abort(), 75000)
       const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal
@@ -105,7 +105,7 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
         if (requestId) headers.set('Idempotency-Key', requestId)
         const response = await fetcher(request.getUri({ url: '/focusbuddy/chat/stream' }), {
           method: 'POST', headers, signal: combined, credentials: request.defaults?.withCredentials ? 'include' : 'same-origin',
-          body: JSON.stringify({ message, ...(conversationId ? { conversationId } : {}), ...(category ? { category } : {}) })
+          body: JSON.stringify({ message, ...(conversationId ? { conversationId } : {}), ...(category ? { category } : {}), ...(context ? { context } : {}) })
         })
         if (!response.ok) {
           if (response.status === 401) globalThis.dispatchEvent?.(new Event('focusbuddy-session-expired'))
@@ -167,8 +167,16 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
       if (!['pause', 'resume', 'end', 'cancel'].includes(action)) throw new Error('Invalid session action')
       return (await request.post(`/focusbuddy/sessions/${encodeURIComponent(id)}/${action}`, undefined, options)).data
     },
-    reportFeedback: async (id, payload, options = {}) => (await request.post(`/focusbuddy/tasks/${encodeURIComponent(id)}/feedback`, payload, options)).data,
-    listFeedback: async (id, options = {}) => (await request.get(`/focusbuddy/tasks/${encodeURIComponent(id)}/feedback`, { ...options, params: { limit: 20 } })).data,
+    reportFeedback: async (id, payload, { requestId, ...options } = {}) => {
+      if (requestId) options.headers = { ...options.headers, 'Idempotency-Key': requestId }
+      return (await request.post(`/focusbuddy/tasks/${encodeURIComponent(id)}/feedback`, payload, options)).data
+    },
+    getFeedbackRequest: async (id, key, options = {}) =>
+      (await request.get(`/focusbuddy/tasks/${encodeURIComponent(id)}/feedback/requests/${encodeURIComponent(key)}`, options)).data,
+    listFeedback: async (id, options = {}) => {
+      const response = await request.get(`/focusbuddy/tasks/${encodeURIComponent(id)}/feedback`, { ...options, params: { limit: 20 } })
+      return { ...response.data, supportsRequestKeys: response.headers?.['focusbuddy-feedback-keys'] === 'v1' }
+    },
     getTask: async (id, options = {}) => (await request.get(`/focusbuddy/tasks/${encodeURIComponent(id)}`, options)).data
   }
 }

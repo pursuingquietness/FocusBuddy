@@ -24,6 +24,7 @@ import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 
 @Repository
 public class TaskEventRepository {
@@ -77,6 +78,26 @@ public class TaskEventRepository {
     public TaskEvent insertUserReported(long userId, long taskId, Long sessionId, UserReportedPayload payload) {
         String type = payload.reportedStarted() ? "USER_REPORTED_STARTED" : "USER_REPORTED_NOT_STARTED";
         return insert(userId, taskId, sessionId, type, "USER", payload);
+    }
+
+    public Optional<TaskEvent> findFeedbackRequest(long userId, UUID key) {
+        return jdbc.query("SELECT * FROM " + table + " WHERE user_id=? AND feedback_request_id=?",
+                this::map, userId, key).stream().findFirst();
+    }
+
+    public TaskEvent insertFeedbackRequest(long userId, long taskId, Long sessionId, UserReportedPayload payload, UUID key) {
+        String type = payload.reportedStarted() ? "USER_REPORTED_STARTED" : "USER_REPORTED_NOT_STARTED";
+        try {
+            return jdbc.query("INSERT INTO " + table
+                            + " (user_id,task_id,session_id,event_type,actor_type,payload_json,feedback_request_id)"
+                            + " VALUES (?,?,?,?,'USER',?::jsonb,?)"
+                            + " ON CONFLICT (user_id,feedback_request_id) WHERE feedback_request_id IS NOT NULL"
+                            + " DO NOTHING RETURNING *",
+                    this::map, userId, taskId, sessionId, type, json.writeValueAsString(payload), key)
+                    .stream().findFirst().orElseGet(() -> findFeedbackRequest(userId, key).orElseThrow());
+        } catch (JsonProcessingException failure) {
+            throw new IllegalStateException("Cannot serialize feedback", failure);
+        }
     }
 
     public List<TaskEvent> findFeedback(long userId, long taskId, int limit) {

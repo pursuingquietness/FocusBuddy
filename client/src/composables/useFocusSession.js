@@ -1,9 +1,15 @@
-import { onMounted, onBeforeUnmount } from 'vue'
+import { inject, onMounted, onBeforeUnmount } from 'vue'
 import api from '../api/focusbuddy.js'
 import { createFocusSession } from './focusSession.js'
 
+export const FOCUS_SESSION = Symbol('focus-session')
+
 export function useFocusSession() {
-  const focus = createFocusSession(api, { storage: {
+  return inject(FOCUS_SESSION, createLiveFocus, true)
+}
+
+export function createLiveFocus(accountId) {
+  const focus = createFocusSession(api, { accountId, storage: {
     getItem: key => window.sessionStorage.getItem(key),
     setItem: (key, value) => window.sessionStorage.setItem(key, value)
   } })

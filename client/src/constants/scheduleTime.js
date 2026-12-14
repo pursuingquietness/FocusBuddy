@@ -38,3 +38,12 @@ export function scheduleDiff(before, after) {
   return { removed: before.filter(block => !afterKeys.has(scheduleBlockKey(block))),
     added: after.filter(block => !beforeKeys.has(scheduleBlockKey(block))) }
 }
+
+export function moveFeedbackBlock(block, target, startsAt) {
+  if (!target || block?.ref?.taskId !== target.taskId || block.ref.stepId !== target.stepId) {
+    throw new Error('仅可移动本次补排的时间块。')
+  }
+  const duration = Date.parse(block.endsAt) - Date.parse(block.startsAt)
+  const endsAt = new Date(Date.parse(startsAt) + duration).toISOString()
+  return { ...block, startsAt, endsAt, manual: true }
+}

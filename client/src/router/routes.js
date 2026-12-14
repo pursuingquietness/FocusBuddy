@@ -5,7 +5,12 @@ export function legacyTaskRedirect(to) {
   const id = typeof taskId === 'string' && taskId ? taskId : 'invalid'
   return { name: 'focusbuddy-task', params: { taskId: id }, query, hash: to.hash, replace: true }
 }
+export function accessFailure(status, next) {
+  if (status === 401) return { name: 'focusbuddy-login', query: { next }, replace: true }
+  return { name: 'focusbuddy-access', query: { next, reason: status === 403 ? 'forbidden' : 'unavailable' }, replace: true }
+}
 export const routes = [
+  { path: base + '/access', name: 'focusbuddy-access', component: () => import('../views/focusbuddy/Access.vue'), meta: { title: '验证登录状态 - FocusBuddy' } },
   { path: '/', redirect: to => ({ path: base, query: to.query, hash: to.hash }) },
   { path: base + '/login', name: 'focusbuddy-login', component: () => import('../views/focusbuddy/Login.vue'), meta: { title: '登录 - FocusBuddy' } },
   { path: base, name: 'focusbuddy', meta: { requiresAuth: true }, component: () => import('../layouts/FocusBuddyLayout.vue'), children: [

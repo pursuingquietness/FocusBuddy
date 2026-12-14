@@ -188,7 +188,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | **前端** | Vue 3.5、Vite 8、Axios、SSE | 任务工作台、番茄钟、日程与 AI 流式进度；不把浏览器当作数据权威，刷新可恢复状态 |
 | **后端** | Java 21、Spring Boot 3.4.4、Spring Security、Spring Session JDBC | 统一可信身份、防跨用户越权、业务事务与 SSE 推送 |
-| **数据库** | PostgreSQL 16、Spring JDBC（迁移脚本 `V001`–`V017`） | 任务、步骤、番茄钟、登录态、确认记录与 AI 作业 |
+| **数据库** | PostgreSQL 16、Spring JDBC（迁移脚本 `V001`–`V018`） | 任务、步骤、番茄钟、登录态、确认记录与 AI 作业 |
 | **限流与防重** | Redis 7.4（Lua 原子脚本 + 主节点 `TIME`） | 两级滑动窗限流与在途去重；不可用时拒绝付费 AI，依赖 PostgreSQL 的业务不受影响 |
 | **AI** | Spring AI Alibaba 1.0.0.2、阿里云百炼 DashScope（默认 `glm-5.4`，可配置 Qwen 等） | 多任务/多路径微步骤草稿、下一步建议与日程草稿；限制工具范围、预算与输出格式 |
 | **工程验证** | JUnit 5、Testcontainers（PostgreSQL + Redis + Toxiproxy）、Node Test、Python | 离线单测、真实中间件故障注入与离线对照评测 |
@@ -215,6 +215,7 @@ flowchart TB
    docker compose up -d db
    docker compose ps
    ```
+   > 新建本地卷会执行反馈迁移 `V018`。已有卷升级前先核对目标和备份，按[数据库和配置](docs/development/LOCAL_DEVELOPMENT.md#数据库和配置)单独迁移，再启动新版后端。
    > 停止请用 `docker compose stop db`；**不要对已有业务数据卷执行 `docker compose down -v`**。
 3. **启动后端（端口 `8123`，基础路径 `/api`）**：
    ```powershell
@@ -240,7 +241,7 @@ flowchart TB
 
 1. 后端设置 `DASHSCOPE_API_KEY`；
 2. 启用并连接 Redis（Redis 不可用时付费 AI 请求按设计拒绝）；
-3. 按顺序执行 `V009`–`V017` 数据库迁移（Compose 首次初始化只执行 `V001`–`V008`，应用启动时不自动迁移）；
+3. 按顺序执行 `V009`–`V017` 数据库迁移（本地 Compose 首次初始化执行 `V001`–`V008` 和反馈迁移 `V018`，应用启动时不自动迁移）；
 4. 打开对应 AI 功能开关（`AgentOutputGuard` 已默认开启，可按需调整）。
 
 完整环境变量、Redis 启用与迁移步骤见 [本地开发文档](docs/development/LOCAL_DEVELOPMENT.md)。

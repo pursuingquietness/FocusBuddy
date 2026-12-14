@@ -153,15 +153,27 @@ public class TaskController {
     }
 
     @PostMapping(value = "/{id}/feedback", consumes = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<FeedbackResponse> reportFeedback(@PathVariable("id") long id, HttpServletRequest request)
+    public ResponseEntity<FeedbackResponse> reportFeedback(@PathVariable("id") long id,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key, HttpServletRequest request)
             throws IOException {
         LocalRequestGuard.requireLocalHostAndOrigin(request);
         if (id <= 0) throw new IllegalArgumentException("Invalid task ID");
         byte[] body = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
         if (body.length > MAX_BODY_BYTES) throw new IllegalArgumentException("Feedback request is too large");
         var input = FeedbackRequest.from(json.readTree(body));
+        if (key != null && !UUID_KEY.matcher(key).matches()) throw new IllegalArgumentException("Invalid request key");
+        var event = key == null ? service.reportFeedback(id, input) : service.reportFeedback(id, input, UUID.fromString(key));
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                .body(FeedbackResponse.from(service.reportFeedback(id, input)));
+                .body(FeedbackResponse.from(event));
+    }
+
+    @GetMapping("/{id}/feedback/requests/{requestId}")
+    public ResponseEntity<FeedbackResponse> feedbackRequest(@PathVariable("id") long id,
+            @PathVariable("requestId") String key, HttpServletRequest request) {
+        LocalRequestGuard.requireLocalHostAndOrigin(request);
+        if (!UUID_KEY.matcher(key).matches()) throw new IllegalArgumentException("Invalid request key");
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(FeedbackResponse.from(service.feedbackRequest(id, UUID.fromString(key))));
     }
 
     @GetMapping("/{id}/feedback")
@@ -172,7 +184,8 @@ public class TaskController {
         if (id <= 0) throw new IllegalArgumentException("Invalid task ID");
         if (limit < 1 || limit > BusinessDataService.MAX_FEEDBACK_READ) throw new IllegalArgumentException("Invalid feedback read size");
         var items = service.listFeedback(id, limit).stream().map(FeedbackResponse::from).toList();
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new FeedbackListResponse(items));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).header("FocusBuddy-Feedback-Keys", "v1")
+                .body(new FeedbackListResponse(items));
     }
 
     @PostMapping("/{id}/steps/{stepId}/complete")

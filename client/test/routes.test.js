@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { routes, legacyTaskRedirect, focusBuddyDestination } from '../src/router/routes.js'
+import { routes, accessFailure, legacyTaskRedirect, focusBuddyDestination } from '../src/router/routes.js'
 const router = createRouter({ history: createMemoryHistory(), routes })
 test('login return only accepts known protected FocusBuddy destinations', () => {
   const allowed = '/focusbuddy/history?taskId=70#feedback'
@@ -67,4 +67,14 @@ test('history has a named real route for original task and evidence deep links',
   const target = router.resolve({ name: 'focusbuddy-history', query: { taskId: '70', eventId: '9223372036854775807' } })
   assert.equal(target.fullPath, '/focusbuddy/history?taskId=70&eventId=9223372036854775807')
   assert.notEqual(target.meta.demo, true)
+})
+
+test('only a missing session sends a protected route to login', () => {
+  const next = '/focusbuddy/focus'
+  assert.equal(accessFailure(401, next).name, 'focusbuddy-login')
+  assert.equal(accessFailure(403, next).query.reason, 'forbidden')
+  for (const status of [undefined, 502]) {
+    assert.equal(accessFailure(status, next).name, 'focusbuddy-access')
+    assert.equal(accessFailure(status, next).query.next, next)
+  }
 })

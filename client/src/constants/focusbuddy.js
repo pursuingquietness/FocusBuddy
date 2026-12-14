@@ -46,7 +46,9 @@ export function historyTimeWindow(fromDate, toDate) {
     return date
   }
   const from = midnight(fromDate), to = midnight(toDate)
-  if (to <= from || to - from > 366 * 86400000) historyFailure('INVALID_HISTORY_RANGE')
+  to.setDate(to.getDate() + 1)
+  to.setHours(0, 0, 0, 0)
+  if (to.getFullYear() > 9999 || to.getUTCFullYear() > 9999 || to <= from || to - from > 366 * 86400000) historyFailure('INVALID_HISTORY_RANGE')
   return { from: from.toISOString(), to: to.toISOString() }
 }
 
@@ -101,7 +103,7 @@ export function eventView(data, requestedId) {
     let value = p[key]
     if (key === 'scheduled_due_at' && value === null) value = '无当前截止时间'
     else if (key.endsWith('_at')) { if (!instant(value)) historyFailure(); value = formatHistoryTime(value) }
-    else if (key.endsWith('_seconds')) { if (!count(value)) historyFailure(); value += ' 秒' }
+    else if (key.endsWith('_seconds')) { if (!count(value)) historyFailure(); value = Math.floor(value / 60) + ' 分 ' + value % 60 + ' 秒' }
     else if (key.endsWith('_status')) { if (!Object.hasOwn(stateNames, value)) historyFailure(); value = stateNames[value] }
     else if (key === 'source') { if (value !== 'USER') historyFailure(); value = '用户明确操作' }
     else if (key === 'confirmation_source') { if (value !== 'USER_CONFIRMATION') historyFailure(); value = '用户明确确认' }

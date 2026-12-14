@@ -181,6 +181,18 @@ public class TaskRepository {
                 userId, arrayLiteral(historicalIds));
     }
 
+    /** One owned task only. Keep unset estimates distinct from actual user estimates. */
+    public List<ScheduleInput> executionSteps(long userId, long taskId) {
+        return jdbc.query("SELECT t.id,t.title,t.status,t.deadline_at,t.estimated_minutes,"
+                        + " s.id,s.description,s.status,s.deadline_at,s.estimated_minutes FROM " + tasks + " t JOIN "
+                        + steps + " s ON s.user_id=t.user_id AND s.task_id=t.id WHERE t.user_id=? AND t.id=?"
+                        + " AND t.status IN ('TODO','IN_PROGRESS') ORDER BY s.step_order",
+                (row, index) -> new ScheduleInput(row.getLong(1), row.getString(2), row.getString(3),
+                        instant(row, 4), row.getObject(5, Integer.class), row.getLong(6),
+                        row.getString(7), row.getString(8), instant(row, 9), row.getObject(10, Integer.class)),
+                userId, taskId);
+    }
+
     public boolean setScheduleEstimate(long userId, long taskId, Long stepId, Integer minutes, Integer previous) {
         if (stepId == null) {
             return jdbc.update("UPDATE " + tasks + " SET estimated_minutes=? WHERE user_id=? AND id=? AND "

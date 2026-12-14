@@ -93,8 +93,11 @@ public final class FocusBuddyChatJobService {
 
     public FocusBuddyChatJobResponse submit(UUID requestId, FocusBuddyChatRequest input, StreamEvents events) {
         long userId = activeUser();
-        byte[] digest = sha256(json.createArrayNode().add("agent-chat:v1").add(input.message())
-                .add(input.conversationId() == null ? null : input.conversationId().toString()).add(input.category()).toString());
+        var fields = json.createArrayNode().add("agent-chat:v1").add(input.message())
+                .add(input.conversationId() == null ? null : input.conversationId().toString()).add(input.category());
+        var target = input.context();
+        if (target != null) fields.add("help:v1").add(target.taskId()).add(target.stepId()).add(target.sessionId());
+        byte[] digest = sha256(fields.toString());
         var request = new Request(userId, requestId, AGENT_CHAT, digest, digest, true, null, null);
         UUID conversation = input.conversationId() == null ? UUID.randomUUID() : input.conversationId();
         Registration registration = tx.execute(status -> {
@@ -109,7 +112,7 @@ public final class FocusBuddyChatJobService {
             return coordinator.registerAgent(request, conversation);
         });
         if (registration != null && coordinator.admit(request, registration)) {
-            execute(request, new FocusBuddyChatRequest(input.message(), conversation, input.category()), registration, events);
+            execute(request, new FocusBuddyChatRequest(input.message(), conversation, input.category(), target), registration, events);
         }
         return findOwned(userId, requestId);
     }
@@ -143,15 +146,15 @@ public final class FocusBuddyChatJobService {
                 if (reply.toolResults().stream().filter(FocusBuddyChatJobService::isCandidate).count() != candidates.size()) {
                     throw new FocusBuddyAgentException(FocusBuddyAgentException.Reason.TOOL_FAILURE);
                 }
-                complete = new StoredResult(candidates.isEmpty() ? 1 : 2, reply, List.copyOf(shown));
+                complete = new StoredResult(candidates.isEmpty() ? 1 : 2, reply, List.copyOf(shown), input.context());
             } catch (UncheckedIOException disconnected) {
                 error = ErrorCode.CLIENT_DISCONNECTED;
             } catch (FocusBuddyAgentException failure) {
                 error = ErrorCode.valueOf(failure.reason().name());
             } catch (NotClaimed lost) {
                 error = ErrorCode.MODEL_NOT_SENT;
-            } catch (ResponseStatusException inactive) {
-                error = ErrorCode.MODEL_NOT_SENT;
+            } catch (ResponseStatusException unavailable) {
+                error = unavailable.getStatusCode().value() == 409 ? ErrorCode.EVIDENCE_UNAVAILABLE : ErrorCode.MODEL_NOT_SENT;
             } catch (DataAccessException | TransactionException failure) {
                 error = ErrorCode.STORAGE_UNAVAILABLE;
             }
@@ -209,6 +212,20 @@ public final class FocusBuddyChatJobService {
     }
 
     private boolean stillVisible(long userId, StoredResult stored) {
+        var target = stored.help();
+        if (target != null) {
+            var rows = tasks.executionSteps(userId, target.taskId());
+            var results = stored.reply().toolResults();
+            if (rows.isEmpty() || results.size() != 1) return false;
+            var snapshot = results.getFirst().result();
+            if (rows.stream().filter(row -> "COMPLETED".equals(row.stepStatus())).count()
+                    != snapshot.path("task").path("completedStepCount").asInt(-1)) return false;
+            var timer = snapshot.path("session");
+            var active = sessions.findActive(userId).filter(s -> s.taskId() == target.taskId()).orElse(null);
+            if (active == null ? timer.isObject() : active.id() != timer.path("id").asLong()
+                    || !active.status().name().equals(timer.path("status").asText())
+                    || active.dueAt() != null && !active.dueAt().toInstant().isAfter(java.time.Instant.now())) return false;
+        }
         // A pre-V016 job can contain a provisional UUID with no corresponding durable slot.
         if (stored.version() == 1 && stored.reply().toolResults().stream().anyMatch(FocusBuddyChatJobService::isCandidate)) return false;
         if (!evidence.stillVisible(userId, stored.evidenceShown())
@@ -335,7 +352,7 @@ public final class FocusBuddyChatJobService {
     private static StoredResult withTools(StoredResult stored, List<ToolResult> tools, int version) {
         var reply = stored.reply();
         return new StoredResult(version, new Reply(reply.reply(), tools, reply.conversationId(), reply.evidenceRecordIds(),
-                reply.evidenceStatus(), reply.evidenceRecords(), reply.trace()), stored.evidenceShown());
+                reply.evidenceStatus(), reply.evidenceRecords(), reply.trace()), stored.evidenceShown(), stored.help());
     }
 
     private boolean finish(AgentExecution execution, StoredResult complete, List<PendingCandidate> candidates,
@@ -370,7 +387,7 @@ public final class FocusBuddyChatJobService {
                         FocusBuddyAgent.EvidenceStatus.GENERAL_ADVICE, List.of(), partialTrace);
                 return jobs.finishAgent(execution.userId(), execution.jobId(), execution.generation(),
                         PARTIALLY_SUCCEEDED, abandoned ? ErrorCode.AGENT_INTERRUPTED : Objects.requireNonNull(error),
-                        encode(new StoredResult(ledgerResult ? 3 : 1, reply, List.of())), abandoned);
+                        encode(new StoredResult(ledgerResult ? 3 : 1, reply, List.of(), null)), abandoned);
             }
             ErrorCode reason = abandoned ? (row.hasSendIntent() ? ErrorCode.PROVIDER_OUTCOME_UNKNOWN : ErrorCode.MODEL_NOT_SENT)
                     : Objects.requireNonNull(error);
@@ -431,6 +448,6 @@ public final class FocusBuddyChatJobService {
 
     record AgentExecution(long userId, UUID jobId, long generation, UUID conversationId) {}
     private record CommittedTool(UUID confirmationId, String operationId, long taskId, JsonNode checkpoint, JsonNode storedResult) {}
-    private record StoredResult(int version, Reply reply, List<Evidence> evidenceShown) {}
+    private record StoredResult(int version, Reply reply, List<Evidence> evidenceShown, FocusBuddyChatRequest.HelpContext help) {}
     public static final class RequestKeyConflict extends RuntimeException {}
 }

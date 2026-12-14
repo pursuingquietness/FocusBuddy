@@ -56,6 +56,9 @@ test('streaming uses the configured Axios URL, CSRF and fetch while leaving the 
   assert.equal(requests[1].options.method, 'POST')
   assert.equal(requests[1].options.headers.get('X-CSRF-TOKEN'), 'fixture')
   assert.deepEqual(JSON.parse(requests[1].options.body), { message: 'sample' })
+  const context = { taskId: 4, sessionId: 6 }
+  await api.chatStream({ message: 'help', context })
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { message: 'help', context })
 })
 
 test('streaming rejects a terminal response if the request was aborted during reader cleanup', async () => {
@@ -166,4 +169,19 @@ test('chat uses non-streaming DTO fields, omits absent optionals and waits beyon
   assert.equal(calls[0][2].timeout, 75000)
   await api.chat({ message: 'Continue', conversationId: '65b420cf-75fb-4c8d-9c9f-67c02bb30b28', category: 'study' })
   assert.deepEqual(calls[1][1], { message: 'Continue', conversationId: '65b420cf-75fb-4c8d-9c9f-67c02bb30b28', category: 'study' })
+  await api.chat({ message: 'help', context: { taskId: 4, stepId: 8 } })
+  assert.deepEqual(calls[2][1], { message: 'help', context: { taskId: 4, stepId: 8 } })
+})
+
+test('feedback keys are explicit and capability comes from the response header', async () => {
+  const requests = []
+  const api = createFocusBuddyApi({
+    post: async (...args) => { requests.push(args); return { data: {} } },
+    get: async (...args) => { requests.push(args); return { data: {}, headers: { 'focusbuddy-feedback-keys': 'v1' } } }
+  })
+  assert.equal((await api.listFeedback(70)).supportsRequestKeys, true)
+  await api.reportFeedback(70, { reportedStarted: false }, { requestId: 'key' })
+  await api.getFeedbackRequest(70, 'key')
+  assert.equal(requests[1][2].headers['Idempotency-Key'], 'key')
+  assert.equal(requests[2][0], '/focusbuddy/tasks/70/feedback/requests/key')
 })

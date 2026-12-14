@@ -3,51 +3,98 @@
   display: grid;
   place-items: center;
   padding: 24px;
-  background: #f6f6f6;
-  color: #171717;
+  background: var(--fb-sidebar-bg);
+  color: var(--fb-text);
 }
 
 .fb-auth-card {
   width: min(100%, 440px);
   box-sizing: border-box;
-  border: 1px solid #dedede;
-  background: white;
-  border-radius: 16px;
-  padding: clamp(20px, 5vw, 36px);
+  border: 1px solid var(--fb-border);
+  background: var(--fb-bg);
+  border-radius: var(--fb-radius-card);
+  padding: clamp(24px, 5vw, 36px);
+  box-shadow: var(--fb-shadow-soft);
 }
 
-.fb-auth-card h1 { font-size: 26px; margin: 8px 0; }
-.fb-auth-brand { font-weight: 700; letter-spacing: .04em; margin: 0; }
-.fb-auth-muted { color: #525252; font-size: 14px; line-height: 1.5; }
+.fb-auth-card h1 { font-size: 24px; font-weight: 600; letter-spacing: -0.02em; margin: 14px 0 6px; text-wrap: balance; }
+.fb-auth-brand { display: inline-flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+.fb-auth-mark { width: 26px; height: 26px; background: var(--fb-primary); color: var(--fb-primary-text); display: grid; place-items: center; border-radius: 8px; flex-shrink: 0; }
+.fb-auth-mark svg { width: 16px; height: 16px; }
+.fb-auth-muted { color: var(--fb-text-muted); font-size: 13px; line-height: 1.6; }
 .fb-auth-form { display: grid; gap: 14px; margin-top: 20px; }
-.fb-auth-form label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
+.fb-auth-form label { display: grid; gap: 6px; font-size: 13px; font-weight: 500; }
 
 .fb-auth-form input {
   font: inherit;
   font-weight: 400;
-  border: 1px solid #bcbcbc;
-  border-radius: 8px;
-  padding: 10px 12px;
+  border: 1px solid var(--fb-editor-border);
+  background: var(--fb-editor-bg);
+  color: var(--fb-text);
+  border-radius: var(--fb-editor-radius);
+  padding: 9px 12px;
+  min-height: 38px;
   width: 100%;
   box-sizing: border-box;
+  transition: border-color var(--fb-motion), box-shadow var(--fb-motion), background-color var(--fb-motion);
+}
+.fb-auth-form input:hover:not(:disabled) { border-color: var(--fb-editor-hover); }
+.fb-auth-form input:focus:not(:disabled) {
+  outline: none; border-color: var(--fb-editor-focus); box-shadow: 0 0 0 3px var(--fb-editor-ring); background: var(--fb-bg);
+}
+
+.fb-auth-error {
+  padding: 10px 12px;
+  border: 1px solid var(--fb-danger-border);
+  border-radius: var(--fb-radius-control);
+  background: var(--fb-danger-bg);
+  color: var(--fb-danger-text);
+  font-size: 13px;
+  line-height: 1.55;
 }
 
 .fb-auth-primary, .fb-auth-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   font: inherit;
-  font-weight: 600;
-  border-radius: 8px;
-  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  min-height: 38px;
+  border-radius: var(--fb-radius-control);
+  padding: 0 14px;
   cursor: pointer;
+  transition: background-color var(--fb-motion), border-color var(--fb-motion), color var(--fb-motion), transform 90ms ease;
 }
+.fb-auth-primary { color: var(--fb-primary-text); background: var(--fb-primary); border: 1px solid var(--fb-primary); }
+.fb-auth-primary:hover:not(:disabled) { background: var(--fb-primary-hover); border-color: var(--fb-primary-hover); }
+.fb-auth-secondary { color: var(--fb-text); background: var(--fb-bg); border: 1px solid var(--fb-border-strong); }
+.fb-auth-secondary:hover:not(:disabled) { background: var(--fb-sidebar-bg); border-color: #a7a7a0; }
+.fb-auth-card button:active:not(:disabled) { transform: translateY(0.5px); }
+.fb-auth-card button:disabled { opacity: 0.55; cursor: not-allowed; }
+.fb-auth-card :focus-visible { outline: 2px solid var(--fb-text); outline-offset: 3px; }
+.fb-auth-action { margin-top: 20px; }
+.fb-wechat-entry { width: 100%; margin-top: 14px; }
 
-.fb-auth-primary { color: white; background: #202020; border: 1px solid #202020; }
-.fb-auth-secondary { color: #202020; background: white; border: 1px solid #bcbcbc; }
-.fb-auth-card button:disabled { opacity: .55; cursor: default; }
-.fb-auth-card :focus-visible { outline: 2px solid #3d3d3d; outline-offset: 3px; }
-.fb-account > button { margin-top: 16px; }
-.fb-wechat-entry { width: 100%; margin-top: 16px; }
-.fb-wechat-dialog { color: #171717; max-width: calc(100vw - 32px); }
-.fb-wechat-dialog::backdrop { background: rgb(0 0 0 / .48); }
-.fb-wechat-dialog h2 { font-size: 21px; margin: 0 0 16px; }
-.fb-wechat-image { display: block; width: min(100%, 240px); height: auto; margin: 16px auto; }
-.fb-wechat-close { margin-top: 16px; }
+.fb-wechat-dialog {
+  margin: auto;
+  color: var(--fb-text);
+  width: min(400px, calc(100vw - 32px));
+  max-height: 90dvh;
+  border: 1px solid var(--fb-border);
+  border-radius: var(--fb-radius-card);
+  padding: 24px;
+  background: var(--fb-bg);
+  box-shadow: var(--fb-shadow-dialog);
+  overscroll-behavior: contain;
+}
+.fb-wechat-dialog::backdrop { background: var(--fb-backdrop); }
+.fb-wechat-dialog h2 { font-size: 18px; font-weight: 600; margin: 0 0 12px; }
+.fb-wechat-image { display: block; width: min(100%, 240px); height: auto; margin: 16px auto; border-radius: var(--fb-radius-control); }
+.fb-wechat-close { margin-top: 14px; }
+
+@media (max-width: 760px) {
+  .fb-auth-form input, .fb-auth-primary, .fb-auth-secondary { min-height: 40px; }
+  .fb-auth-form input { font-size: 16px; }
+}

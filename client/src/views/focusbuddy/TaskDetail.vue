@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import ManualTask from '../../components/focusbuddy/ManualTask.vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useTaskWorkspace } from '../../composables/useTaskWorkspace.js'
 import api, { readCurrentUser } from '../../api/focusbuddy.js'
 import { statusLabels, formatTaskDate, formatHistoryTime, feedbackView, historyError } from '../../constants/focusbuddy.js'
@@ -11,6 +12,10 @@ import DeadlineEditor from '../../components/focusbuddy/DeadlineEditor.vue'
 import OrderMove from '../../components/focusbuddy/OrderMove.vue'
 import { afterDeadline, orderedSteps } from '../../constants/taskDeadlines.js'
 const route = useRoute()
+const router = useRouter()
+const copying = ref(false)
+const stepConfirmation = ref(null)
+watch(() => route.params.taskId, () => { copying.value = false; stepConfirmation.value = null })
 const workspace = useTaskWorkspace({ taskId: () => route.params.taskId, deadlineScope: 'step' })
 const state = workspace.state
 const confirming = ref('')
@@ -81,10 +86,18 @@ async function confirmAction() {
     <p v-if="state.notice" class="fp-caption" role="status">{{ state.notice }}</p>
     <p v-if="state.busy" class="fp-caption" role="status">{{ state.busy === 'updating' ? '正在更新任务…' : '正在读取任务…' }}</p>
     <section v-if="state.savedTask" class="fp-panel" aria-labelledby="saved-task-title" :aria-busy="!!state.busy">
-      <div class="fp-panel-heading"><span class="fp-overline">任务详情</span><span class="fb-badge">{{ statusLabels[state.savedTask.status] || state.savedTask.status }}</span></div>
+      <div class="fp-panel-heading">
+        <span class="fp-overline">任务详情</span>
+        <div class="fp-header-actions">
+          <span class="fb-badge" :class="state.savedTask.status === 'IN_PROGRESS' ? 'fb-badge-success' : state.savedTask.status === 'CANCELLED' ? 'fb-badge-danger' : ''">{{ statusLabels[state.savedTask.status] || state.savedTask.status }}</span>
+          <button class="fb-button fb-button-secondary" :disabled="locked" @click="copying = true">复制为新草稿</button>
+        </div>
+      </div>
+      <ManualTask v-if="copying" :owner="state.user.id" :source="state.savedTask" @close="copying = false"
+        @saved="router.push({ name: 'focusbuddy-task', params: { taskId: $event } })" />
       <h2 id="saved-task-title" class="fp-detail-title">{{ state.savedTask.title }}</h2>
       <p class="fp-muted">创建于 {{ formatTaskDate(state.savedTask.createdAt) }}</p>
-      <div class="fp-panel-heading">
+      <div class="fp-panel-heading fp-deadline-bar">
         <DeadlineLabel :deadline="state.savedTask.deadlineAt" :actionable="!terminal" />
         <DeadlineEditor v-if="!terminal" :deadline="state.savedTask.deadlineAt" label="编辑任务截止时间"
           :disabled="locked" @save="workspace.updateDeadline(null, $event)" />
@@ -112,11 +125,22 @@ async function confirmAction() {
       <ol id="steps" class="fp-step-list">
         <li v-for="(step, index) in sortedSteps" :key="step.id">
           <button class="fp-step-check" :disabled="locked || terminal || step.status === 'COMPLETED'"
-            :aria-label="(step.status === 'COMPLETED' ? '已完成：' : '完成步骤：') + step.description" @click="workspace.completeStep(step.id)">
+            :aria-label="(step.status === 'COMPLETED' ? '已完成：' : '完成步骤：') + step.description" @click="stepConfirmation = step.id">
             <WorkspaceIcon v-if="step.status === 'COMPLETED'" name="check" /><span v-else>{{ step.stepOrder }}</span>
           </button>
           <div class="fp-step-content">
             <span :class="{ 'fp-completed-text': step.status === 'COMPLETED' }">{{ step.description }}</span>
+            <div v-if="!terminal && step.status === 'TODO'" class="fp-actions">
+              <RouterLink class="fb-button fb-button-secondary" :to="{ path: '/focusbuddy/focus', query: { taskId: String(state.savedTask.id), stepId: String(step.id) } }">去专注</RouterLink>
+              <RouterLink class="fb-link" :to="{ name: 'focusbuddy-assistant', query: { helpTask: String(state.savedTask.id), helpStep: String(step.id) } }">我卡住了</RouterLink>
+              <div v-if="stepConfirmation === step.id" class="fp-confirm" role="group" aria-label="确认完成步骤">
+                <p>完成后暂不能撤回</p>
+                <div class="fp-actions">
+                  <button class="fb-button fb-button-secondary" :disabled="locked" @click="stepConfirmation = null">取消</button>
+                  <button class="fb-button fb-button-primary" :disabled="locked" @click="stepConfirmation = null; workspace.completeStep(step.id)">确认完成步骤</button>
+                </div>
+              </div>
+            </div>
             <p class="fp-caption"><DeadlineLabel :deadline="step.deadlineAt" :actionable="!terminal && step.status === 'TODO'" /></p>
             <p v-if="afterDeadline(step.deadlineAt, state.savedTask.deadlineAt)" class="fp-caption">此步骤晚于任务截止时间。</p>
             <DeadlineEditor v-if="!terminal" :deadline="step.deadlineAt" :task-deadline="state.savedTask.deadlineAt"
@@ -129,18 +153,21 @@ async function confirmAction() {
       </ol>
       <div v-if="!terminal" class="fp-separated"><h3>任务操作</h3><div class="fp-actions"><RouterLink class="fb-button fb-button-primary" :to="{ path: '/focusbuddy/focus', query: { taskId: String(state.savedTask.id) } }">为此任务安排专注</RouterLink><button class="fb-button fb-button-secondary" :disabled="locked" @click="confirming = 'completeTask'">标记任务完成</button><button class="fb-button" :disabled="locked" @click="confirming = 'cancelTask'">取消任务</button></div><div v-if="confirming" class="fp-confirm" role="group" aria-label="确认任务操作"><p>{{ confirming === 'completeTask' ? '确认完成这项任务？尚未完成的微步骤会保留原状态，专注会话不会自动结束。' : '确认取消这项任务？若有未结束的专注会话，请先处理该会话。' }}</p><div class="fp-actions"><button class="fb-button fb-button-secondary" :disabled="locked" @click="confirming = ''">返回</button><button class="fb-button fb-button-primary" :disabled="locked" @click="confirmAction">{{ confirming === 'completeTask' ? '确认完成任务' : '确认取消任务' }}</button></div></div></div>
       <p v-else class="fp-caption">任务已{{ state.savedTask.status === 'COMPLETED' ? '完成' : '取消' }}，当前为只读状态。</p>
-      <section class="fp-separated" aria-labelledby="task-feedback-title" :aria-busy="feedbackBusy"><div class="fp-panel-heading"><h3 id="task-feedback-title">用户自述反馈</h3><button class="fb-button fb-button-secondary" :disabled="feedbackBusy || locked" @click="loadFeedback">刷新反馈</button></div><p v-if="feedbackBusy" role="status">正在读取反馈…</p><p v-if="feedbackError" class="fp-inline-feedback" role="alert">{{ feedbackError }}</p><p v-if="feedbackLoaded && !feedback.length" class="fp-caption">此任务还没有自述反馈。</p><ul class="fp-task-feedback"><li v-for="row in feedback" :key="row.id"><p>用户自述{{ row.reportedStarted ? '已启动' : '未启动' }} · {{ formatHistoryTime(row.createdAt) }}</p><p class="fp-caption">{{ row.sessionId ? '关联了一次专注' : '未关联专注' }}</p><RouterLink :to="{ name: 'focusbuddy-history', query: { taskId: String(state.savedTask.id), eventId: row.id } }">查看记录详情</RouterLink></li></ul><RouterLink :to="{ name: 'focusbuddy-history', query: { taskId: String(state.savedTask.id) } }">查看此任务的历史与统计</RouterLink></section>
-      <div class="fp-actions fp-separated"><button class="fb-button fb-button-secondary" :disabled="locked" @click="confirming = ''; workspace.open(route.params.taskId)">刷新任务</button><RouterLink class="fb-button" :to="{ name: 'focusbuddy-tasks' }">返回任务列表</RouterLink></div>
+      <section class="fp-separated" aria-labelledby="task-feedback-title" :aria-busy="feedbackBusy"><div class="fp-panel-heading"><h3 id="task-feedback-title">用户自述反馈</h3><button class="fb-button fb-button-secondary" :disabled="feedbackBusy || locked" @click="loadFeedback">刷新反馈</button></div><p v-if="feedbackBusy" role="status">正在读取反馈…</p><p v-if="feedbackError" class="fp-inline-feedback" role="alert">{{ feedbackError }}</p><p v-if="feedbackLoaded && !feedback.length" class="fp-caption">此任务还没有自述反馈。</p><ul class="fp-task-feedback"><li v-for="row in feedback" :key="row.id"><p>用户自述{{ row.reportedStarted ? '已启动' : '未启动' }} · {{ formatHistoryTime(row.createdAt) }}</p><p class="fp-caption">{{ row.sessionId ? '关联了一次专注' : '未关联专注' }}</p><p class="fp-feedback-link"><RouterLink class="fb-link" :to="{ name: 'focusbuddy-history', query: { taskId: String(state.savedTask.id), eventId: row.id } }">查看记录详情</RouterLink></p></li></ul><div class="fp-actions"><RouterLink class="fb-link" :to="{ name: 'focusbuddy-history', query: { taskId: String(state.savedTask.id) } }">查看此任务的历史与统计</RouterLink></div></section>
+      <div class="fp-actions fp-separated"><button class="fb-button fb-button-secondary" :disabled="locked" @click="confirming = ''; workspace.open(route.params.taskId)">刷新任务</button><RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-tasks' }">返回任务列表</RouterLink></div>
     </section>
   </div>
 </template>
 
 <style scoped>
+.fp-deadline-bar { margin-top: 14px; flex-wrap: wrap; font-size: 13px; color: var(--fb-text-muted); }
 .fp-step-content { min-width: 0; overflow-wrap: anywhere; }
-.fp-order-rules { margin-block: 12px; overflow-wrap: anywhere; }
-.fp-order-rules summary { cursor: pointer; }
-.fp-order-rules fieldset { display: grid; gap: 8px; border: 0; margin: 0; padding: 0; }
+.fp-order-rules { margin-block: 14px; overflow-wrap: anywhere; font-size: 13px; }
+.fp-order-rules summary { cursor: pointer; font-weight: 500; }
+.fp-order-rules fieldset { display: grid; gap: 8px; border: 0; margin: 10px 0 0; padding: 0; }
+.fp-order-rules label { display: flex; align-items: flex-start; gap: 8px; }
 .fp-order-rules button { justify-self: start; }
-.fp-task-feedback { list-style: none; padding: 0; }
+.fp-task-feedback { list-style: none; padding: 0; margin-top: 8px; }
 .fp-task-feedback li { padding: 16px 0; border-bottom: 1px solid var(--fb-border); overflow-wrap: anywhere; }
+.fp-feedback-link { margin-top: 8px; font-size: 13px; }
 </style>

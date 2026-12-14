@@ -107,7 +107,7 @@ class FocusBuddyChatJobIT {
         assertThat(jdbc.queryForObject("show server_version_num", Integer.class)).isBetween(160000, 169999);
         var ddl = new PathMatchingResourcePatternResolver().getResources("classpath:db/focusbuddy/V*.sql");
         Arrays.sort(ddl, Comparator.comparing(Resource::getFilename));
-        assertThat(ddl).hasSize(17);
+        assertThat(ddl).hasSize(18);
         new ResourceDatabasePopulator(Arrays.copyOf(ddl, 14)).execute(source);
         long legacy = jdbc.queryForObject("INSERT INTO focusbuddy.app_user(display_name) VALUES ('Legacy') RETURNING id", Long.class);
         UUID legacyJob = UUID.randomUUID();
@@ -119,7 +119,7 @@ class FocusBuddyChatJobIT {
                 INSERT INTO focusbuddy.ai_job_user_admission(job_id,user_id,operation,claim_owner,status,expires_at)
                 VALUES (?,?,'TASK_SUGGESTION',?,'CLAIMED',clock_timestamp() + interval '1 minute')
                 """, legacyJob, legacy, UUID.randomUUID());
-        new ResourceDatabasePopulator(ddl[14], ddl[15], ddl[16]).execute(source);
+        new ResourceDatabasePopulator(Arrays.copyOfRange(ddl, 14, ddl.length)).execute(source);
         assertThat(jdbc.queryForObject("SELECT status FROM focusbuddy.ai_job_user_admission WHERE job_id = ?", String.class, legacyJob))
                 .isEqualTo("CLAIMED");
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(redis("PING")).isEqualTo("PONG"));
@@ -161,6 +161,64 @@ class FocusBuddyChatJobIT {
         CALLS.set(0);
         SCRIPT.set((exchange, round) -> finalReply(exchange, FINAL));
         reset(appA.getBean(FocusBuddyAgent.class));
+    }
+
+    @Test
+    void helpUsesOwnedProgressAndBindsJobToSelectedStep() throws Exception {
+        var task = ok(ownerA.write("POST", "/tasks", """
+                {"title":"Experiment","category":"study","steps":["Collect data","Compare values"]}
+                """, UUID.randomUUID().toString()));
+        long id = task.path("id").asLong();
+        long first = task.path("steps").get(0).path("id").asLong();
+        long second = task.path("steps").get(1).path("id").asLong();
+        ok(ownerA.write("POST", "/tasks/" + id + "/steps/" + first + "/complete", ""));
+        long session = ok(ownerA.write("POST", "/tasks/" + id + "/sessions",
+                "{\"stepId\":" + second + ",\"durationSeconds\":1200}", UUID.randomUUID().toString())).path("id").asLong();
+        var body = """
+                {"message":"I am stuck","context":{"taskId":%d,"stepId":%d,"sessionId":%d}}
+                """.formatted(id, second, session);
+        var prompt = new java.util.concurrent.atomic.AtomicReference<String>();
+        SCRIPT.set((exchange, round) -> {
+            prompt.set(new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+            finalReply(exchange, FINAL);
+        });
+        UUID key = UUID.randomUUID();
+        var result = done(post(ownerA, STREAM, body, key));
+        assertThat(result.path("reply").asText()).isEqualTo("Open the notes.");
+        assertThat(result.path("toolResults").size()).isOne();
+        var summary = result.path("toolResults").get(0).path("result");
+        assertThat(summary.path("task").path("completedStepCount").asInt()).isOne();
+        assertThat(summary.path("session").path("id").asLong()).isEqualTo(session);
+        assertThat(summary.toString()).doesNotContain("Collect data", "Compare values");
+        assertThat(prompt.get()).contains("Collect data", "COMPLETED", "Compare values", "selectedStepId")
+                .doesNotContain("create_micro_task");
+        assertThat(ok(post(ownerB, CHAT, body, key))).isEqualTo(result);
+        error(post(ownerB, CHAT, body.replace("\"stepId\":" + second, "\"stepId\":" + first), key),
+                409, "IDEMPOTENCY_KEY_REUSED");
+        error(post(other, CHAT, body, UUID.randomUUID()), 503, "EVIDENCE_UNAVAILABLE");
+        ok(ownerA.write("POST", "/sessions/" + session + "/end", ""));
+        error(post(ownerA, CHAT, body, key), 410, "CHAT_RESULT_UNAVAILABLE");
+        assertThat(CALLS.get()).isOne();
+    }
+
+    @Test
+    void helpRejectsCandidateCallsAndInvalidatesAnAnswerWhenTheStepFinishes() throws Exception {
+        var task = ok(ownerA.write("POST", "/tasks", """
+                {"title":"Analysis","category":"study","steps":["Open notes","Write text"]}
+                """, UUID.randomUUID().toString()));
+        long id = task.path("id").asLong();
+        long step = task.path("steps").get(0).path("id").asLong();
+        var body = """
+                {"message":"Break this down","context":{"taskId":%d,"stepId":%d}}
+                """.formatted(id, step);
+        SCRIPT.set((exchange, round) -> tool(exchange, "create_micro_task", TASK, round));
+        error(post(ownerA, CHAT, body, UUID.randomUUID()), 502, "TOOL_NOT_ALLOWED");
+        SCRIPT.set((exchange, round) -> {
+            ok(ownerB.write("POST", "/tasks/" + id + "/steps/" + step + "/complete", ""));
+            finalReply(exchange, FINAL);
+        });
+        error(post(ownerA, CHAT, body, UUID.randomUUID()), 503, "EVIDENCE_UNAVAILABLE");
+        assertThat(CALLS.get()).isEqualTo(2);
     }
 
     @ParameterizedTest
@@ -708,6 +766,8 @@ class FocusBuddyChatJobIT {
                 "--focusbuddy.expiry.enabled=false", "--focusbuddy.wechat.enabled=false", "--focusbuddy.redis.enabled=true",
                 "--spring.data.redis.host=" + TOXIPROXY.getHost(), "--spring.data.redis.port=" + TOXIPROXY.getMappedPort(PROXY_PORT),
                 "--spring.data.redis.password=" + PASSWORD, "--spring.data.redis.timeout=300ms",
+                // The timeout fixture holds the provider open for 30s. Expire the agent before that disconnect.
+                "--focusbuddy.agent.timeout-seconds=25",
                 "--spring.ai.dashscope.api-key=focusbuddy-r2a-local-fixture",
                 "--spring.ai.dashscope.chat.api-key=focusbuddy-r2a-local-fixture",
                 "--spring.ai.dashscope.chat.base-url=http://127.0.0.1:" + provider.getAddress().getPort(),

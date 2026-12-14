@@ -1,17 +1,21 @@
 <script setup>
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import api, { readCurrentUser } from '../../api/focusbuddy.js'
+import { LOCAL_OPTIONS } from '../../composables/localOptions.js'
+import { scheduleItems, checkWindows, suggestWindow, makeTemplate, previewTemplate } from '../../constants/scheduleWindows.js'
 import DatePicker from '../../components/focusbuddy/DatePicker.vue'
 import DateTimePicker from '../../components/focusbuddy/DateTimePicker.vue'
 import ScheduleTimeline from '../../components/focusbuddy/ScheduleTimeline.vue'
 import { SCHEDULE_REMINDERS } from '../../composables/useScheduleReminders.js'
 import { canApplyScheduleView, createScheduleJobs } from '../../composables/scheduleJobs.js'
 import { formatHistoryTime, isBusinessId, scheduleFeedbackSource } from '../../constants/focusbuddy.js'
-import { scheduleBlockKey, scheduleDiff, scheduleInstant, scheduleLocalTime } from '../../constants/scheduleTime.js'
+import { moveFeedbackBlock, scheduleBlockKey, scheduleDiff, scheduleInstant, scheduleLocalTime } from '../../constants/scheduleTime.js'
 
 const route = useRoute()
 const router = useRouter()
+const local = inject(LOCAL_OPTIONS)
+const templatePreview = ref([])
 const reminders = inject(SCHEDULE_REMINDERS)
 const reminderState = reminders.state
 const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
@@ -46,15 +50,45 @@ let readToken = 0
 let fromRouteApplied = false
 let feedbackRequest
 
-const dirty = computed(() => windowsDirty.value || localBlocks.value !== null || editing.value !== null || estimateDirty.value)
-const windowsLocked = computed(() => busy.value || localBlocks.value !== null || !!editing.value)
-const blocksLocked = computed(() => busy.value || windowsDirty.value || !!staleFeedbackDraft.value || !view.value?.windows.length)
+const targetChanged = ref(false)
+const editingBlock = computed(() => !!(editing.value || starts.value || ends.value || targetChanged.value))
+const dirty = computed(() => windowsDirty.value || localBlocks.value !== null || editingBlock.value || estimateDirty.value)
+const leaveDialog = ref(null)
+let resolveLeave
+function finishLeave(leave) {
+  leaveDialog.value?.close()
+  resolveLeave?.(leave)
+  resolveLeave = null
+}
+function guardLeave(to) {
+  if (!dirty.value || ['focusbuddy-login', 'focusbuddy-access'].includes(to.name)) {
+    finishLeave(false)
+    return true
+  }
+  finishLeave(false)
+  leaveDialog.value.showModal()
+  return new Promise(resolve => { resolveLeave = resolve })
+}
+onBeforeRouteLeave(guardLeave)
+onBeforeRouteUpdate(async to => {
+  if (!await guardLeave(to)) return false
+  if (dirty.value) resetLocal()
+  return true
+})
+function preventClose(event) {
+  event.preventDefault()
+  event.returnValue = true
+}
+watch(dirty, value => {
+  if (value) window.addEventListener('beforeunload', preventClose)
+  else window.removeEventListener('beforeunload', preventClose)
+})
+const windowsLocked = computed(() => busy.value || estimateDirty.value || localBlocks.value !== null || editingBlock.value)
+const blocksLocked = computed(() => busy.value || estimateDirty.value || windowsDirty.value || !!staleFeedbackDraft.value || !view.value?.windows.length)
 const zone = computed(() => view.value?.zone || browserZone)
 const regeneratingAi = computed(() => !!scheduleJobs &&
   (scheduleJobPending.value || completedAiDate.value === date.value || view.value?.draft?.source === 'QWEN'))
-const options = computed(() => (view.value?.tasks || []).flatMap(({ task, steps }) => [
-  task, ...steps.map(step => ({ ...step, label: `${task.label} · ${step.label}` }))
-]))
+const options = computed(() => scheduleItems(view.value?.tasks || []))
 const eligible = computed(() => options.value.filter(item => item.eligible))
 const locked = computed(() => new Set((view.value?.locked || []).map(scheduleBlockKey)))
 const working = computed(() => localBlocks.value ?? view.value?.draft?.blocks ?? view.value?.confirmed ?? [])
@@ -65,6 +99,24 @@ const draftFeedbackId = computed(() => {
 })
 const staleFeedbackDraft = computed(() => feedbackDraft.value &&
   (!feedbackDraft.value.feedbackTarget || feedbackDraft.value.basis !== view.value.basis))
+const draftLocks = computed(() => {
+  const keys = new Set(locked.value)
+  if (feedbackDraft.value) {
+    for (const block of working.value) {
+      if (!feedbackDraft.value.feedbackTarget || refKey(block.ref) !== refKey(feedbackDraft.value.feedbackTarget)) {
+        keys.add(scheduleBlockKey(block))
+      }
+    }
+  }
+  return keys
+})
+const movingBlock = computed(() => working.value.find(block => scheduleBlockKey(block) === editing.value))
+watch(starts, value => {
+  if (!feedbackDraft.value || !movingBlock.value) return
+  try {
+    ends.value = wall(moveFeedbackBlock(movingBlock.value, feedbackDraft.value.feedbackTarget, scheduleInstant(value, zone.value)).endsAt)
+  } catch { ends.value = '' }
+})
 const preview = computed(() => view.value?.update?.blocks ?? working.value)
 const diff = computed(() => scheduleDiff(
   (view.value?.update ? view.value.draft?.blocks : null) ?? view.value?.confirmed ?? [], preview.value
@@ -173,7 +225,11 @@ async function run(action, payload, message) {
     const result = await api.changeSchedule(date.value, {
       action, version: view.value.version, basis: view.value.basis, zone: zone.value, ...payload
     }, { signal: controller.signal })
-    if (action === 'WINDOWS') windowsDirty.value = false
+    if (action === 'WINDOWS') {
+      windowsDirty.value = false
+      templatePreview.value = []
+      if (result.windows.length) local.save('template', makeTemplate(result.windows, date.value, result.zone))
+    }
     if (action !== 'WINDOWS' && action !== 'REJECT_UPDATE') {
       localBlocks.value = null
       clearEditor()
@@ -246,23 +302,45 @@ function generateFeedback() {
 async function refreshPage(quiet = false) {
   await Promise.all([load(quiet), loadSelectedFeedback()])
 }
-function addWindow() {
-  windows.value.push({ starts: date.value + 'T09:00', ends: date.value + 'T12:00' })
-  windowsDirty.value = true
+const blockedBy = computed(() => windowsDirty.value ? ['windows', '可用时段']
+  : editingBlock.value ? ['blocks', '时间块编辑'] : localBlocks.value !== null ? ['blocks', '本地草稿']
+    : estimateDirty.value ? ['estimate', '预计时长'] : null)
+function locate() {
+  const panel = document.getElementById('schedule-' + blockedBy.value[0])
+  if (panel.tagName === 'DETAILS') panel.open = true
+  panel.scrollIntoView({ block: 'center' })
+}
+function addWindow(preset = 'next') {
+  error.value = ''
+  try {
+    const slot = suggestWindow(date.value, zone.value, windows.value.map(windowPayload), preset)
+    appendWindows([slot])
+  } catch (failure) { report(failure) }
+}
+function appendWindows(rows) {
+  try {
+    checkWindows([...windows.value, ...rows].map(windowPayload), date.value, zone.value)
+    windows.value.push(...rows)
+    windowsDirty.value = true
+    templatePreview.value = []
+    error.value = ''
+  } catch (failure) { report(failure) }
 }
 function saveWindows() {
   try {
-    return run('WINDOWS', { windows: windows.value.map(windowPayload) }, '可用时段已保存。')
-  } catch (failure) {
-    report(failure)
-  }
+    const slots = checkWindows(windows.value.map(windowPayload), date.value, zone.value)
+    return run('WINDOWS', { windows: slots }, '可用时段已保存。')
+  } catch (failure) { report(failure) }
 }
 function clearEditor() {
+  targetChanged.value = false
+  target.value = 'break'
   starts.value = ''
   ends.value = ''
   editing.value = null
 }
 function editBlock(block) {
+  if (blocksLocked.value || draftLocks.value.has(scheduleBlockKey(block))) return
   editing.value = scheduleBlockKey(block)
   target.value = refKey(block.ref)
   starts.value = wall(block.startsAt)
@@ -270,17 +348,21 @@ function editBlock(block) {
   document.getElementById('schedule-block-target')?.focus()
 }
 function removeBlock(block) {
+  if (feedbackDraft.value) return
   localBlocks.value = working.value.filter(row => scheduleBlockKey(row) !== scheduleBlockKey(block))
   if (editing.value === scheduleBlockKey(block)) clearEditor()
 }
 function applyBlock() {
+  if (blocksLocked.value || (feedbackDraft.value && !movingBlock.value)) return
   error.value = ''
   try {
-    const ref = target.value === 'break' ? null : eligible.value.find(item => refKey(item.ref) === target.value)?.ref
+    const ref = feedbackDraft.value ? movingBlock.value.ref : target.value === 'break' ? null : eligible.value.find(item => refKey(item.ref) === target.value)?.ref
     if (ref === undefined) throw new Error('请选择一项待执行任务、微步骤或休息。')
     const original = working.value.find(block => scheduleBlockKey(block) === editing.value)
     const startsAt = original && starts.value === wall(original.startsAt) ? original.startsAt : scheduleInstant(starts.value, zone.value)
-    const endsAt = original && ends.value === wall(original.endsAt) ? original.endsAt : scheduleInstant(ends.value, zone.value)
+    const endsAt = feedbackDraft.value
+      ? moveFeedbackBlock(original, feedbackDraft.value.feedbackTarget, startsAt).endsAt
+      : original && ends.value === wall(original.endsAt) ? original.endsAt : scheduleInstant(ends.value, zone.value)
     if (Date.parse(endsAt) <= Date.parse(startsAt)) throw new Error('结束时间须晚于开始时间。')
     const next = working.value.filter(block => scheduleBlockKey(block) !== editing.value)
     if (next.some(block => Date.parse(block.startsAt) < Date.parse(endsAt) && Date.parse(startsAt) < Date.parse(block.endsAt))) {
@@ -314,6 +396,7 @@ async function saveEstimate() {
   }
 }
 function resetLocal() {
+  templatePreview.value = []
   localBlocks.value = null
   windowsDirty.value = false
   estimateDirty.value = false
@@ -354,6 +437,8 @@ onMounted(() => {
   refreshTimer = window.setInterval(refresh, 15000)
 })
 onBeforeUnmount(() => {
+  finishLeave(false)
+  window.removeEventListener('beforeunload', preventClose)
   controller.abort()
   scheduleJobRequest?.abort()
   feedbackRequest?.abort()
@@ -364,6 +449,14 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="fp-page schedule-page" :aria-busy="busy">
+    <dialog ref="leaveDialog" class="fb-dialog" aria-labelledby="leave-heading" @cancel.prevent="finishLeave(false)">
+      <h2 id="leave-heading">日程有未保存的修改</h2>
+      <p>离开后，本页未保存的时段、时间块和估时将丢失。</p>
+      <div class="fp-actions">
+        <button autofocus class="fb-button fb-button-primary" @click="finishLeave(false)">留下继续编辑</button>
+        <button class="fb-button fb-button-secondary" @click="finishLeave(true)">放弃并离开</button>
+      </div>
+    </dialog>
     <header class="fp-page-heading">
       <div><h1>每日日程</h1><p>按任务和微步骤顺序规划时间，在确认前核对每一项安排。</p></div>
       <RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-tasks' }">查看任务顺序</RouterLink>
@@ -371,172 +464,208 @@ onBeforeUnmount(() => {
     <div class="fp-actions schedule-controls">
       <DatePicker v-model="date" label="日期" min="1900-01-01" max="9998-12-31" :disabled="busy || dirty" />
       <button type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty" @click="refreshPage()">刷新日程</button>
+      <button v-if="blockedBy" type="button" class="fb-button fb-button-secondary" @click="locate">定位未保存的{{ blockedBy[1] }}</button>
       <button v-if="dirty" type="button" class="fb-button fb-button-secondary" :disabled="busy" @click="resetLocal">放弃本页未保存编辑</button>
     </div>
+    <p v-if="blockedBy" role="status" class="fp-caption">请先保存或放弃{{ blockedBy[1] }}，再切换日期、刷新或生成安排。</p>
     <p v-if="busy" role="status">正在处理日程…</p>
-    <p v-if="notice" role="status" class="fp-inline-feedback">{{ notice }}</p>
+    <p v-if="notice" role="status" class="fp-inline-feedback is-success">{{ notice }}</p>
     <p v-if="error" role="alert" class="fp-inline-feedback">{{ error }}</p>
 
-    <section v-if="route.query.feedbackEventId !== undefined" class="fp-panel" :aria-busy="feedbackLoading">
-      <h2>按反馈补排</h2>
-      <p v-if="feedbackLoading" role="status">正在核验所选反馈…</p>
-      <p v-if="feedbackError" role="alert" class="fp-inline-feedback">{{ feedbackError }}</p>
-      <template v-if="selectedFeedback">
-        <p class="fp-caption">用户自述未启动 · {{ formatHistoryTime(selectedFeedback.time) }}</p>
-        <p>关联任务：<RouterLink :to="{ name: 'focusbuddy-task', params: { taskId: selectedFeedback.taskId } }">{{ selectedFeedback.title }}</RouterLink></p>
-        <p v-if="view && !view.windows.length" class="fp-caption">请先为所选日期保存可用时段。</p>
-        <button type="button" class="fb-button fb-button-primary" :disabled="busy || dirty || !!staleFeedbackDraft || !view?.windows.length"
-          @click="generateFeedback">{{ feedbackDraft ? '重新生成补排草稿' : '生成补排草稿' }}</button>
-      </template>
-      <RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-history', query: selectedFeedback ? { taskId: selectedFeedback.taskId, eventId: selectedFeedback.id } : {} }">
-        {{ selectedFeedback ? '查看原反馈' : '返回历史记录' }}
-      </RouterLink>
-    </section>
+    <div class="schedule-layout">
+      <div class="schedule-main">
+        <section v-if="route.query.feedbackEventId !== undefined" class="fp-panel" :aria-busy="feedbackLoading">
+          <h2>按反馈补排</h2>
+          <p v-if="feedbackLoading" role="status">正在核验所选反馈…</p>
+          <p v-if="feedbackError" role="alert" class="fp-inline-feedback">{{ feedbackError }}</p>
+          <template v-if="selectedFeedback">
+            <p class="fp-caption">用户自述未启动 · {{ formatHistoryTime(selectedFeedback.time) }}</p>
+            <p class="schedule-feedback-task">关联任务：<RouterLink class="fb-link" :to="{ name: 'focusbuddy-task', params: { taskId: selectedFeedback.taskId } }">{{ selectedFeedback.title }}</RouterLink></p>
+            <p class="fp-caption">同日不重复安排同一目标。若原步骤已有安排，系统会尝试其他可排步骤，请核对草稿中的实际新增目标。</p>
+            <p v-if="view && !view.windows.length" class="fp-caption">请先为所选日期保存可用时段。</p>
+          </template>
+          <div class="fp-actions">
+            <button v-if="selectedFeedback" type="button" class="fb-button fb-button-primary" :disabled="busy || dirty || !!staleFeedbackDraft || !view?.windows.length"
+              @click="generateFeedback">{{ feedbackDraft ? '重新生成补排草稿' : '生成补排草稿' }}</button>
+            <RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-history', query: selectedFeedback ? { taskId: selectedFeedback.taskId, eventId: selectedFeedback.id } : {} }">
+              {{ selectedFeedback ? '查看原反馈' : '返回历史记录' }}
+            </RouterLink>
+          </div>
+        </section>
 
-    <template v-if="view">
-      <section class="fp-panel">
-        <h2>站内提醒</h2>
-        <p class="fp-caption">设置本账号已确认日程的提醒时间。打开 FocusBuddy 网页时会自动检查。</p>
-        <label class="schedule-lead">提醒时间
-          <select :value="reminderState.leadMinutes ?? ''" :disabled="!reminderState.available || reminderState.busy || reminderState.leadMinutes === null"
-            @change="changeReminderLead">
-            <option value="" disabled>等待读取设置</option>
-            <option :value="0">到点提醒</option>
-            <option v-for="minutes in [5, 10, 15]" :key="minutes" :value="minutes">提前 {{ minutes }} 分钟</option>
-          </select>
-        </label>
-        <p v-if="reminderState.error || reminderState.readFailed" class="fp-caption" role="status">{{ reminderState.error || '暂时无法读取提醒设置，稍后自动重试。' }}</p>
-      </section>
-      <section class="fp-panel">
-        <h2>可用时段</h2>
-        <p class="fp-caption">时段从所选日期开始。跨午夜时，将结束日期选为次日。</p>
-        <form @submit.prevent="saveWindows">
-          <fieldset :disabled="windowsLocked">
-            <div v-for="(slot, index) in windows" :key="index" class="schedule-fields">
-              <DateTimePicker v-model="slot.starts" :label="`时段 ${index + 1} 开始`" :disabled="windowsLocked"
-                :show-presets="false" :clearable="false" :default-date="date" @update:model-value="windowsDirty = true" />
-              <DateTimePicker v-model="slot.ends" :label="`时段 ${index + 1} 结束`" :disabled="windowsLocked"
-                :show-presets="false" :clearable="false" :default-date="date" @update:model-value="windowsDirty = true" />
-              <button type="button" class="fb-button fb-button-secondary" @click="windows.splice(index, 1); windowsDirty = true">移除此时段</button>
-            </div>
+        <template v-if="view">
+          <section class="fp-panel">
+            <h2>已确认时间轴</h2>
+            <p v-if="locked.size" class="fp-caption">已到计划开始时间、已完成或关联进行中专注的时间块会保留。</p>
+            <ScheduleTimeline :items="options" :blocks="view.confirmed" :date="date" :zone="zone" :label-for="labelFor" :locked="locked" />
+            <template v-if="view.carryovers.length">
+              <h3 class="schedule-subhead">与当天时段相交的其他已确认日程</h3>
+              <ScheduleTimeline :items="options" :blocks="view.carryovers" :date="date" :zone="zone" :label-for="labelFor" />
+            </template>
+          </section>
+
+          <section class="fp-panel" id="schedule-blocks">
+            <div class="fp-panel-heading"><h2>日程草稿与编辑</h2><span v-if="view.draft" class="fb-badge">{{ sourceLabels[view.draft.source] }}</span></div>
+            <template v-if="feedbackDraft">
+              <p class="fp-caption">
+                本次新增目标来自未启动反馈。
+                <RouterLink v-if="draftFeedbackId" class="fb-link" :to="{ name: 'focusbuddy-history', query: { eventId: draftFeedbackId } }">查看原反馈</RouterLink>
+                · {{ labelFor(feedbackDraft.feedbackTarget ?? { taskId: feedbackDraft.feedback.taskId }) }}
+              </p>
+              <p v-if="staleFeedbackDraft" class="fp-caption fp-alert-text" role="status">补排依据已变化，请放弃草稿后重新生成。</p>
+              <p v-else class="fp-caption">本次补排只可调整新增时间块的开始时间，时长和其他时间块须保留。</p>
+            </template>
             <div class="fp-actions">
-              <button type="button" class="fb-button fb-button-secondary" :disabled="windows.length >= 12" @click="addWindow">添加可用时段</button>
-              <button type="submit" class="fb-button fb-button-primary" :disabled="!windowsDirty">保存可用时段</button>
+              <button type="button" class="fb-button fb-button-primary" :disabled="busy || dirty || !view.windows.length"
+                @click="run('GENERATE', { ai: true })">{{ regeneratingAi ? '重新生成 AI 日程草稿' : '生成 AI 日程草稿' }}</button>
+              <button v-if="scheduleJobPending" type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty"
+                @click="runAiSchedule(true)">查询或重试这次生成</button>
+              <button type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty || !view.windows.length" @click="run('GENERATE', { ai: false })">按规则生成草稿</button>
+              <button v-if="feedbackDraft" type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty"
+                @click="run('REJECT_UPDATE', {}, '已保留原安排。')">放弃本次补排</button>
+              <button v-else-if="view.draft" type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty" @click="run('DISCARD', {}, '草稿已丢弃。')">丢弃已保存草稿</button>
             </div>
-          </fieldset>
-        </form>
-      </section>
+            <ScheduleTimeline :blocks="working" :date="date" :zone="zone" :label-for="labelFor" :locked="draftLocks" :move-only="!!feedbackDraft"
+              editable :disabled="busy || estimateDirty || windowsDirty || !!staleFeedbackDraft" @edit="editBlock" @remove="removeBlock" />
+            <form v-if="!feedbackDraft || editing" class="schedule-block-form" aria-label="编辑时间块" @submit.prevent="applyBlock">
+              <fieldset class="schedule-fields" :disabled="blocksLocked">
+                <label>安排内容
+                  <select id="schedule-block-target" v-model="target" :disabled="!!feedbackDraft" @change="targetChanged = true">
+                    <option value="break">休息</option>
+                    <option v-for="item in eligible" :key="refKey(item.ref)" :value="refKey(item.ref)">{{ item.label }}</option>
+                  </select>
+                </label>
+                <DateTimePicker v-model="starts" label="时间块开始" :disabled="blocksLocked" :show-presets="false" :clearable="false" :default-date="date" />
+                <DateTimePicker v-model="ends" label="时间块结束" :disabled="blocksLocked || !!feedbackDraft" :show-presets="false" :clearable="false" :default-date="date" />
+                <button type="submit" class="fb-button fb-button-secondary" :disabled="!starts || !ends">{{ editing ? '应用时间修改' : '添加时间块' }}</button>
+                <button v-if="editingBlock" type="button" class="fb-button fb-button-secondary" @click="clearEditor">取消编辑</button>
+              </fieldset>
+            </form>
+            <div class="fp-actions">
+              <button type="button" class="fb-button fb-button-secondary" :disabled="busy || estimateDirty || windowsDirty || !!staleFeedbackDraft || editingBlock || localBlocks === null"
+                @click="run('EDIT', { blocks: working }, '草稿已保存，刷新后可以继续编辑。')">保存草稿</button>
+              <button type="button" class="fb-button fb-button-primary" :disabled="busy || estimateDirty || windowsDirty || !!staleFeedbackDraft || editingBlock || (!view.draft && localBlocks === null)"
+                @click="run('CONFIRM', { blocks: working }, '日程已确认并保存。')">确认保存当前安排</button>
+            </div>
+          </section>
 
-      <section class="fp-panel">
-        <h2>已确认时间轴</h2>
-        <p v-if="locked.size" class="fp-caption">已到计划开始时间、已完成或关联进行中专注的时间块会保留。</p>
-        <ScheduleTimeline :blocks="view.confirmed" :date="date" :zone="zone" :label-for="labelFor" :locked="locked" />
-        <template v-if="view.carryovers.length">
-          <h3>与当天时段相交的其他已确认日程</h3>
-          <ScheduleTimeline :blocks="view.carryovers" :date="date" :zone="zone" :label-for="labelFor" />
+          <section v-if="view.update || ((feedbackDraft || view.confirmed.length) && hasDifferences)" class="fp-panel">
+            <h2>{{ feedbackDraft ? '补排差异预览' : view.update ? '重排预览' : '与已确认日程的差异' }}</h2>
+            <p v-if="view.update" class="fp-caption">日程依据已变化。请核对拟移除和拟新增的时间块。</p>
+            <div class="schedule-diff">
+              <div><h3>拟移除</h3><ScheduleTimeline :blocks="diff.removed" :date="date" :zone="zone" :label-for="labelFor" /></div>
+              <div><h3>拟新增</h3><ScheduleTimeline :blocks="diff.added" :date="date" :zone="zone" :label-for="labelFor" /></div>
+            </div>
+            <div v-if="view.update" class="fp-actions">
+              <button type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty" @click="run('REJECT_UPDATE', {}, '已保留原安排。')">保留原安排</button>
+              <button type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty" @click="run('EDIT', { blocks: preview }, '重排已存为可编辑草稿。')">采用为草稿</button>
+              <button type="button" class="fb-button fb-button-primary" :disabled="busy || dirty" @click="run('CONFIRM', { blocks: preview }, '重排结果已确认。')">确认更新日程</button>
+            </div>
+          </section>
         </template>
-      </section>
+      </div>
 
-      <section class="fp-panel">
-        <div class="fp-panel-heading"><h2>编辑与建议</h2><span v-if="view.draft" class="fp-caption">{{ sourceLabels[view.draft.source] }}</span></div>
-        <template v-if="feedbackDraft">
-          <p class="fp-caption">
-            补排依据为用户自述未启动。
-            <RouterLink v-if="draftFeedbackId" :to="{ name: 'focusbuddy-history', query: { eventId: draftFeedbackId } }">查看原反馈</RouterLink>
-            · {{ labelFor(feedbackDraft.feedbackTarget ?? { taskId: feedbackDraft.feedback.taskId }) }}
-          </p>
-          <p v-if="staleFeedbackDraft" class="fp-caption" role="status">补排依据已变化，请放弃草稿后重新生成。</p>
-          <p v-else class="fp-caption">本次补排只可调整新增时间块的开始时间，时长和其他时间块须保留。</p>
-        </template>
-        <div class="fp-actions">
-          <button type="button" class="fb-button fb-button-primary" :disabled="busy || dirty || !view.windows.length"
-            @click="run('GENERATE', { ai: true })">{{ regeneratingAi ? '重新生成 AI 日程草稿' : '生成 AI 日程草稿' }}</button>
-          <button v-if="scheduleJobPending" type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty"
-            @click="runAiSchedule(true)">查询或重试这次生成</button>
-          <button type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty || !view.windows.length" @click="run('GENERATE', { ai: false })">按规则生成草稿</button>
-          <button v-if="feedbackDraft" type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty"
-            @click="run('REJECT_UPDATE', {}, '已保留原安排。')">放弃本次补排</button>
-          <button v-else-if="view.draft" type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty" @click="run('DISCARD', {}, '草稿已丢弃。')">丢弃已保存草稿</button>
-        </div>
-        <ScheduleTimeline :blocks="working" :date="date" :zone="zone" :label-for="labelFor" :locked="locked"
-          editable :disabled="busy || windowsDirty || !!staleFeedbackDraft" @edit="editBlock" @remove="removeBlock" />
-        <form aria-label="编辑时间块" @submit.prevent="applyBlock">
-          <fieldset class="schedule-fields" :disabled="blocksLocked">
-            <label>安排内容
-              <select id="schedule-block-target" v-model="target">
-                <option value="break">休息</option>
-                <option v-for="item in eligible" :key="refKey(item.ref)" :value="refKey(item.ref)">{{ item.label }}</option>
-              </select>
-            </label>
-            <DateTimePicker v-model="starts" label="时间块开始" :disabled="blocksLocked" :show-presets="false" :clearable="false" :default-date="date" />
-            <DateTimePicker v-model="ends" label="时间块结束" :disabled="blocksLocked" :show-presets="false" :clearable="false" :default-date="date" />
-            <button type="submit" class="fb-button fb-button-secondary" :disabled="!starts || !ends">{{ editing ? '应用时间修改' : '添加时间块' }}</button>
-            <button v-if="editing" type="button" class="fb-button fb-button-secondary" @click="clearEditor">取消编辑</button>
-          </fieldset>
-        </form>
-        <div class="fp-actions">
-          <button type="button" class="fb-button fb-button-secondary" :disabled="busy || windowsDirty || !!staleFeedbackDraft || !!editing || localBlocks === null"
-            @click="run('EDIT', { blocks: working }, '草稿已保存，刷新后可以继续编辑。')">保存草稿</button>
-          <button type="button" class="fb-button fb-button-primary" :disabled="busy || windowsDirty || !!staleFeedbackDraft || !!editing || (!view.draft && localBlocks === null)"
-            @click="run('CONFIRM', { blocks: working }, '日程已确认并保存。')">确认保存当前安排</button>
-        </div>
-      </section>
+      <aside v-if="view" class="schedule-side">
+        <section class="fp-panel" id="schedule-windows">
+          <h2>可用时段</h2>
+          <p class="fp-caption">时段从所选日期开始。跨午夜时，将结束日期选为次日。</p>
+          <p class="fp-caption">日程时区 {{ zone }} · 起点避开已填写的时段，添加后可继续调整。</p>
+          <p v-if="local.state.limited" role="status">本机存储受限，常用时段仅本次有效。</p>
+          <form @submit.prevent="saveWindows">
+            <fieldset :disabled="windowsLocked">
+              <div class="fp-actions">
+                <button v-for="(label, preset) in { next: '接下来两小时', afternoon: '下午 14–17 点', evening: '今晚 19–21 点' }"
+                  :key="preset" type="button" class="fb-button fb-button-secondary" :disabled="windows.length >= 12" @click="addWindow(preset)">{{ label }}</button>
+                <button v-if="local.state.template.length" type="button" class="fb-button fb-button-secondary" @click="templatePreview = previewTemplate(local.state.template, date)">预览常用时段</button>
+              </div>
+              <div v-if="templatePreview.length" class="fp-confirm">
+                <p v-for="row in templatePreview" :key="row.starts">{{ row.starts.replace('T',' ') }} – {{ row.ends.replace('T',' ') }}</p>
+                <div class="fp-actions">
+                  <button class="fb-button fb-button-secondary" type="button" @click="appendWindows(templatePreview)">追加到当前时段</button>
+                  <button class="fb-button" type="button" @click="templatePreview = []">取消预览</button>
+                </div>
+              </div>
+              <div v-for="(slot, index) in windows" :key="index" class="schedule-fields schedule-window-row">
+                <DateTimePicker v-model="slot.starts" :label="`时段 ${index + 1} 开始`" :disabled="windowsLocked"
+                  :show-presets="false" :clearable="false" :default-date="date" @update:model-value="windowsDirty = true" />
+                <DateTimePicker v-model="slot.ends" :label="`时段 ${index + 1} 结束`" :disabled="windowsLocked"
+                  :show-presets="false" :clearable="false" :default-date="date" @update:model-value="windowsDirty = true" />
+                <button type="button" class="fb-button fb-button-secondary" @click="windows.splice(index, 1); windowsDirty = true">移除此时段</button>
+              </div>
+              <div class="fp-actions">
+                <button type="button" class="fb-button fb-button-secondary" :disabled="windows.length >= 12" @click="addWindow()">添加可用时段</button>
+                <button type="submit" class="fb-button fb-button-primary" :disabled="!windowsDirty">保存可用时段</button>
+              </div>
+            </fieldset>
+          </form>
+        </section>
 
-      <section v-if="view.update || ((feedbackDraft || view.confirmed.length) && hasDifferences)" class="fp-panel">
-        <h2>{{ feedbackDraft ? '补排差异预览' : view.update ? '重排预览' : '与已确认日程的差异' }}</h2>
-        <p v-if="view.update" class="fp-caption">日程依据已变化。请核对拟移除和拟新增的时间块。</p>
-        <div class="schedule-diff">
-          <div><h3>拟移除</h3><ScheduleTimeline :blocks="diff.removed" :date="date" :zone="zone" :label-for="labelFor" /></div>
-          <div><h3>拟新增</h3><ScheduleTimeline :blocks="diff.added" :date="date" :zone="zone" :label-for="labelFor" /></div>
-        </div>
-        <div v-if="view.update" class="fp-actions">
-          <button type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty" @click="run('REJECT_UPDATE', {}, '已保留原安排。')">保留原安排</button>
-          <button type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty" @click="run('EDIT', { blocks: preview }, '重排已存为可编辑草稿。')">采用为草稿</button>
-          <button type="button" class="fb-button fb-button-primary" :disabled="busy || dirty" @click="run('CONFIRM', { blocks: preview }, '重排结果已确认。')">确认更新日程</button>
-        </div>
-      </section>
+        <details class="fp-panel">
+          <summary>站内提醒 · {{ reminderState.leadMinutes == null ? '设置' : reminderState.leadMinutes ? '提前 ' + reminderState.leadMinutes + ' 分钟' : '到点提醒' }}</summary>
+          <p class="fp-caption">设置本账号已确认日程的提醒时间。打开 FocusBuddy 网页时会自动检查。</p>
+          <label class="schedule-lead">提醒时间
+            <select :value="reminderState.leadMinutes ?? ''" :disabled="!reminderState.available || reminderState.busy || reminderState.leadMinutes === null"
+              @change="changeReminderLead">
+              <option value="" disabled>等待读取设置</option>
+              <option :value="0">到点提醒</option>
+              <option v-for="minutes in [5, 10, 15]" :key="minutes" :value="minutes">提前 {{ minutes }} 分钟</option>
+            </select>
+          </label>
+          <p v-if="reminderState.error || reminderState.readFailed" class="fp-caption" role="status">{{ reminderState.error || '暂时无法读取提醒设置，稍后自动重试。' }}</p>
+        </details>
 
-      <section class="fp-panel">
-        <h2>未安排与时间冲突</h2>
-        <p v-if="view.update || view.draft" class="fp-caption">未安排项目按当前候选日程统计。</p>
-        <p v-if="!view.unplanned.length && !view.conflicts.length" class="fp-caption">暂无未安排项目或冲突。</p>
-        <ul v-if="view.unplanned.length">
-          <li v-for="item in view.unplanned" :key="refKey(item.ref)">{{ labelFor(item.ref) }} · {{ reasons[item.reason] }}</li>
-        </ul>
-        <ul v-if="view.conflicts.length">
-          <li v-for="(item, index) in view.conflicts" :key="index">冲突 · {{ labelFor(item.ref) }} · {{ reasons[item.reason] }}</li>
-        </ul>
-      </section>
+        <details class="fp-panel" :open="!!(view.unplanned.length || view.conflicts.length)">
+          <summary>未安排与时间冲突（{{ view.unplanned.length + view.conflicts.length }}）</summary>
+          <p v-if="view.update || view.draft" class="fp-caption">未安排项目按当前候选日程统计。</p>
+          <p v-if="!view.unplanned.length && !view.conflicts.length" class="fp-caption">暂无未安排项目或冲突。</p>
+          <ul v-if="view.unplanned.length" class="schedule-issue-list">
+            <li v-for="item in view.unplanned" :key="refKey(item.ref)">{{ labelFor(item.ref) }} · {{ reasons[item.reason] }}</li>
+          </ul>
+          <ul v-if="view.conflicts.length" class="schedule-issue-list">
+            <li v-for="(item, index) in view.conflicts" :key="index">冲突 · {{ labelFor(item.ref) }} · {{ reasons[item.reason] }}</li>
+          </ul>
+        </details>
 
-      <section class="fp-panel">
-        <h2>预计时长</h2>
-        <p class="fp-caption">未填写时，整项任务按 25 分钟，微步骤按 10 分钟。填写任务估时后，未单独估时的待执行步骤会分配剩余时长。</p>
-        <form @submit.prevent="saveEstimate">
-          <fieldset class="schedule-fields" :disabled="busy || windowsDirty || localBlocks !== null || !!editing">
-            <label>估时对象
-              <select v-model="estimateTarget" required>
-                <option value="">选择任务或微步骤</option>
-                <option v-for="item in eligible" :key="refKey(item.ref)" :value="refKey(item.ref)">{{ item.label }}</option>
-              </select>
-            </label>
-            <label>预计分钟数 <input v-model="estimateMinutes" type="number" min="1" max="720" :placeholder="String(estimateItem?.minutes || '')" @input="estimateDirty = true"></label>
-            <button type="submit" class="fb-button fb-button-secondary" :disabled="!estimateItem || !estimateDirty">保存估时</button>
-          </fieldset>
-        </form>
-      </section>
-    </template>
+        <details class="fp-panel" id="schedule-estimate">
+          <summary>预计时长</summary>
+          <p class="fp-caption">未填写时，整项任务按 25 分钟，微步骤按 10 分钟。填写任务估时后，未单独估时的待执行步骤会分配剩余时长。</p>
+          <form class="schedule-estimate-form" @submit.prevent="saveEstimate">
+            <fieldset class="schedule-fields" :disabled="busy || windowsDirty || localBlocks !== null || editingBlock">
+              <label>估时对象
+                <select v-model="estimateTarget" :disabled="estimateDirty && !!estimateTarget" required>
+                  <option value="">选择任务或微步骤</option>
+                  <option v-for="item in eligible" :key="refKey(item.ref)" :value="refKey(item.ref)">{{ item.label }}</option>
+                </select>
+              </label>
+              <label>预计分钟数 <input v-model="estimateMinutes" type="number" min="1" max="720" :placeholder="String(estimateItem?.minutes || '')" @input="estimateDirty = true"></label>
+              <button type="submit" class="fb-button fb-button-secondary" :disabled="!estimateItem || !estimateDirty">保存估时</button>
+            </fieldset>
+          </form>
+        </details>
+      </aside>
+    </div>
   </div>
 </template>
 
 <style scoped>
+summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .schedule-page { display: grid; gap: 16px; }
 .schedule-page h2 { margin-block: 0 10px; }
-.schedule-controls, .schedule-fields { align-items: end; }
-.schedule-fields { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
+.schedule-subhead { margin-top: 16px; }
+.schedule-feedback-task { margin-top: 8px; font-size: 13px; }
+.schedule-controls { margin-top: 0; align-items: end; }
+.schedule-layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.85fr); gap: 24px; align-items: start; }
+.schedule-main, .schedule-side { display: grid; gap: 16px; min-width: 0; }
+.schedule-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 14px; }
+.schedule-window-row { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--fb-border); }
+.schedule-block-form { margin-top: 16px; }
+.schedule-estimate-form { margin-top: 12px; }
 .schedule-page fieldset { padding: 0; border: 0; min-width: 0; }
-.schedule-page label { display: grid; gap: 4px; min-width: 0; }
-.schedule-lead { width: fit-content; }
-.schedule-page input, .schedule-page select { min-height: 44px; max-width: min(100%, 320px); padding: 6px 8px; border: 1px solid var(--fb-border); border-radius: 8px; color: inherit; background: var(--fb-surface, white); }
-.schedule-page button { min-height: 44px; }
-.schedule-diff { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 16px; }
+.schedule-page label { display: grid; gap: 6px; min-width: 0; font-size: 12px; font-weight: 500; }
+.schedule-lead { width: fit-content; margin-top: 12px; }
+.schedule-page select { max-width: min(100%, 320px); }
+.schedule-page input[type=number] { width: 120px; }
+.schedule-issue-list { margin-top: 12px; padding-left: 18px; font-size: 13px; color: var(--fb-text-muted); display: grid; gap: 6px; }
+.schedule-diff { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 16px; margin-top: 12px; }
+@media (max-width: 1023px) { .schedule-layout { grid-template-columns: minmax(0, 1fr); } }
 </style>

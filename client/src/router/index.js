@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { routes, legacyTaskRedirect, focusBuddyDestination } from './routes.js'
+import { routes, accessFailure, legacyTaskRedirect, focusBuddyDestination } from './routes.js'
 import api, { isTrustedUser } from '../api/focusbuddy.js'
 const router = createRouter({ history: createWebHistory(), routes })
 router.beforeEach(async to => {
@@ -7,13 +7,14 @@ router.beforeEach(async to => {
   if (redirect) return redirect
   const login = to.name === 'focusbuddy-login'
   if (to.meta.requiresAuth || login) {
-    let signedIn = false
     try {
-      signedIn = isTrustedUser(await api.getMe({ suppressSessionRedirect: true }))
-    } catch { /* Protected routes fail closed when the session cannot be checked. */ }
-    if (login && signedIn) return focusBuddyDestination(router, to.query.next)
-    if (to.meta.requiresAuth && !signedIn) {
-      return { name: 'focusbuddy-login', query: { next: to.fullPath }, replace: true }
+      const user = await api.getMe({ suppressSessionRedirect: true })
+      if (!isTrustedUser(user)) return accessFailure(403, to.fullPath)
+      to.meta.accountId = user.id
+      if (login) return focusBuddyDestination(router, to.query.next)
+    } catch (error) {
+      const status = error.response?.status
+      if (!login || status !== 401) return accessFailure(status, login ? focusBuddyDestination(router, to.query.next) : to.fullPath)
     }
   }
   if (to.meta.title) document.title = to.meta.title

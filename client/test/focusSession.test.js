@@ -250,3 +250,114 @@ test('an unconfirmed feedback attempt remains locked after refresh when no serve
   assert.equal(restored.state.feedback, null)
   assert.equal(f.calls.filter(c => c[0] === 'feedback').length, 1)
 })
+
+test('an unknown start and a legacy feedback do not block another active session or its feedback', async () => {
+  const record = { userId: '7', pendingStart: { taskId: 80, body: { durationSeconds: 60 },
+    key: '00000000-0000-4000-8000-000000000001' },
+    pendingFeedback: { sessionId: 1, taskId: 80, reportedStarted: false } }
+  const f = fixture({ listFeedback: async id => {
+    if (id === 80) throw new Error('offline')
+    return { items: [] }
+  } }, new Map([['focusbuddy:focus:v1:7', JSON.stringify(record)]]))
+  f.setSession(running())
+  await f.engine.refresh()
+  await f.engine.act('pause')
+  await f.engine.act('resume')
+  await f.engine.act('end')
+  await f.engine.checkFeedback(1)
+  assert.equal(f.engine.state.synchronized, true)
+  await f.engine.checkFeedback(1, true)
+  await f.engine.submitFeedback(false)
+  assert.deepEqual(f.calls.map(call => call[0]), ['pause', 'resume', 'end', 'feedback'])
+  assert.equal(f.engine.state.feedback.sessionId, 2)
+  assert.deepEqual(f.engine.state.feedbackQueue, [record.pendingFeedback])
+  assert.deepEqual(f.engine.state.pendingStart, record.pendingStart)
+})
+
+test('unknown keyed feedback survives reload and only explicit retry reuses its exact request', async () => {
+  const attempts = []
+  let supported = true
+  const f = fixture({
+    listFeedback: async () => ({ items: [], supportsRequestKeys: supported }),
+    getFeedbackRequest: async () => { throw failure(404) },
+    reportFeedback: async (id, body, { requestId }) => {
+      attempts.push({ id, body, requestId })
+      if (attempts.length === 1) throw failure(503)
+      return { id: 12, taskId: id, ...body }
+    }
+  })
+  f.setSession(running())
+  await f.engine.refresh()
+  await f.engine.act('end')
+  await f.engine.submitFeedback(false)
+  const w = f.make()
+  await w.refresh()
+  assert.ok(w.state.pendingFeedback.key)
+  supported = false
+  await w.checkFeedback(2, true)
+  assert.equal(w.state.retrySession, null)
+  supported = true
+  await w.checkFeedback(2)
+  assert.equal(attempts.length, 1)
+  assert.equal(w.state.retrySession, 2)
+  await Promise.all([w.checkFeedback(2, true), w.checkFeedback(2, true)])
+  assert.equal(attempts.length, 2)
+  assert.deepEqual(attempts[0], attempts[1])
+  assert.equal(w.state.feedback.id, 12)
+  assert.equal(w.state.feedbackQueue.length, 0)
+})
+
+test('exact lookup recovers a lost response without relying on the recent page', async () => {
+  const key = '00000000-0000-4000-8000-000000000003'
+  const entry = { sessionId: 2, taskId: 70, reportedStarted: false, key }
+  const f = fixture({ getFeedbackRequest: async (id, requested) => {
+    assert.equal(requested, key)
+    return { id: 42, taskId: id, sessionId: 2, reportedStarted: false }
+  } }, new Map([['focusbuddy:focus:v1:7', JSON.stringify({ userId: '7', lastSessionId: 2, feedbackQueue: [entry] })]]))
+  f.setSession({ ...running(), status: 'ENDED' })
+  await f.engine.refresh()
+  assert.equal(f.engine.state.feedback.id, 42)
+  assert.equal(f.engine.state.feedbackQueue.length, 0)
+  assert.deepEqual(f.calls, [])
+})
+
+test('a mounted timer never restores another account even after repeated refreshes', async () => {
+  const f = fixture()
+  const focus = createFocusSession(f.api, { storage: f.persistence, accountId: 7 })
+  f.setSession(running())
+  await focus.refresh()
+  assert.equal(focus.state.session.id, 2)
+  f.api.getMe = async () => ({ ...user, id: 8 })
+  await focus.refresh({ quiet: true })
+  await focus.refresh()
+  assert.equal(focus.state.accountChanged, true)
+  assert.equal(focus.state.session, null)
+  assert.equal(focus.state.task, null)
+  assert.equal(focus.state.user, null)
+  assert.equal(f.storage.has('focusbuddy:focus:v1:8'), false)
+})
+
+test('failed request lookup leaves terminal feedback pending but allows preparing the next session', async () => {
+  const entry = { sessionId: 2, taskId: 70, reportedStarted: false, key: '00000000-0000-4000-8000-000000000003' }
+  const f = fixture({ getFeedbackRequest: async () => { throw failure(503) } },
+    new Map([['focusbuddy:focus:v1:7', JSON.stringify({ userId: '7', lastSessionId: 2, feedbackQueue: [entry] })]]))
+  f.setSession({ ...running(), status: 'ENDED' })
+  await f.engine.refresh()
+  assert.equal(f.engine.state.synchronized, true)
+  assert.deepEqual(f.engine.state.pendingFeedback, entry)
+  f.engine.prepareNext()
+  assert.equal(f.engine.state.session, null)
+  assert.deepEqual(f.engine.state.feedbackQueue, [entry])
+  assert.deepEqual(f.calls, [])
+})
+
+test('a forbidden identity check clears previous session details before a write', async () => {
+  const f = fixture()
+  f.setSession(running())
+  await f.engine.refresh()
+  f.api.getMe = async () => { throw failure(403) }
+  await f.engine.act('pause')
+  assert.equal(f.engine.state.session, null)
+  assert.equal(f.engine.state.task, null)
+  assert.deepEqual(f.calls, [])
+})

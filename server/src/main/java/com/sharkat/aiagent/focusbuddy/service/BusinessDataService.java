@@ -16,6 +16,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.stream.IntStream;
 
 import static com.sharkat.aiagent.focusbuddy.service.BusinessDataException.Reason.*;
@@ -29,10 +30,18 @@ public final class BusinessDataService {
 
     /** Records the user's own statement; timer events and task transitions never call this. */
     public TaskEvent reportFeedback(long taskId, FeedbackRequest request) {
+        return reportFeedback(taskId, request, null);
+    }
+
+    public TaskEvent reportFeedback(long taskId, FeedbackRequest request, UUID key) {
         if (taskId <= 0) throw new IllegalArgumentException("Invalid task ID");
         return transactions.execute(status -> {
             long userId = activeUser(true);
             var task = tasks.findById(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            if (key != null) {
+                var existing = events.findFeedbackRequest(userId, key);
+                if (existing.isPresent()) return matchingFeedback(existing.get(), taskId, request);
+            }
             if (task.status() == TaskStatus.CANCELLED || task.status() == TaskStatus.COMPLETED) {
                 throw new BusinessDataException(CONFLICT);
             }
@@ -41,8 +50,27 @@ public final class BusinessDataService {
                 var session = sessions.findById(userId, sessionId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
                 if (session.taskId() != taskId) throw new BusinessDataException(NOT_FOUND);
             }
-            return events.insertUserReported(userId, taskId, sessionId,
-                    new UserReportedPayload(1, taskId, sessionId, request.reportedStarted(), "USER"));
+            var payload = new UserReportedPayload(1, taskId, sessionId, request.reportedStarted(), "USER");
+            if (key == null) return events.insertUserReported(userId, taskId, sessionId, payload);
+            return matchingFeedback(events.insertFeedbackRequest(userId, taskId, sessionId, payload, key), taskId, request);
+        });
+    }
+
+    private static TaskEvent matchingFeedback(TaskEvent event, long taskId, FeedbackRequest request) {
+        if (event.taskId() != taskId || !Objects.equals(event.sessionId(), request.sessionId())
+                || "USER_REPORTED_STARTED".equals(event.eventType()) != request.reportedStarted()) {
+            throw new BusinessDataException(CONFLICT);
+        }
+        return event;
+    }
+
+    public TaskEvent feedbackRequest(long taskId, UUID key) {
+        if (taskId <= 0) throw new IllegalArgumentException("Invalid task ID");
+        return transactions.execute(status -> {
+            long userId = activeUser(false);
+            tasks.findById(userId, taskId).orElseThrow(() -> new BusinessDataException(NOT_FOUND));
+            return events.findFeedbackRequest(userId, key).filter(event -> event.taskId() == taskId)
+                    .orElseThrow(() -> new BusinessDataException(NOT_FOUND));
         });
     }
 
@@ -175,6 +203,10 @@ public final class BusinessDataService {
                     task.id(), session.id(), command.stepId(), command.durationSeconds()));
             return session;
         });
+    }
+
+    public List<TaskRepository.ScheduleInput> executionSteps(long taskId) {
+        return transactions.execute(status -> tasks.executionSteps(activeUser(false), taskId));
     }
 
     public Optional<TaskDetails> getTask(long taskId) {

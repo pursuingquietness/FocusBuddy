@@ -3,6 +3,8 @@ package com.sharkat.aiagent.focusbuddy.tool;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
+import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatRequest;
+import com.sharkat.aiagent.focusbuddy.dto.FocusBuddyChatRequest.HelpContext;
 import com.sharkat.aiagent.focusbuddy.model.*;
 import com.sharkat.aiagent.focusbuddy.repository.*;
 import com.sharkat.aiagent.focusbuddy.service.BusinessDataService;
@@ -39,6 +41,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
@@ -102,6 +105,31 @@ class TaskStatusToolTest {
     private FocusSession session(long taskId, SessionStatus status, OffsetDateTime dueAt, Integer remaining) {
         return new FocusSession(91, taskId, 7, 11L, status, 600, TIME.minusSeconds(30), dueAt,
                 remaining, null, null, UUID.randomUUID(), "private start fingerprint", 4, TIME, TIME);
+    }
+
+    @Test
+    void executionHelpRejectsUntrustedFieldsAndStaleTargets() {
+        for (String fields : List.of("{}", "{\"taskId\":1,\"userId\":2}", "{\"taskId\":1,\"status\":\"TODO\"}",
+                "{\"taskId\":1,\"sessionId\":0}", "{\"taskId\":\"1\"}", "{\"taskId\":1,\"stepId\":null}")) {
+            assertThatThrownBy(() -> FocusBuddyChatRequest.from(read("{\"message\":\"help\",\"context\":" + fields + "}")))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        enabled().run(ctx -> {
+            var tool = (TaskStatusTool) callback(ctx);
+            when(tasks.executionSteps(7, 41)).thenReturn(List.of(
+                    new TaskRepository.ScheduleInput(41, "Paper", "TODO", NOW, 30, 11L, "Read", "COMPLETED", null, null),
+                    new TaskRepository.ScheduleInput(41, "Paper", "TODO", NOW, 30, 12L, "Write", "TODO", NOW, 15)));
+            var unbound = tool.forHelp(new HelpContext(41, null, null));
+            assertThat(unbound.selectedStepId()).isNull();
+            assertThat(unbound.steps().getLast().estimatedMinutes()).isEqualTo(15);
+            assertThat(unbound.steps().getLast().deadlineAt()).isEqualTo(NOW.toString());
+            for (var target : List.of(new HelpContext(41, 11L, null), new HelpContext(41, 99L, null),
+                    new HelpContext(41, 12L, 91L), new HelpContext(99, null, null))) {
+                assertThatThrownBy(() -> tool.forHelp(target)).isInstanceOf(ResponseStatusException.class);
+            }
+            when(sessions.findActive(7)).thenReturn(Optional.of(session(41, SessionStatus.RUNNING, TIME, null)));
+            assertThatThrownBy(() -> tool.forHelp(new HelpContext(41, 12L, null))).isInstanceOf(ResponseStatusException.class);
+        });
     }
 
     @Test

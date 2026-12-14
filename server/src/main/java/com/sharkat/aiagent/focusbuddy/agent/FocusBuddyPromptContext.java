@@ -57,6 +57,7 @@ public final class FocusBuddyPromptContext {
         if (trustedUserId <= 0) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         UUID conversation = request.conversationId() == null ? UUID.randomUUID() : request.conversationId();
         String key = trustedUserId + ":" + conversation;
+        if (request.context() != null) key += ":help:" + request.context();
         // Allocate before SQL reads: a slow older read must not roll back a newer prepared window.
         long generation = generations.incrementAndGet();
         var saved = load(preferences::listPreferences, "preferences");

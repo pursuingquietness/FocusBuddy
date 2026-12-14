@@ -278,7 +278,8 @@ onBeforeUnmount(() => { if (opened.value) stopListening() })
   border: 1px solid var(--fb-border);
   border-radius: var(--fb-radius-card);
   background: var(--fb-bg);
-  box-shadow: 0 10px 32px rgb(23 23 23 / 12%);
+  box-shadow: var(--fb-shadow-popover);
+  overscroll-behavior: contain;
 }
 .fb-picker-panel:focus { outline: none; }
 .fb-picker-panel.is-date-only { width: min(306px, calc(100vw - 24px)); }
@@ -305,8 +306,9 @@ onBeforeUnmount(() => { if (opened.value) stopListening() })
 .fb-date-picker .fb-picker-panel :is(.fb-picker-month-name, .fb-picker-minute) input[type="number"] { width: 64px; min-height: 32px; padding: 3px 6px; border: 1px solid var(--fb-editor-border); border-radius: var(--fb-radius-control); background: var(--fb-editor-bg); color: var(--fb-text); font: inherit; }
 .fb-date-picker .fb-picker-panel :is(.fb-picker-month-name, .fb-picker-minute) input:focus-visible { outline: 2px solid var(--fb-editor-focus); outline-offset: 2px; }
 .fb-picker-actions { display: flex; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--fb-border); margin-top: 12px; padding-top: 12px; }
-.fb-picker-error { margin-top: 10px; color: var(--fb-text); font-size: 12px; }
+.fb-picker-error { margin-top: 10px; color: var(--fb-danger-text); font-size: 12px; }
 @media (max-width: 760px) {
+  .fb-date-picker .fb-picker-trigger, .fb-date-picker .fb-picker-clear { min-height: 40px; }
   .fb-picker-panel { width: min(360px, calc(100vw - 24px)); padding: 12px; }
   .fb-picker-body { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .fb-picker-time { border-left: 0; border-top: 1px solid var(--fb-border); padding: 8px 0 0; }

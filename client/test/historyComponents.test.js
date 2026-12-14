@@ -212,5 +212,49 @@ test('invalid explicit focus task does not fall back to an unrelated available t
 
 test('a terminal task supplied through a direct focus link cannot enable start', async () => {
  const f=await mount('/focusbuddy/focus?taskId=60',{getTask:async id=>({...task,id:Number(id),status:'COMPLETED'})})
- try {const start=find(f.root,el=>el.tag==='button'&&text(el).trim()==='开始专注');assert.equal(start.props.disabled,true)} finally {f.cleanup()}
+ try {const start=find(f.root,el=>el.tag==='button'&&text(el).trim()==='开始 15 分钟专注');assert.equal(start.props.disabled,true)} finally {f.cleanup()}
+})
+
+test('explicit first pending step and source duration are prepared without an automatic start', async () => {
+  const starts = []
+  const f = await mount('/focusbuddy/focus?taskId=70&first=1&minutes=5', {
+    getTask: async () => ({ ...task, steps: [
+      { id: 71, description: 'already done', status: 'COMPLETED', stepOrder: 1 },
+      { id: 72, description: 'next step', status: 'TODO', stepOrder: 2 }
+    ] }),
+    startSession: async (id, body) => { starts.push([id, body]); throw failed(409) }
+  })
+  try {
+    const button = find(f.root, el => el.tag === 'button' && text(el).includes('开始 5 分钟专注'))
+    assert.equal(button.props.disabled, false)
+    assert.equal(starts.length, 0)
+    await button.props.onClick()
+    assert.deepEqual(starts, [[70, { durationSeconds: 300, stepId: 72 }]])
+  } finally { f.cleanup() }
+})
+
+test('a stale step link cannot silently start the entire task', async () => {
+  const f = await mount('/focusbuddy/focus?taskId=70&stepId=72&minutes=121')
+  try {
+    assert.match(text(f.root), /微步骤已结束或不可用/)
+    assert.match(text(f.root), /超过 120 分钟/)
+    assert.equal(find(f.root, el => el.tag === 'button' && text(el).includes('开始 120 分钟专注')).props.disabled, true)
+  } finally { f.cleanup() }
+})
+
+test('step completion waits for inline confirmation and cancellation writes nothing', async () => {
+  const writes = []
+  const f = await mount('/tasks/70', {
+    getTask: async () => ({ ...task, steps: [{ id: 71, description: 'step', status: 'TODO', stepOrder: 1 }] }),
+    completeStep: async (...args) => writes.push(args)
+  })
+  try {
+    find(f.root, el => el.props?.['aria-label'] === '完成步骤：step').props.onClick()
+    await flush()
+    assert.match(text(f.root), /完成后暂不能撤回/)
+    find(f.root, el => el.tag === 'button' && text(el).trim() === '取消').props.onClick()
+    await flush()
+    assert.doesNotMatch(text(f.root), /完成后暂不能撤回/)
+    assert.equal(writes.length, 0)
+  } finally { f.cleanup() }
 })

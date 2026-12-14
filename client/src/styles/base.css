@@ -1,7 +1,59 @@
+:root {
+  --fb-bg: #ffffff;
+  --fb-sidebar-bg: #f7f7f5;
+  --fb-hover-bg: #f0f0ee;
+  --fb-text: #171717;
+  --fb-text-muted: #63636a;
+  --fb-border: #e8e8e6;
+  --fb-border-strong: #d6d6d1;
+  --fb-primary: #171717;
+  --fb-primary-hover: #303030;
+  --fb-primary-text: #ffffff;
+  --fb-editor-bg: #fbfbfa;
+  --fb-editor-border: #e8e8e4;
+  --fb-editor-hover: #c6c6bf;
+  --fb-editor-focus: #909089;
+  --fb-editor-ring: rgb(23 23 23 / 5%);
+  --fb-editor-visible-ring: rgb(23 23 23 / 10%);
+  --fb-editor-radius: 10px;
+  --fb-radius-control: 8px;
+  --fb-radius-card: 12px;
+  --fb-sidebar-width: 232px;
+  --fb-header-height: 64px;
+  --fb-content-max-width: 1120px;
+  --fb-space-1: 4px;
+  --fb-space-2: 8px;
+  --fb-space-3: 12px;
+  --fb-space-4: 16px;
+  --fb-space-6: 24px;
+  --fb-space-8: 32px;
+  --fb-space-12: 48px;
+  --fb-motion: 150ms;
+  --fb-shadow-soft: 0 1px 2px rgb(23 23 23 / 4%), 0 6px 16px -8px rgb(23 23 23 / 6%);
+  --fb-shadow-popover: 0 10px 30px -6px rgb(23 23 23 / 12%), 0 2px 8px -2px rgb(23 23 23 / 6%);
+  --fb-shadow-dialog: 0 18px 48px -12px rgb(23 23 23 / 18%), 0 4px 12px -4px rgb(23 23 23 / 8%);
+  --fb-backdrop: rgb(23 23 23 / 36%);
+
+  --fb-danger-text: #991b1b;
+  --fb-danger-bg: #fef2f2;
+  --fb-danger-border: #fecaca;
+  --fb-success-text: #166534;
+  --fb-success-bg: #f0fdf4;
+  --fb-success-border: #bbf7d0;
+  --fb-success-dot: #15803d;
+  --fb-warning-text: #92400e;
+  --fb-warning-bg: #fffbeb;
+  --fb-warning-border: #fde68a;
+  --fb-warning-dot: #d97706;
+
+  --fb-font-sans: 'Inter Variable', 'Inter', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+}
+
 * { box-sizing: border-box; margin: 0; padding: 0; }
-html { color-scheme: light; background: #fff; }
-body { min-width: 320px; min-height: 100vh; color: #171717; background: #fff; font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+html { color-scheme: light; background: var(--fb-bg); }
+body { min-width: 320px; min-height: 100vh; color: var(--fb-text); background: var(--fb-bg); font-family: var(--fb-font-sans); font-size: 14px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
 #app { width: 100%; }
 a { text-decoration: none; color: inherit; }
 button { cursor: pointer; }
 button, input, textarea, select { font-family: inherit; }
+button, a, select, input, textarea, summary { touch-action: manipulation; }

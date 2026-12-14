@@ -27,6 +27,9 @@ test('preference projection distinguishes real absence, supported values and unr
   for(const data of [null, {}, [{key:'reply_style',value:'other',source:'USER'}], [{key:'reply_style',value:'简短',source:'MODEL'}], [{key:'reply_style',value:'简短',source:'USER'},{key:'reply_style',value:'详细',source:'USER'}]]) assert.throws(()=>constants.replyStyleValue(data), error=>error.code==='INVALID_PREFERENCE_RESPONSE')
 })
 
+import { LOCAL_OPTIONS } from '../src/composables/localOptions.js'
+import { DRAFT_SHELF } from '../src/composables/draftShelf.js'
+import { SCHEDULE_REMINDERS } from '../src/composables/useScheduleReminders.js'
 import fs from 'node:fs'
 import { registerHooks } from 'node:module'
 import { parse, compileScript } from '@vue/compiler-sfc'
@@ -61,6 +64,9 @@ async function mountPreferences(overrides={}){
  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{onLine:true}})
  Object.assign(api,{getMe:async()=>account,listPreferences:async()=>{calls.push(['get']);return [preference('简短')]},setReplyStyle:async value=>{calls.push(['put',value]);return preference(value)},deleteReplyStyle:async()=>{calls.push(['delete'])},...overrides})
  const root=element('root'),app=renderer.createApp({render:()=>h(Preferences)})
+ app.provide(LOCAL_OPTIONS, { state: { minutes: 15, template: [] }, save: (...args) => calls.push(args) })
+ app.provide(DRAFT_SHELF, { state: { enabled: false } })
+ app.provide(SCHEDULE_REMINDERS, { state: { leadMinutes: 0, available: true } })
  app.mount(root);await flush()
  const choose=async value=>{const radio=find(root,el=>el.tag==='input'&&el.props.value===value);radio.props['onUpdate:modelValue'](value);await nextTick()}
  const submit=async()=>{const form=find(root,el=>el.tag==='form');return form.props.onSubmit({preventDefault(){}})}
