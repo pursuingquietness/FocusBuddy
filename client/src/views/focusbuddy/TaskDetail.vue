@@ -5,8 +5,9 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import ManualTask from '../../components/focusbuddy/ManualTask.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTaskWorkspace } from '../../composables/useTaskWorkspace.js'
-import api, { readCurrentUser } from '../../api/focusbuddy.js'
-import { statusLabels, formatTaskDate, formatHistoryTime, feedbackView, historyError } from '../../constants/focusbuddy.js'
+import api from '../../api/focusbuddy.js'
+import { createTaskFeedback } from '../../composables/taskFeedback.js'
+import { isActionableTask, statusLabels, formatTaskDate, formatHistoryTime, feedbackView, historyError } from '../../constants/focusbuddy.js'
 import WorkspaceIcon from '../../components/focusbuddy/WorkspaceIcon.vue'
 import DeadlineOrder from '../../components/focusbuddy/DeadlineOrder.vue'
 import DeadlineLabel from '../../components/focusbuddy/DeadlineLabel.vue'
@@ -26,7 +27,38 @@ const workspace = useTaskWorkspace({ taskId: () => route.params.taskId, deadline
 const state = workspace.state
 const confirming = ref('')
 const feedback = ref([]), feedbackError = ref(''), feedbackBusy = ref(false), feedbackLoaded = ref(false)
+const directFeedback = createTaskFeedback(api, { storage: {
+  getItem: key => window.sessionStorage.getItem(key),
+  setItem: (key, value) => window.sessionStorage.setItem(key, value)
+} })
+const reports = directFeedback.state
+const confirmedNotStarted = ref(null)
+const pendingReports = computed(() => reports.owner === String(state.user?.id)
+  ? reports.pending.filter(entry => entry.taskId === state.savedTask?.id) : [])
 let feedbackRequest, disposed = false
+
+function checkAccess() {
+  if (!directFeedback.accessLost) return true
+  state.error = reports.error
+  state.savedTask = null
+  state.user = null
+  return false
+}
+
+async function reportAction(value, entry = null) {
+  const id = state.savedTask?.id
+  const owner = state.user?.id
+  if (!id || locked.value || feedbackBusy.value || reports.owner !== String(owner)) return
+  if (!entry && (!isActionableTask(state.savedTask) || pendingReports.value.length)) return
+  if (entry && value && terminal.value) return
+  confirmedNotStarted.value = null
+  const row = entry ? await directFeedback.check(entry.key ?? entry.taskId, value) : await directFeedback.submit(id, value)
+  if (disposed || state.savedTask?.id !== id || state.user?.id !== owner || !checkAccess()) return
+  if (row?.taskId === id && row.sessionId == null && row.reportedStarted === false
+      && Number.isSafeInteger(row.id) && row.id > 0) confirmedNotStarted.value = row
+  if (row || (entry && !entry.key && !reports.error)) await loadFeedback()
+}
+
 async function loadFeedback() {
   feedbackRequest?.abort()
   feedback.value = []; feedbackError.value = ''; feedbackLoaded.value = false; feedbackBusy.value = false
@@ -37,8 +69,12 @@ async function loadFeedback() {
   const current = () => !disposed && !request.signal.aborted && feedbackRequest === request && state.savedTask?.id === id && state.user?.id === owner
   try {
     if (!state.online) throw new Error('OFFLINE')
-    const { data } = await readCurrentUser(api, options => api.listFeedback(String(id), options), String(owner), { signal: request.signal })
-    if (!current()) return
+    const data = await directFeedback.load(id, { signal: request.signal, owner })
+    if (!current() || !checkAccess()) return
+    if (!data) {
+      feedbackError.value = reports.error || '反馈暂时不可用，请重新读取。'
+      return
+    }
     feedback.value = feedbackView(data, String(id)); feedbackLoaded.value = true
   } catch (error) {
     if (current()) {
@@ -47,10 +83,27 @@ async function loadFeedback() {
     }
   } finally { if (feedbackRequest === request) feedbackBusy.value = false }
 }
-watch(() => state.savedTask?.id, loadFeedback)
-onBeforeUnmount(() => { disposed = true; feedbackRequest?.abort() })
+watch([() => state.savedTask?.id, () => state.user?.id], () => {
+  confirmedNotStarted.value = null
+  directFeedback.reset()
+  void loadFeedback()
+})
+onBeforeUnmount(() => { disposed = true; feedbackRequest?.abort(); directFeedback.reset() })
 const terminal = computed(() => ['COMPLETED', 'CANCELLED'].includes(state.savedTask?.status))
-const locked = computed(() => !!state.busy || !state.online)
+const locked = computed(() => !!state.busy || reports.busy || !state.online)
+const direct = computed(() => route.query.mode === 'direct' && isActionableTask(state.savedTask))
+const reportLocked = computed(() => locked.value || terminal.value || feedbackBusy.value || !feedbackLoaded.value
+  || reports.owner !== String(state.user?.id) || pendingReports.value.length > 0)
+function toggleDirect() {
+  const query = { ...route.query }
+  if (direct.value) {
+    delete query.mode
+    delete query.stepId
+    confirmedNotStarted.value = null
+    reports.notice = ''
+  } else query.mode = 'direct'
+  router.replace({ query })
+}
 const originalSteps = computed(() => state.savedTask?.steps ?? [])
 const groupDraft = ref([])
 watch(() => state.stepOrdering?.links.join(','), () => { groupDraft.value = [...(state.stepOrdering?.links ?? [])] })
@@ -69,6 +122,9 @@ function persistedSteps(mode) {
 }
 const sortedSteps = computed(() => state.orderMode === 'deadline'
   ? orderedSteps(originalSteps.value, state.deadlineOrder) : persistedSteps(state.orderMode))
+const todoSteps = computed(() => sortedSteps.value.filter(step => step.status === 'TODO'))
+const linkedStep = computed(() => todoSteps.value.find(step => String(step.id) === route.query.stepId))
+const directStep = computed(() => linkedStep.value ?? todoSteps.value[0])
 function canExchange(first, second) {
   return first?.status === 'TODO' && second?.status === 'TODO' && groups.value.get(first.id) === groups.value.get(second.id)
 }
@@ -108,6 +164,37 @@ async function confirmAction() {
         <h2 id="saved-task-title">{{ state.savedTask.title }}</h2>
         <p class="task-meta"><span v-if="state.savedTask.category">{{ state.savedTask.category }} · </span>创建于 {{ formatTaskDate(state.savedTask.createdAt) }}</p>
         <TaskProgress :steps="originalSteps" />
+        <div v-if="isActionableTask(state.savedTask)" class="fp-actions">
+          <button class="fb-button fb-button-secondary" type="button" :disabled="reports.busy" :aria-expanded="direct" @click="toggleDirect">
+            {{ direct ? '退出直接做' : '直接做（不计时）' }}
+          </button>
+        </div>
+        <section v-if="direct || pendingReports.length || confirmedNotStarted || reports.notice" class="direct-card" aria-label="不计时行动反馈" :aria-busy="reports.busy">
+          <template v-if="direct">
+            <h3>直接做（不计时）</h3>
+            <p v-if="route.query.stepId !== undefined && !linkedStep" class="fp-caption" role="status">
+              指定步骤已完成或不存在。{{ directStep ? '已选择下一个待办步骤。' : '当前按整个任务进行。' }}
+            </p>
+            <p v-if="directStep" class="direct-target">第 {{ directStep.stepOrder }} 步 · {{ directStep.description }}</p>
+            <p v-else class="direct-target">当前范围为整个任务，已无待办步骤。</p>
+            <p class="fp-caption">只记录你是否开始行动，不会自动完成任务或步骤。</p>
+            <div class="fp-actions" role="group" aria-label="这次有开始行动吗？">
+              <button type="button" class="fb-button fb-button-primary" :disabled="reportLocked" @click="reportAction(true)">有开始</button>
+              <button type="button" class="fb-button fb-button-secondary" :disabled="reportLocked" @click="reportAction(false)">还没有</button>
+            </div>
+          </template>
+          <div v-for="entry in pendingReports" :key="entry.key ?? entry.taskId" class="fp-actions">
+            <span>待核对反馈 · {{ entry.reportedStarted ? '有开始' : '还没有' }}</span>
+            <button class="fb-button fb-button-secondary" :disabled="locked || feedbackBusy" @click="reportAction(false, entry)">核对反馈</button>
+            <button v-if="entry.key && reports.retryKeys[entry.key] === true" class="fb-button fb-button-secondary"
+              :disabled="terminal || locked || feedbackBusy" @click="reportAction(true, entry)">用原请求号重试这次反馈</button>
+            <p v-if="!entry.key" class="fp-caption">没有请求号保护，只能核对近期反馈，无法安全重发。</p>
+          </div>
+          <p v-if="reports.error" class="fp-caption fp-alert-text" role="alert">{{ reports.error }}</p>
+          <p v-if="reports.notice" class="fp-caption" role="status">{{ reports.notice }}</p>
+          <RouterLink v-if="confirmedNotStarted && !terminal" class="fb-link"
+            :to="{ name: 'focusbuddy-schedule', query: { feedbackEventId: String(confirmedNotStarted.id) } }">按这次反馈补排</RouterLink>
+        </section>
         <details class="step-options">
           <summary>步骤排序与分组</summary>
           <div class="fp-actions">
@@ -132,7 +219,8 @@ async function confirmAction() {
           </details>
         </details>
         <ol id="steps" class="fp-step-list">
-          <li v-for="(step, index) in sortedSteps" :key="step.id">
+          <li v-for="(step, index) in sortedSteps" :key="step.id"
+            :aria-current="direct && step.id === directStep?.id ? 'step' : undefined">
             <button class="fp-step-check" :disabled="locked || terminal || step.status === 'COMPLETED'"
               :aria-label="(step.status === 'COMPLETED' ? '已完成：' : '完成步骤：') + step.description" @click="confirming = ''; stepConfirmation = step.id">
               <WorkspaceIcon v-if="step.status === 'COMPLETED'" name="check" /><span v-else>{{ step.stepOrder }}</span>
@@ -230,6 +318,11 @@ async function confirmAction() {
 .task-side { display: grid; gap: 20px; min-width: 0; font-size: 14px; }
 .task-steps h2 { margin-top: 10px; font-size: clamp(21px, 2vw, 27px); }
 .task-meta { margin: 8px 0 26px; font-size: 13px; color: var(--fb-text-muted); }
+.direct-card { margin-top: 14px; padding: 16px; border: 1px solid var(--fb-border); border-radius: 14px; background: var(--fb-editor-bg); }
+.direct-card p, .direct-card .fb-link { display: block; margin-top: 8px; }
+.direct-target { font-weight: 600; }
+.fp-step-list li[aria-current="step"] { border-color: var(--fb-primary); background: var(--fb-editor-bg); }
+.fp-step-list li[aria-current="step"] .fp-step-check { color: var(--fb-primary); border-color: currentColor; }
 .step-options, .task-more { margin-top: 22px; color: var(--fb-text-muted); font-size: 14px; }
 .task-detail-grid summary { cursor: pointer; }
 .fp-step-list { gap: 0; margin: 18px 0 0; font-size: 16px; }
@@ -237,7 +330,8 @@ async function confirmAction() {
 .fp-step-list li:last-child { padding-bottom: 0; }
 .fp-step-content { flex: 1; }
 .step-tools { margin-top: 8px; gap: 4px; }
-.step-tools .fb-button { min-height: 34px; padding-inline: 10px; font-size: 13px; color: var(--fb-primary); }
+.step-tools .fb-button { min-height: 34px; padding-inline: 10px; font-size: 13px; }
+.step-tools .fb-button:not(.fb-button-primary):not(.fb-button-secondary) { color: var(--fb-primary); }
 .step-tools .fp-confirm { flex-basis: 100%; }
 .task-deadline, .task-decisions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .task-deadline { margin: 18px 0; color: var(--fb-text-muted); }

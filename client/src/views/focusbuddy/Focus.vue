@@ -40,7 +40,6 @@ const session = computed(() => previous.value && !reviewing.value ? null : state
 const waiting = computed(() => requested.value && active.value && (String(session.value.taskId) !== route.query.taskId
   || (route.query.stepId !== undefined && String(session.value.stepId) !== route.query.stepId)
   || (route.query.first === '1' && session.value.stepId !== linkedStep.value?.id)))
-const reportedStarted = ref(null)
 const skipped = ref(false)
 const local = inject(LOCAL_OPTIONS, null)
 const overLimit = computed(() => typeof route.query.minutes === 'string' && /^\d+$/.test(route.query.minutes) && Number(route.query.minutes) > 120)
@@ -242,7 +241,7 @@ watch([taskId, () => list.busy], ([id, busy], [oldId]) => {
   if (id && !busy && list.savedTask?.id !== id && !list.error) tasks.selectTask(id)
 })
 watch([linkedStep, () => route.fullPath], ([step]) => { stepId.value = step ? String(step.id) : '' }, { immediate: true })
-watch(() => state.session?.id, () => { confirmation.value = ''; reportedStarted.value = null; skipped.value = false; reviewing.value = false })
+watch(() => state.session?.id, () => { confirmation.value = ''; skipped.value = false; reviewing.value = false })
 function chooseTask(id) {
   router.replace({ path: route.path, query: { taskId: String(id) } })
 }
@@ -337,15 +336,26 @@ async function perform() {
           </div>
           <p v-if="!entry.key" class="fp-caption">旧请求没有请求号，只能核对最近 20 条记录，无法安全重发。</p>
         </div>
-        <div v-if="terminal" class="fp-separated fp-focus-feedback">
+        <div v-if="session?.status === 'CANCELLED'" class="fp-separated fp-focus-feedback">
+          <p role="status">本次专注已取消，未记录完成或自述。</p>
+          <div class="fp-actions">
+            <button class="fb-button fb-button-secondary" :disabled="locked || !!state.pendingStart" @click="focus.prepareNext()">安排下一次专注</button>
+            <RouterLink class="fb-link" :to="{ name: 'focusbuddy-task', params: { taskId: String(session.taskId) } }">返回任务</RouterLink>
+          </div>
+        </div>
+        <div v-else-if="session?.status === 'ENDED'" class="fp-separated fp-focus-feedback">
           <h3>这次有开始行动吗？</h3>
           <p v-if="state.feedback" class="fp-caption" role="status">已记录：{{ state.feedback.reportedStarted ? '有开始行动' : '还没有开始行动' }}。</p>
           <p v-else-if="state.pendingFeedback" class="fp-caption" role="status">反馈结果待确认，请刷新状态。</p>
           <p v-else-if="['COMPLETED', 'CANCELLED'].includes(state.task?.status)" class="fp-caption">任务已完成或取消，当前不能新增行动反馈。</p>
           <button v-else-if="skipped" class="fb-button fb-button-secondary" @click="skipped = false">已跳过，重新填写反馈</button>
-          <form v-else @submit.prevent="focus.submitFeedback(reportedStarted)"><fieldset :disabled="locked"><legend class="fb-sr-only">你的行动反馈</legend><div class="fp-radio-row"><label><input v-model="reportedStarted" type="radio" name="focus-feedback" :value="true" />有开始</label><label><input v-model="reportedStarted" type="radio" name="focus-feedback" :value="false" />还没有</label></div><div class="fp-actions"><button class="fb-button fb-button-primary" :disabled="locked || typeof reportedStarted !== 'boolean'" type="submit">提交行动反馈</button><button type="button" class="fb-button fb-button-secondary" @click="skipped = true; reportedStarted = null">暂时跳过</button></div></fieldset></form>
+          <div v-else class="fp-actions" role="group" aria-label="你的行动反馈">
+            <button type="button" class="fb-button fb-button-primary" :disabled="locked" @click="focus.submitFeedback(true)">有开始</button>
+            <button type="button" class="fb-button fb-button-secondary" :disabled="locked" @click="focus.submitFeedback(false)">还没有</button>
+            <button type="button" class="fb-button" :disabled="locked" @click="skipped = true">跳过</button>
+          </div>
           <AfterFocus @prepare="reviewing = false" :key="session.id" :session="session" :focus="focus" :locked="locked" />
-          <div class="fp-actions"><button class="fb-button fb-button-primary" :disabled="locked || !!state.pendingStart" @click="focus.prepareNext()">安排下一次专注</button><RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-tasks' }">回到任务</RouterLink></div>
+          <div v-if="!state.feedback" class="fp-actions"><button class="fb-button fb-button-primary" :disabled="locked || !!state.pendingStart" @click="focus.prepareNext()">安排下一次专注</button><RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-tasks' }">回到任务</RouterLink></div>
         </div>
       </section>
       <aside v-if="!immersive" class="fp-focus-settings"><section class="fp-panel"><h2>本次安排</h2>

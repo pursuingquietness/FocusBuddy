@@ -145,7 +145,15 @@ const display = computed(() => ({
 }))
 const estimateItem = computed(() => eligible.value.find(item => refKey(item.ref) === estimateTarget.value))
 const hasDifferences = computed(() => !!(diff.value.added.length || diff.value.removed.length))
-const sourceLabels = { QWEN: 'AI 建议', RULES: '按规则排程', MANUAL: '已保存手动调整' }
+const sourceLabels = { QWEN: 'AI 建议', RULES: '按规则生成', MANUAL: '已保存手动调整' }
+const aiDraftMeta = ref(null)
+const draftFallback = computed(() => {
+  const meta = aiDraftMeta.value
+  const current = view.value
+  if (!meta || current?.draft?.source !== 'RULES' || meta.date !== current.date || meta.version !== current.version) return null
+  return meta.fallback
+})
+
 function refKey(ref) {
   return ref ? `${ref.taskId}/${ref.stepId ?? ''}` : 'break'
 }
@@ -167,7 +175,11 @@ function windowPayload(row) {
   if (row.original && row.starts === wall(row.original.startsAt) && row.ends === wall(row.original.endsAt)) return row.original
   return slotPayload(row)
 }
-function applyView(result) {
+function applyView(result, changed = false) {
+  const meta = aiDraftMeta.value
+  if (changed || !result.draft || meta?.date !== result.date || meta?.version !== result.version) {
+    aiDraftMeta.value = null
+  }
   view.value = result
   if (!windowsDirty.value) copyWindows()
   const fromTask = eligible.value.find(item => !item.ref.stepId && String(item.ref.taskId) === route.query.taskId)
@@ -244,6 +256,8 @@ async function load(quiet = false) {
 async function run(action, payload, message) {
   if (submissionUncertain.value || busy.value || !view.value) return
   if (scheduleJobs && action === 'GENERATE' && payload.ai === true) return runAiSchedule(false)
+  const rescheduling = action === 'GENERATE' && !!payload.feedbackEventId
+  if (rescheduling) feedbackError.value = ''
   error.value = ''
   notice.value = ''
   busy.value = true
@@ -263,12 +277,15 @@ async function run(action, payload, message) {
       localBlocks.value = null
       clearEditor()
     }
-    applyView(result)
+    applyView(result, true)
     if (action === 'CONFIRM') void reminders.changed()
-    notice.value = message || (result.draft?.source === 'QWEN' ? 'AI 日程草稿已生成，请核对时间轴。'
-      : payload.ai ? '已按当前顺序和估时生成草稿。' : '规则草稿已生成，请核对时间轴。')
+    notice.value = message || (result.draft ? '草稿已生成，请核对时间轴。' : '已刷新当前日程。')
   } catch (failure) {
-    if (!controller.signal.aborted && payload.feedbackEventId && failure.response?.status === 404) {
+    if (!controller.signal.aborted && rescheduling && failure.response?.status === 400) {
+      const blocker = failure.response?.data?.message || '当前安排不满足补排条件。'
+      feedbackError.value = blocker
+      error.value = blocker
+    } else if (!controller.signal.aborted && payload.feedbackEventId && failure.response?.status === 404) {
       selectedFeedback.value = null
       feedbackError.value = '这条反馈已失效或不符合补排条件，请从历史记录重新选择。'
     } else if (!controller.signal.aborted && (payload.feedbackEventId || feedbackDraft.value) && failure.response?.status === 409 && !dirty.value) {
@@ -306,10 +323,15 @@ async function runAiSchedule(retry) {
     }
     const fresh = await api.getSchedule(selected, basis.zone, { signal: request.signal })
     if (current() && canApplyScheduleView(fresh, selected, view.value.version, result.version)) {
-      applyView(fresh)
+      applyView(fresh, true)
       completedAiDate.value = selected
-      notice.value = fresh.draft?.source === 'QWEN' ? 'AI 日程草稿已生成，请核对时间轴。'
-        : result.fallback ? `${result.fallback}已生成规则草稿，请核对时间轴。` : '已刷新当前日程。'
+      if (fresh.draft != null && fresh.date === selected && fresh.version === result.version) {
+        aiDraftMeta.value = {
+          date: selected, version: result.version, fallbackReason: result.fallbackReason ?? null,
+          fallback: result.fallback ?? null, draftSource: result.draftSource ?? null
+        }
+      }
+      notice.value = '已刷新当前日程。'
     }
   } catch (failure) {
     if (!current()) return
@@ -496,7 +518,7 @@ async function saveEstimate() {
       previousMinutes: estimateItem.value.estimate
     }, { signal: controller.signal })
     estimateDirty.value = false
-    applyView(result)
+    applyView(result, true)
     notice.value = '预计时长已保存。'
   } catch (failure) {
     reportWrite(failure)
@@ -531,6 +553,8 @@ watch(date, () => {
   scheduleJobs?.clear()
   scheduleJobPending.value = false
   completedAiDate.value = null
+  aiDraftMeta.value = null
+  if (selectedFeedback.value) feedbackError.value = ''
   if (date.value) void router.replace({ query: { ...route.query, date: date.value } })
   view.value = null
   resetLocal()
@@ -597,6 +621,7 @@ onBeforeUnmount(() => {
           <p v-if="feedbackLoading" role="status">正在核验所选反馈…</p>
           <p v-if="feedbackError" role="alert" class="fp-inline-feedback">{{ feedbackError }}</p>
           <template v-if="selectedFeedback">
+            <p v-if="feedbackError" class="fp-caption">请尝试延长可用时段，或调整任务顺序、现有安排后重试。已确认的日程和提醒保持不变。</p>
             <p class="fp-caption">用户自述未启动 · {{ formatHistoryTime(selectedFeedback.time) }}</p>
             <p class="schedule-feedback-task">关联任务：<RouterLink class="fb-link" :to="{ name: 'focusbuddy-task', params: { taskId: selectedFeedback.taskId } }">{{ selectedFeedback.title }}</RouterLink></p>
             <p class="fp-caption">同日不重复安排同一目标。若原步骤已有安排，系统会尝试其他可排步骤，请核对草稿中的实际新增目标。</p>
@@ -616,8 +641,9 @@ onBeforeUnmount(() => {
             <div class="fp-panel-heading">
               <h2>{{ drafting ? '日程草稿 · 编辑中' : '正式安排 · 只读' }}</h2>
               <button v-if="!drafting" class="fb-button fb-button-secondary" :disabled="blocksLocked" @click="adjusting = true">调整</button>
-              <span v-if="view.draft" class="fb-badge">{{ sourceLabels[view.draft.source] }}</span>
+              <span v-if="view.draft" class="fb-badge">来源：{{ sourceLabels[view.draft.source] }}</span>
             </div>
+            <p v-if="draftFallback" class="fp-inline-feedback" role="status">{{ draftFallback }}</p>
             <p v-if="!view.windows.length" class="fp-caption">请先在日程工具中保存可用时段。</p>
             <p v-if="locked.size" class="fp-caption">已到计划开始时间、已完成或关联进行中专注的时间块会保留。</p>
             <p v-if="mode === 'board'" class="fp-caption">浅绿色为可用时段 · 拖动按 5 分钟吸附，精确编辑可选到分钟。</p>

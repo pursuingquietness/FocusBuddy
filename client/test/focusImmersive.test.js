@@ -289,5 +289,45 @@ test('cancelled session resets orb calmly without celebrate state', async () => 
   })
   try {
     assert.equal(find(f.root, el => el.props['data-state'])?.props['data-state'], 'cancelled')
+    assert.match(text(f.root), /已取消/)
+    assert.doesNotMatch(text(f.root), /这次有开始行动吗/)
+  } finally { f.cleanup() }
+})
+
+test('ended session supports one-click feedback, local skip without writing, and differentiated follow-ups', async () => {
+  const feedbackPosts = []
+  const ended = {
+    id: 503, taskId: 70, stepId: 72, status: 'ENDED', endReason: 'USER_ENDED', durationSeconds: 600,
+    remainingSeconds: 120, serverTime: '2026-12-15T10:00:00Z'
+  }
+  const f = await mountFocus('/focusbuddy/focus', {
+    getActiveSession: async () => ended,
+    listFeedback: async () => ({ items: [], supportsRequestKeys: true }),
+    reportFeedback: async (id, body) => {
+      feedbackPosts.push({ id, body })
+      return { id: 88, taskId: id, sessionId: ended.id, ...body, createdAt: '2026-12-15T10:02:00Z' }
+    }
+  })
+  try {
+    assert.ok(button(f.root, '有开始'))
+    assert.ok(button(f.root, '还没有'))
+    assert.ok(button(f.root, '跳过'))
+    assert.equal(button(f.root, '提交行动反馈'), undefined)
+
+    // Skip hides feedback locally with zero API posts and can be reopened
+    await button(f.root, '跳过').props.onClick()
+    await flush()
+    assert.equal(feedbackPosts.length, 0)
+    assert.ok(button(f.root, '已跳过，重新填写反馈'))
+    await button(f.root, '已跳过，重新填写反馈').props.onClick()
+    await flush()
+
+    // One-click "还没有" sends feedback and unlocks reschedule + 2-min retry
+    await button(f.root, '还没有').props.onClick()
+    await flush()
+    assert.equal(feedbackPosts.length, 1)
+    assert.equal(feedbackPosts[0].body.reportedStarted, false)
+    assert.match(text(f.root), /按这次反馈补排/)
+    assert.match(text(f.root), /再试 2 分钟/)
   } finally { f.cleanup() }
 })

@@ -16,13 +16,15 @@ const selected = ref(props.session.stepId ?? null)
 const step = computed(() => available.value.find(item => item.id === selected.value))
 const confirming = ref(false)
 const warning = ref('')
+const started = computed(() => state.feedback?.taskId === props.session.taskId && state.feedback.sessionId === props.session.id
+  ? state.feedback.reportedStarted : undefined)
 const feedbackId = computed(() => {
   const row = state.feedback
   return row?.reportedStarted === false && row.sessionId === props.session.id && row.taskId === props.session.taskId
     && Number.isSafeInteger(row.id) && isBusinessId(String(row.id)) ? String(row.id) : null
 })
 const target = computed(() => ({ taskId: String(props.session.taskId),
-  stepId: props.session.stepId == null ? undefined : String(props.session.stepId) }))
+  stepId: available.value.some(item => item.id === props.session.stepId) ? String(props.session.stepId) : undefined }))
 async function complete() {
   if (!step.value || props.locked) return
   confirming.value = false
@@ -41,10 +43,12 @@ function refine() {
 <template>
   <p v-if="tasks.state.error || warning" class="fp-inline-feedback is-error" role="alert">{{ tasks.state.error || warning }}</p>
   <div v-if="isActionableTask(task)" class="fp-separated">
-    <div v-if="feedbackId" class="fp-actions">
-      <RouterLink v-if="!session.stepId || step" class="fb-button fb-button-secondary" @click="emit('prepare')" :to="{ path: '/focusbuddy/focus', query: { ...target, minutes: '2' } }">再试 2 分钟</RouterLink>
+    <p v-if="started === true">已经开始了。可以继续做，也可以先确认实际完成的步骤。</p>
+    <p v-else-if="started === false">先把第一步缩小，或换个时间再试。</p>
+    <div v-if="started === false" class="fp-actions">
+      <RouterLink class="fb-button fb-button-primary" @click="emit('prepare')" :to="{ path: '/focusbuddy/focus', query: { ...target, minutes: '2' } }">再试 2 分钟</RouterLink>
       <button class="fb-button" :disabled="locked" @click="refine">请 AI 细拆（先预填）</button>
-      <RouterLink class="fb-button" :to="{ name: 'focusbuddy-schedule', query: { feedbackEventId: feedbackId } }">按这次反馈补排</RouterLink>
+      <RouterLink v-if="feedbackId" class="fb-button" :to="{ name: 'focusbuddy-schedule', query: { feedbackEventId: feedbackId } }">按这次反馈补排</RouterLink>
     </div>
     <p class="fp-caption">计时与反馈不会自动完成步骤。</p>
     <label v-if="!session.stepId && available.length">选择实际完成的步骤
@@ -64,9 +68,15 @@ function refine() {
       </div>
     </div>
     <p v-if="tasks.state.notice" class="fp-caption" role="status">{{ tasks.state.notice }}</p>
-    <div v-if="available.length" class="fp-actions">
+    <div v-if="started !== false && available.length" class="fp-actions">
       <RouterLink class="fb-button fb-button-secondary" @click="emit('prepare')" :to="{ path: '/focusbuddy/focus', query: { taskId: target.taskId, stepId: String(available[0].id) } }">准备下一个待办步骤</RouterLink>
     </div>
+    <div v-if="started === true" class="fp-actions">
+      <RouterLink class="fb-button fb-button-primary" @click="emit('prepare')" :to="{ path: '/focusbuddy/focus', query: target }">再来一段</RouterLink>
+    </div>
+  </div>
+  <div v-if="state.feedback" class="fp-actions">
+    <RouterLink class="fb-link" :to="{ name: 'focusbuddy-task', params: { taskId: target.taskId } }">{{ started === false ? '先收工' : '先收工，返回任务' }}</RouterLink>
   </div>
 </template>
 <style scoped>

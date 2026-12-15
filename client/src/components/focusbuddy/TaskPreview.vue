@@ -69,6 +69,8 @@ watch([() => props.task, () => props.owner, () => props.online, retry], async ([
             query: { taskId: String(task.id), stepId: next ? String(next.id) : undefined } }">
             <WorkspaceIcon name="timer" />{{ next ? '专注这一步' : '专注整个任务' }}
           </RouterLink>
+          <RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-task', params: { taskId: String(task.id) },
+            query: { mode: 'direct', ...(next ? { stepId: String(next.id) } : {}) } }">直接做（不计时）</RouterLink>
         </template>
         <p v-else class="fp-caption">任务{{ statusLabels[detail.status] }}，可查看步骤与反馈记录。</p>
       </template>

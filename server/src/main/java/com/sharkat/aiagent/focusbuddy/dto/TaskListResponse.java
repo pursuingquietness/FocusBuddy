@@ -12,14 +12,26 @@ public record TaskListResponse(List<TaskSummary> items, Long nextBeforeId, Strin
     }
 
     public static TaskListResponse from(TaskPage page) {
-        return new TaskListResponse(page.tasks().stream().map(task -> new TaskSummary(task.id(), task.title(),
-                task.category(), task.status(), task.version(), task.createdAt(), task.updatedAt(),
-                task.completedAt(), task.deadlineAt())).toList(), page.nextBeforeId(), page.nextCursor(), page.orderVersion());
+        var empty = new StepProgress(0, 0);
+        var items = page.tasks().stream().map(task -> {
+            var progress = page.stepProgress().getOrDefault(task.id(), empty);
+            return new TaskSummary(task.id(), task.title(), task.category(), task.status(), task.version(),
+                    task.createdAt(), task.updatedAt(), task.completedAt(), task.deadlineAt(),
+                    progress.completedStepCount(), progress.totalStepCount());
+        }).toList();
+        return new TaskListResponse(items, page.nextBeforeId(), page.nextCursor(), page.orderVersion());
     }
 
     public record TaskSummary(long id, String title, String category, TaskStatus status, long version,
                               @JsonFormat(shape = JsonFormat.Shape.STRING) OffsetDateTime createdAt,
                               @JsonFormat(shape = JsonFormat.Shape.STRING) OffsetDateTime updatedAt,
                               @JsonFormat(shape = JsonFormat.Shape.STRING) OffsetDateTime completedAt,
-                              @JsonFormat(shape = JsonFormat.Shape.STRING) OffsetDateTime deadlineAt) { }
+                              @JsonFormat(shape = JsonFormat.Shape.STRING) OffsetDateTime deadlineAt,
+                              int completedStepCount, int totalStepCount) {
+        public TaskSummary(long id, String title, String category, TaskStatus status, long version,
+                           OffsetDateTime createdAt, OffsetDateTime updatedAt, OffsetDateTime completedAt,
+                           OffsetDateTime deadlineAt) {
+            this(id, title, category, status, version, createdAt, updatedAt, completedAt, deadlineAt, 0, 0);
+        }
+    }
 }

@@ -6,6 +6,7 @@ import com.sharkat.aiagent.focusbuddy.dto.FeedbackRequest;
 import com.sharkat.aiagent.focusbuddy.dto.TaskDetails;
 import com.sharkat.aiagent.focusbuddy.dto.TaskPage;
 import com.sharkat.aiagent.focusbuddy.model.*;
+import com.sharkat.aiagent.focusbuddy.dto.StepProgress;
 import com.sharkat.aiagent.focusbuddy.service.BusinessDataException;
 import com.sharkat.aiagent.focusbuddy.service.BusinessDataService;
 import org.junit.jupiter.api.Test;
@@ -23,6 +24,7 @@ import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -90,13 +92,18 @@ class TaskControllerTest {
     void listReturnsOnlyPublicSummaryFieldsAndTheNextCursor() {
         var newest = new Task(72, 420, key, "c".repeat(64), "Second task", "general", TaskStatus.TODO, null, 0, TIME, TIME);
         var older = new Task(70, 420, key, "c".repeat(64), "First task", "general", TaskStatus.TODO, null, 0, TIME, TIME);
-        when(service.listTasks(20, null)).thenReturn(new TaskPage(List.of(newest, older), 70L));
+        when(service.listTasks(20, null)).thenReturn(new TaskPage(List.of(newest, older), 70L, null, null,
+                Map.of(72L, new StepProgress(1, 4))));
         runner(true).run(context -> {
             String body = mvc(context).perform(get("/api/focusbuddy/tasks").contextPath("/api"))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.items[0].id").value(72))
                     .andExpect(jsonPath("$.items[0].title").value("Second task"))
+                    .andExpect(jsonPath("$.items[0].completedStepCount").value(1))
+                    .andExpect(jsonPath("$.items[0].totalStepCount").value(4))
                     .andExpect(jsonPath("$.items[1].id").value(70))
+                    .andExpect(jsonPath("$.items[1].completedStepCount").value(0))
+                    .andExpect(jsonPath("$.items[1].totalStepCount").value(0))
                     .andExpect(jsonPath("$.nextBeforeId").value(70))
                     .andExpect(jsonPath("$.items[0].userId").doesNotExist())
                     .andExpect(jsonPath("$.items[0].clientRequestId").doesNotExist())
@@ -104,7 +111,8 @@ class TaskControllerTest {
             var item = json.readTree(body).path("items").get(0);
             var fields = new java.util.HashSet<String>();
             item.fieldNames().forEachRemaining(fields::add);
-            assertThat(fields).isEqualTo(Set.of("id", "title", "category", "status", "version", "createdAt", "updatedAt", "completedAt", "deadlineAt"));
+            assertThat(fields).isEqualTo(Set.of("id", "title", "category", "status", "version", "createdAt", "updatedAt",
+                    "completedAt", "deadlineAt", "completedStepCount", "totalStepCount"));
             verify(service).listTasks(20, null);
         });
     }

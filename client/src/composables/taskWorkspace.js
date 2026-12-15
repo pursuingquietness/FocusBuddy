@@ -403,7 +403,7 @@ export function readStoredQueueItem(item) {
     checked: isPendingItem({ status }) && item.checked === true, status, savedTaskId,
     error: typeof item.error === 'string' ? item.error : '',
     selectedPathIndex: nonNegativeInt(item.selectedPathIndex) && item.selectedPathIndex < paths.length ? item.selectedPathIndex : 0,
-    paths, suggestionMeta }
+    paths, suggestionMeta, userPrompt: typeof item.userPrompt === 'string' ? item.userPrompt.slice(0, 2000) : '' }
 }
 
 function message(error) {
@@ -474,7 +474,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     items: [], nextBeforeId: null, nextCursor: null, deadlineOrder: 'asc', orderMode: 'deadline',
     taskOrderVersion: null, stepOrdering: null, listLoaded: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
     pending: null, suggestionRequest: null, suggestionSettled: false, busy: '', error: '', notice: '', online: initiallyOnline, recoveryError: false,
-    candidateQueue: [], activeQueueId: null, batchSaveProgress: null })
+    candidateQueue: [], activeQueueId: null, replaceTargetId: null, candidateDecision: null, batchSaveProgress: null })
   let disposed = false
   let sequence = 0
   let controller
@@ -533,6 +533,41 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     state.suggestion = item?.suggestionMeta ?? null
   }
 
+  function setReplaceTarget(id) {
+    state.replaceTargetId = assistantSession && isPendingItem(queueItem(id)) ? id : null
+    state.candidateDecision = null
+    persistAssistantSession()
+  }
+
+  function clearCandidateDecision() {
+    setReplaceTarget(null)
+  }
+
+  function keepBothCandidates() {
+    clearCandidateDecision()
+  }
+
+  function linkIncoming(incoming) {
+    const target = queueItem(state.replaceTargetId)
+    if (!isPendingItem(target) || !isPendingItem(incoming) || target.id === incoming.id) return
+    state.candidateDecision = {
+      incomingId: incoming.id, targetId: target.id,
+      targetTitle: target.paths[target.selectedPathIndex].draft.title,
+      incomingTitle: incoming.paths[incoming.selectedPathIndex].draft.title
+    }
+  }
+
+  function applyReplaceCandidate(incomingId, targetId) {
+    const incoming = queueItem(incomingId)
+    const target = queueItem(targetId)
+    if (!mayEditQueue() || incomingId === targetId || !isPendingItem(target) || !isPendingItem(incoming)) return
+    syncDraftToActiveItem()
+    target.checked = false
+    incoming.checked = true
+    loadQueueItemIntoEditor(incoming)
+    clearCandidateDecision()
+  }
+
   function makeQueueItem({ source, draft, tool, suggestionMeta = null, id = tool?.requestId }) {
     if (!id) {
       const base = createRequestKey()
@@ -577,6 +612,12 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     syncDraftToActiveItem()
     const owner = identityId(state.user)
     const key = assistantSessionKey(owner)
+    const eligible = item => isPendingItem(item) || item?.status === 'saving'
+    if (state.replaceTargetId && (!eligible(queueItem(state.replaceTargetId))
+        || (state.candidateDecision && !eligible(queueItem(state.candidateDecision.incomingId))))) {
+      state.replaceTargetId = null
+      state.candidateDecision = null
+    }
     state.storageWarning = ''
     const messages = state.messages.filter(entry => entry.status !== 'pending').slice(-40)
     try {
@@ -586,7 +627,8 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       }
       storage.setItem(key, JSON.stringify({
         version: 1, userId: owner, inbox: state.inbox, conversationId: state.conversationId, description: state.description, messages,
-        candidateQueue: state.candidateQueue.map(item => ({ ...item, status: item.status === 'saving' ? 'pending' : item.status })),
+        replaceTargetId: state.replaceTargetId, candidateDecision: state.candidateDecision,
+        candidateQueue: state.candidateQueue.map(item => ({ ...item, savedTask: undefined, status: item.status === 'saving' ? 'pending' : item.status })),
         activeQueueId: state.activeQueueId
       }))
     } catch {
@@ -611,6 +653,13 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       if (!Array.isArray(inbox) || inbox.some(entry => typeof entry?.message !== 'string')) invalidChat()
       Object.assign(state, { inbox, messages, candidateQueue, description: parsed.description, conversationId: parsed.conversationId,
         activeQueueId: parsed.activeQueueId })
+      if (isPendingItem(queueItem(parsed.replaceTargetId))) {
+        state.replaceTargetId = parsed.replaceTargetId
+        if (parsed.candidateDecision?.targetId === state.replaceTargetId) {
+          linkIncoming(queueItem(parsed.candidateDecision.incomingId))
+          if (!state.candidateDecision) state.replaceTargetId = null
+        }
+      }
       // V1 saved the selected path as a single candidate. The queue records which path was selected.
       for (const item of candidateQueue) {
         if (item.status === 'saved' && item.paths.length > 1) markQueueSaved(item, item.savedTaskId)
@@ -663,7 +712,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     Object.assign(state, { user: null, inbox: [], storageWarning: '', description: '', savedTask: null, savedCandidateTaskId: null, stepOrdering: null, draft: emptyDraft(),
       selectedCandidateId: null, suggestion: null, pending: null, suggestionRequest: null, suggestionSettled: false,
       notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
-      candidateQueue: [], activeQueueId: null, batchSaveProgress: null })
+      candidateQueue: [], activeQueueId: null, replaceTargetId: null, candidateDecision: null, batchSaveProgress: null })
     try {
       // If the authenticated Assistant route just opened, try verifying identity even in offline mode.
       if (!assistantSession || id !== undefined) requireOnline()
@@ -746,7 +795,9 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         syncDraftToActiveItem()
         const { suggestedTimeboxSeconds, reason } = suggestion
         const item = makeQueueItem({ source: 'suggestion', draft, suggestionMeta: { suggestedTimeboxSeconds, reason } })
+        item.userPrompt = description
         state.candidateQueue.push(item)
+        if (!state.candidateDecision) linkIncoming(item)
         loadQueueItemIntoEditor(item)
         persistAssistantSession()
       } else {
@@ -837,7 +888,21 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     if (snapshot) clearChat(snapshot)
     else state.chatRetry = null
     if (index !== undefined && text(state.description) === state.messages[index].text) state.description = ''
-    if (assistantSession) persistAssistantSession()
+    if (assistantSession) {
+      if (state.replaceTargetId && !state.candidateDecision) {
+        syncDraftToActiveItem()
+        const tool = reply.tools.find(tool => tool.kind === 'candidate')
+        const incoming = tool && makeAgentQueueItems(tool).find(item => !queueItem(item.id))
+        if (incoming && isPendingItem(queueItem(state.replaceTargetId))) {
+          incoming.userPrompt = state.messages[index]?.text ?? snapshot?.request?.message ?? ''
+          incoming.checked = true
+          state.candidateQueue.push(incoming)
+          linkIncoming(incoming)
+          loadQueueItemIntoEditor(incoming)
+        } else state.replaceTargetId = null
+      }
+      persistAssistantSession()
+    }
   }
 
   function readChatJob(job, snapshot) {
@@ -997,6 +1062,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       persistAssistantSession()
       return false
     }
+    if (!state.candidateDecision && !state.chatRetry) state.replaceTargetId = null
     state.description = description
     persistAssistantSession()
     if (state.storageWarning) return false
@@ -1097,6 +1163,9 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     if (!item) {
       if (isMultiPath ? tool.paths[targetIndex].savedTaskId : tool.savedTaskId) return false
       item = isMultiPath ? makeAgentQueueItems(tool)[targetIndex] : makeQueueItem({ source: 'agent', tool })
+      const replyIndex = state.messages.findIndex(entry => entry.tools?.includes(tool))
+      const prompt = state.messages[replyIndex - 1]
+      item.userPrompt = prompt?.role === 'user' ? prompt.text : ''
       item.checked = true
       state.candidateQueue.push(item)
     } else if (item.status === 'discarded') {
@@ -1160,7 +1229,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     Object.assign(state, { inbox: [], messages: [], conversationId: null, chatRetry: null, chatPreview: null, draft: emptyDraft(),
       selectedCandidateId: null, suggestion: null,
       suggestionRequest: null, suggestionSettled: false, description: '',
-      candidateQueue: [], activeQueueId: null, batchSaveProgress: null })
+      candidateQueue: [], activeQueueId: null, replaceTargetId: null, candidateDecision: null, batchSaveProgress: null })
   }
 
   function focusQueueItem(item) {
@@ -1273,19 +1342,31 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       const saved = await api.createTask(submitted, key, { signal: operation.signal, ...(candidate ? { candidate: true } : {}) })
       if (!current(operation)) return
       let savedId
+      let verifiedTask = null
       if (candidate) {
         if (!/^[a-f0-9]{64}$/.test(saved?.operationId ?? '')) throw flowError('INVALID_RESPONSE')
         const result = chatTool(saved.toolResult, true)
         if (result.kind !== 'saved') throw flowError('INVALID_RESPONSE')
         savedId = String(result.task.id)
         if (!assistantSession) state.savedCandidateTaskId = savedId
+        // Confirmation committed. A detail read failure must never trigger another create.
+        try {
+          const details = await api.getTask(savedId, { signal: operation.signal })
+          if (String(details?.id) === savedId && Array.isArray(details.steps)) verifiedTask = details
+        } catch {
+          // Launch can retry the read independently using savedId.
+          verifiedTask = null
+        }
+        if (!current(operation)) return
       } else {
         if (!Number.isSafeInteger(saved?.id) || saved.id <= 0 || !Array.isArray(saved.steps)) throw flowError('INVALID_RESPONSE')
+        verifiedTask = saved
         if (!assistantSession) state.savedTask = saved
         savedId = String(saved.id)
       }
       if (!assistantSession) clearPending()
-      return savedId
+      if (item && verifiedTask) item.savedTask = verifiedTask
+      return { savedId, task: verifiedTask }
     } catch (error) {
       // A rejected replay or identity check cannot disprove a previous unknown commit.
       if (current(operation) && postStarted && state.pending) {
@@ -1359,7 +1440,8 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         item.status = 'saving'
         persistAssistantSession()
       }
-      const savedId = await saveDraft(operation, payload, item)
+      const saved = await saveDraft(operation, payload, item)
+      const savedId = saved?.savedId
       if (!current(operation) || !savedId) return
       if (item) {
         markQueueSaved(item, savedId)
@@ -1373,6 +1455,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         state.notice = '任务已保存。刷新此链接会重新从服务器读取。'
       }
       await notifySaved(operation, savedId)
+      if (current(operation)) return saved
     } catch (error) {
       if (!current(operation)) return
       markQueueError(item, error)
@@ -1414,7 +1497,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         requireOnline()
         item.status = 'saving'
         persistAssistantSession()
-        const savedId = await saveDraft(operation, payloads[index], item)
+        const savedId = (await saveDraft(operation, payloads[index], item))?.savedId
         if (!current(operation) || !savedId) return
         markQueueSaved(item, savedId)
         savedCount++
@@ -1682,6 +1765,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     }
   }
   return { state, recoverDraft, open, generate, sendChat, cancelChat, togglePreviewThinking, useChatCandidate, discardChatCandidate, confirm, addStep, removeStep, setOnline, dispose, loadTasks, selectTask,
+    setReplaceTarget, clearCandidateDecision, applyReplaceCandidate, keepBothCandidates,
     selectQueueItem, selectQueuePath, toggleQueueChecked, toggleChatCandidate, isChatCandidateSelected,
     addManualQueueItem, discardQueueItem, restoreQueueItem,
     resetConversation, persistAssistantSession, confirmSelected, receiveWorkspaceMessages, useInboxMessage, consumeWorkspaceDescription,

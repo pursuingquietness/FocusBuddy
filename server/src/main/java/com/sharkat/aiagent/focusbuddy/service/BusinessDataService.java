@@ -225,7 +225,8 @@ public final class BusinessDataService {
             var rows = tasks.findPage(userId, beforeId, limit + 1);
             boolean more = rows.size() > limit;
             var page = more ? rows.subList(0, limit) : rows;
-            return new TaskPage(page, more ? page.getLast().id() : null);
+            var progress = tasks.countStepsByTaskIds(userId, page.stream().map(Task::id).toList());
+            return new TaskPage(page, more ? page.getLast().id() : null, null, null, progress);
         });
     }
 
@@ -242,9 +243,11 @@ public final class BusinessDataService {
             long userId = activeUser(false);
             long version = users.taskOrderVersion(userId);
             var rows = tasks.findDeadlinePage(userId, cursor, "asc".equals(order), limit + 1);
-            if (rows.size() <= limit) return new TaskPage(rows, null, null, version);
-            var last = rows.get(limit - 1);
-            return new TaskPage(rows.subList(0, limit), null, new DeadlineCursor(last.deadlineAt(), last.id()).encode(order), version);
+            boolean more = rows.size() > limit;
+            var page = more ? rows.subList(0, limit) : rows;
+            var progress = tasks.countStepsByTaskIds(userId, page.stream().map(Task::id).toList());
+            var next = more ? new DeadlineCursor(page.getLast().deadlineAt(), page.getLast().id()).encode(order) : null;
+            return new TaskPage(page, null, next, version, progress);
         });
     }
 
@@ -258,12 +261,14 @@ public final class BusinessDataService {
             long version = users.taskOrderVersion(userId);
             if (cursor != null && cursor.version() != version) throw new BusinessDataException(CONFLICT);
             var rows = tasks.findRankedPage(userId, "random".equals(mode), cursor, limit + 1);
-            if (rows.size() <= limit) {
-                return new TaskPage(rows.stream().map(TaskRepository.RankedTask::task).toList(), null, null, version);
+            var page = rows.stream().limit(limit).map(TaskRepository.RankedTask::task).toList();
+            var progress = tasks.countStepsByTaskIds(userId, page.stream().map(Task::id).toList());
+            String next = null;
+            if (rows.size() > limit) {
+                var last = rows.get(limit - 1);
+                next = new TaskOrderCursor(version, last.terminal(), last.rank(), last.task().id()).encode(mode);
             }
-            var last = rows.get(limit - 1);
-            var next = new TaskOrderCursor(version, last.terminal(), last.rank(), last.task().id()).encode(mode);
-            return new TaskPage(rows.subList(0, limit).stream().map(TaskRepository.RankedTask::task).toList(), null, next, version);
+            return new TaskPage(page, null, next, version, progress);
         });
     }
 

@@ -105,3 +105,33 @@
   .home-tools button span { display: none; }
   .home-tools .fb-button { min-width: 38px; }
 }
+
+.fp-draft .home-guidance {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin-block: 12px;
+  padding: 12px;
+  border: 1px solid var(--fb-border);
+  border-radius: 12px;
+  background: var(--fb-surface, #fff);
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.home-guidance p, .home-guidance ul { margin: 4px 0; color: var(--fb-text-muted); }
+.home-guidance ul { padding-inline-start: 1.25em; }
+.home-guidance p[role="status"] { color: var(--fb-primary); }
+.home-guidance .fp-actions { margin-top: 8px; }
+.home-guidance.home-batch { flex: 1 1 100%; margin-block: 4px; }
+.fp-draft .home-guidance .fb-button, .fp-draft .fp-actions .fb-button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  min-height: 40px;
+}
+@media (max-width: 760px) {
+  .fp-draft .home-guidance .fp-actions > *, .fp-draft .home-batch .fb-button {
+    width: 100%;
+    text-align: center;
+  }
+}

@@ -2,6 +2,7 @@ package com.sharkat.aiagent.focusbuddy.repository;
 
 import com.sharkat.aiagent.focusbuddy.dto.CreateTaskCommand;
 import com.sharkat.aiagent.focusbuddy.dto.DeadlineCursor;
+import com.sharkat.aiagent.focusbuddy.dto.StepProgress;
 import com.sharkat.aiagent.focusbuddy.dto.TaskOrderCursor;
 import com.sharkat.aiagent.focusbuddy.dto.StatisticsRange;
 import com.sharkat.aiagent.focusbuddy.model.*;
@@ -15,7 +16,9 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.Arrays;
@@ -152,6 +155,19 @@ public class TaskRepository {
 
     private static String arrayLiteral(List<Long> ids) {
         return ids == null ? null : ids.stream().map(String::valueOf).collect(Collectors.joining(",", "{", "}"));
+    }
+
+    public Map<Long, StepProgress> countStepsByTaskIds(long userId, List<Long> taskIds) {
+        if (taskIds == null || taskIds.isEmpty()) return Map.of();
+        var progress = new HashMap<Long, StepProgress>();
+        jdbc.query("SELECT task_id, COUNT(*) FILTER (WHERE status = 'COMPLETED') AS completed_count,"
+                        + " COUNT(*) AS total_count FROM " + steps
+                        + " WHERE user_id=? AND task_id = ANY(?::bigint[]) GROUP BY task_id",
+                row -> {
+                    progress.put(row.getLong("task_id"),
+                            new StepProgress(row.getInt("completed_count"), row.getInt("total_count")));
+                }, userId, arrayLiteral(taskIds));
+        return Map.copyOf(progress);
     }
 
     public record RankedTask(Task task, boolean terminal, long rank) { }

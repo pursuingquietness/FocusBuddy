@@ -1,6 +1,7 @@
 <script setup>
 import { computed, watch } from 'vue'
 import { statusLabels, formatTaskDate, isActionableTask } from '../../constants/focusbuddy.js'
+import TaskProgress from './TaskProgress.vue'
 import DeadlineLabel from './DeadlineLabel.vue'
 import DeadlineOrder from './DeadlineOrder.vue'
 import OrderMove from './OrderMove.vue'
@@ -82,6 +83,7 @@ function open(event, task, navigate) {
                 <span class="fb-task-title">{{ task.title }}</span>
                 <span class="fb-task-meta">
                   <span>{{ statusLabels[task.status] || task.status }}</span>
+                  <TaskProgress :completed="task.completedStepCount" :total="task.totalStepCount" compact />
                   <span v-if="task.category">{{ task.category }}</span>
                   <DeadlineLabel v-if="task.deadlineAt" :deadline="task.deadlineAt" :actionable="isActionableTask(task)" />
                   <span v-else-if="task.createdAt">创建于 {{ formatTaskDate(task.createdAt) }}</span>

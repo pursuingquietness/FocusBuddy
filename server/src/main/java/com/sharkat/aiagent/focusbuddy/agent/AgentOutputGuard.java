@@ -158,7 +158,8 @@ public final class AgentOutputGuard {
                 exceptionType.isBlank() ? "IllegalArgumentException" : exceptionType, cause);
     }
 
-    private static String stripSingleFence(String rawText) {
+    public static String stripSingleFence(String rawText) {
+        if (rawText == null) return null;
         String trimmed = rawText.trim();
         int firstNewline = trimmed.indexOf('\n');
         if (!trimmed.startsWith(FENCE) || firstNewline < 0
