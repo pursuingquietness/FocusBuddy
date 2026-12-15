@@ -6,7 +6,7 @@
     export PGVECTOR_PASSWORD
 
     # The official entrypoint calls this only when initializing a new volume.
-    for version in 001 002 003 004 005 006 007 008; do
+    for version in 001 002 003 004 005 006 007 008 018; do
         set -- "$FOCUSBUDDY_MIGRATIONS_DIR"/V"${version}"__*.sql
         test "$#" -eq 1
         test -f "$1"

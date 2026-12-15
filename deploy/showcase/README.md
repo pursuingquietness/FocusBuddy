@@ -1,4 +1,4 @@
-# FocusBuddy 0.4.1 展示版部署
+# FocusBuddy 0.5.0 展示版部署
 
 > 本文为独立 Linux 主机的展示版方案，不是微信云托管配置。所需 Compose 挂载文件、快照工具和后端镜像检查脚本随仓库提供。本地构建及启动检查不等于公网 HTTPS、真实模型或云平台验收，部署前须在目标环境核对域名、证书和备份。
 
@@ -24,7 +24,7 @@ cd /path/to/new-release
 
 1. 准备 Linux、Docker Engine、Compose 插件、可用于预发布访问的域名和证书。证书须覆盖该域名，将 `fullchain.pem`、`privkey.pem` 放在快照外的受控目录。
 2. 从 `deploy/showcase/.env.example` 复制一份到快照外，设为 `0600`。将 `SHOWCASE_REVISION` 设置为清单的 `revision`，填写域名、证书绝对路径和两份独立随机数据库密码。预发布保留回环绑定，先让 Qwen Key 留空。真实值通过主机受控配置交付。
-3. 使用独立 Compose 项目名和新数据卷。DB 首次初始化时依次应用 V001–V008，应用只使用 `focusbuddy_app` 的业务表权限。已有数据卷须先确认版本、角色、备份和迁移授权。初始化失败时停止并排查已执行脚本。
+3. 使用独立 Compose 项目名和新数据卷。DB 首次初始化时依次应用 V001–V008 和 V018，应用只使用 `focusbuddy_app` 的业务表权限。已有数据卷须先确认版本、角色、备份和迁移授权。初始化失败时停止并排查已执行脚本。
 
 ```sh
 export SHOWCASE_ENV=/path/to/private/showcase.env
@@ -33,7 +33,7 @@ compose config --quiet
 compose build
 compose run --no-deps --rm --entrypoint java \
   -v "$PWD/scripts/CheckReleaseJar.java:/tmp/CheckReleaseJar.java:ro" \
-  backend /tmp/CheckReleaseJar.java /app/target/sharkat-ai-agent-0.4.1-SNAPSHOT.jar
+  backend /tmp/CheckReleaseJar.java /app/target/sharkat-ai-agent-0.5.0.jar
 compose up -d --no-build
 compose ps
 ```

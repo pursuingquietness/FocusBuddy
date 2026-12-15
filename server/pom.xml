@@ -10,12 +10,16 @@
     </parent>
     <groupId>com.sharkat</groupId>
     <artifactId>sharkat-ai-agent</artifactId>
-    <version>0.4.1-SNAPSHOT</version>
+    <version>0.5.0</version>
     <name>sharkat-ai-agent</name>
     <description>sharkat-ai-agent</description>
     <url/>
     <licenses>
-        <license/>
+        <license>
+            <name>MIT License</name>
+            <url>https://opensource.org/licenses/MIT</url>
+            <distribution>repo</distribution>
+        </license>
     </licenses>
     <developers>
         <developer/>

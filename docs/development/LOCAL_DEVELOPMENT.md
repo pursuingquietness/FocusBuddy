@@ -23,8 +23,8 @@ $env:PGVECTOR_USERNAME = 'sharkat' # 与 .env 中保持一致
 $env:PGVECTOR_PASSWORD = Read-Host '输入 .env 中设置的 PGVECTOR_PASSWORD'
 cd server
 .\mvnw.cmd -B -DskipTests clean package
-java ../scripts/CheckReleaseJar.java target/sharkat-ai-agent-0.4.1-SNAPSHOT.jar
-java -jar target/sharkat-ai-agent-0.4.1-SNAPSHOT.jar --spring.profiles.active=local --server.address=127.0.0.1
+java ../scripts/CheckReleaseJar.java target/sharkat-ai-agent-0.5.0.jar
+java -jar target/sharkat-ai-agent-0.5.0.jar --spring.profiles.active=local --server.address=127.0.0.1
 ```
 
 在另一个终端启动前端。
@@ -144,7 +144,7 @@ V016 将候选槽与作业成功结果同事务提交，且按现有 `PendingAct
 ### Redis 联合验收与恢复
 
 1. 从待验收提交创建独立干净检出。前端使用 `npm ci --prefer-offline --no-audit --no-fund`。给 Maven 指定独立可写缓存的绝对路径，依次运行前端、离线后端、旧 PostgreSQL 与认证日程、上文 10 类真实中间件白名单。旧 PostgreSQL 测试可在无宿主端口的容器中运行，让 Maven 容器共享其网络命名空间，沿用旧测试的回环连接。每类用例数须大于零，失败、错误和跳过均须为零。
-2. 本地 Compose 的空卷初始化 V001–V008 和 V018。展示环境需单独核对 V018 迁移。隔离验收分别对空库顺序执行 V001–V017，对 V008 测试库备份后只追加 V009–V017，逐文件检查 `psql -X -v ON_ERROR_STOP=1 -f` 的退出码。升级后核对旧记录、约束、索引及应用角色访问权。展示版的初始化授权仅覆盖当时已有对象，手工迁移后需核对新增表和序列的授权。应用启动时无需重复应用迁移。
+2. 本地 Compose 的空卷初始化 V001–V008 和 V018。展示版新数据卷首次初始化时也会依次应用 V001–V008 和 V018，已有展示版数据卷仍需手动核对 V018 是否已应用。隔离验收分别对空库顺序执行 V001–V017，对 V008 测试库备份后只追加 V009–V017，逐文件检查 `psql -X -v ON_ERROR_STOP=1 -f` 的退出码。升级后核对旧记录、约束、索引及应用角色访问权。展示版的初始化授权仅覆盖当时已有对象，手工迁移后需核对新增表和序列的授权。应用启动时无需重复应用迁移。
 3. 归档本轮 Surefire XML 后再用 Wrapper 执行 `-DskipTests clean package`。动态定位可执行 JAR，运行 `java scripts/CheckReleaseJar.java <JAR>`，记录它与 `client/dist` 的 SHA-256 摘要。用独立回环端口启动 JAR 和静态产物，同源代理 `/api` 并关闭 SSE 缓冲。核对 `/api/health`、Redis 探针和 PostgreSQL Session。隔离作业仅使用回环假 Qwen，默认与生产配置的升级链路保持关闭。
 4. Redis 故障时查看 Compose 健康和应用 `redis_status`，核对密码、网络及命令超时。系统拒绝新付费作业和模型发送，手工路径和已持久作业查询可继续。动态发布的宿主端口在容器重新启动后可能改变，复测前用 `docker compose port redis 6379` 核对实际映射。恢复后用原键核对 PostgreSQL 状态与工具结果。Redis 重启会重置限流窗口，供应商结果未知的作业保留原记录。日志只留状态、计数和耗时。必要时关闭隔离作业开关并重启对应实例，保留数据库记录，按已验证备份处理数据库回退。验收结束只按归属清理本轮资源。
 

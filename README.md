@@ -211,7 +211,7 @@ flowchart TB
 
 按以下步骤启动后，即可使用注册登录、手工任务、番茄钟、历史记录与规则日程：
 
-1. **准备配置**：在项目根目录准备本地 `.env`（填写 `PGVECTOR_USERNAME` / `PGVECTOR_PASSWORD`）。**密钥只放在本地 `.env` 或后端环境变量里，不要写进前端 `VITE_*`，也不要提交到 Git。**
+1. **准备配置**：在项目根目录将 [.env.example](.env.example) 复制为本地 `.env`（填写 `PGVECTOR_USERNAME` / `PGVECTOR_PASSWORD`）。**密钥只放在本地 `.env` 或后端环境变量里，不要写进前端 `VITE_*`，也不要提交到 Git。**
 2. **启动 PostgreSQL**：
    
    ```powershell
@@ -262,7 +262,9 @@ flowchart TB
 ```powershell
 .\scripts\verify.ps1 backend   # 后端离线单测
 .\scripts\verify.ps1 frontend  # 前端单测与构建
-.\scripts\verify.ps1 eval      # 离线评测三套件
+.\scripts\verify.ps1 eval      # 离线 Agent 评测（默认 agent 套件）
+.\scripts\verify.ps1 eval -EvalSuite schedule      # 日程评测
+.\scripts\verify.ps1 eval -EvalSuite output-guard  # 输出安检评测
 ```
 
 ## 目录结构
@@ -277,3 +279,9 @@ FocusBuddy/
 ├── docker-compose.yml    # 本地开发容器编排
 └── README.md
 ```
+
+## 开源许可证
+
+FocusBuddy 采用 MIT 许可证发布，详见 [LICENSE](LICENSE)。
+
+随附的 Maven Wrapper 材料保留 Apache-2.0 许可和声明，详见 [licenses/maven-wrapper-LICENSE.txt](licenses/maven-wrapper-LICENSE.txt) 和 [licenses/maven-wrapper-NOTICE.txt](licenses/maven-wrapper-NOTICE.txt)。

@@ -11,6 +11,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 ROOT_FILES = {".dockerignore", "server/.mvn/settings.xml", "server/Dockerfile", "server/pom.xml"}
 EXTRA_FILES = {
+    "LICENSE",
     "compose.showcase.yml",
     "deploy/showcase/.env.example",
     "deploy/showcase/README.md",
@@ -58,7 +59,7 @@ def main():
     files = dict(deployment_inputs())
     digests = {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
     source_sha = hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
-    revision = "0.4.1-" + source_sha[:12]
+    revision = "0.5.0-" + source_sha[:12]
     manifest = {
         "revision": revision,
         "baseCommit": git("rev-parse", "HEAD").strip(),

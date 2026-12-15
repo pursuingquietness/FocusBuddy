@@ -82,7 +82,7 @@ async function start() {
   const pgBin = process.env.FOCUSBUDDY_PG_BIN || defaultPgBin
   const psql = pgBin ? path.join(pgBin, windows ? 'psql.exe' : 'psql') : 'psql'
   if (spawnSync(psql, ['--version'], { windowsHide: true, stdio: 'ignore' }).status !== 0) throw new Error('BLOCKED: PostgreSQL psql is unavailable; set FOCUSBUDDY_PG_BIN to the installed bin directory')
-  for (const required of [path.join(ROOT, 'server/target/sharkat-ai-agent-0.4.1-SNAPSHOT.jar'), path.join(ROOT, 'client/dist/index.html')]) if (!fs.existsSync(required)) throw new Error('BLOCKED: required build file missing: ' + required)
+  for (const required of [path.join(ROOT, 'server/target/sharkat-ai-agent-0.5.0.jar'), path.join(ROOT, 'client/dist/index.html')]) if (!fs.existsSync(required)) throw new Error('BLOCKED: required build file missing: ' + required)
   const schema = 'focusbuddy_demo_' + randomUUID().replaceAll('-', '')
   const output = path.join(ROOT, 'tmp/run/' + schema)
   fs.mkdirSync(output, { recursive: true }); fs.mkdirSync(path.dirname(PRIVATE), { recursive: true })
@@ -108,7 +108,7 @@ async function start() {
     if (backend?.exitCode === null) return
     const childEnv = { ...process.env, FOCUSBUDDY_DEV_USER_ID: String(state.userId), FOCUSBUDDY_EXPIRY_ENABLED: 'true', FOCUSBUDDY_SCHEDULE_QWEN_ENABLED: 'false', DASHSCOPE_API_KEY: 'owned-fake-no-real-key' }
     let launchError
-    backend = spawn('java', ['-Xmx512m', '-jar', path.join(ROOT, 'server/target/sharkat-ai-agent-0.4.1-SNAPSHOT.jar'), '--spring.profiles.active=local,focusbuddy-dev', '--focusbuddy.database.schema=' + schema, '--focusbuddy.expiry.fixed-delay-ms=1000', '--focusbuddy.expiry.initial-delay-ms=1000', '--spring.ai.dashscope.base-url=http://127.0.0.1:' + PORT, '--spring.ai.dashscope.chat.base-url=http://127.0.0.1:' + PORT, '--spring.ai.dashscope.api-key=owned-fake-no-real-key', '--spring.ai.dashscope.chat.api-key=owned-fake-no-real-key'], { cwd: path.join(ROOT, 'server'), env: childEnv, windowsHide: true, stdio: ['ignore', fs.openSync(path.join(output, 'backend.log'), 'a'), 'ignore'] })
+    backend = spawn('java', ['-Xmx512m', '-jar', path.join(ROOT, 'server/target/sharkat-ai-agent-0.5.0.jar'), '--spring.profiles.active=local,focusbuddy-dev', '--focusbuddy.database.schema=' + schema, '--focusbuddy.expiry.fixed-delay-ms=1000', '--focusbuddy.expiry.initial-delay-ms=1000', '--spring.ai.dashscope.base-url=http://127.0.0.1:' + PORT, '--spring.ai.dashscope.chat.base-url=http://127.0.0.1:' + PORT, '--spring.ai.dashscope.api-key=owned-fake-no-real-key', '--spring.ai.dashscope.chat.api-key=owned-fake-no-real-key'], { cwd: path.join(ROOT, 'server'), env: childEnv, windowsHide: true, stdio: ['ignore', fs.openSync(path.join(output, 'backend.log'), 'a'), 'ignore'] })
     backend.on('error', failure => { launchError = failure.code || 'spawn failed' })
     state.backendPid = backend.pid
     for (let attempt = 0; attempt < 60; attempt++) {
