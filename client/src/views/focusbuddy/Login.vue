@@ -1,10 +1,11 @@
 <script setup>
+import { ArrowRight, LockKeyhole, UserRound } from 'lucide-vue-next'
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { authApi, authMessage } from '../../api/auth.js'
 import { focusBuddyDestination } from '../../router/routes.js'
 import WeChatDialog from '../../components/focusbuddy/WeChatDialog.vue'
-import WorkspaceIcon from '../../components/focusbuddy/WorkspaceIcon.vue'
+import AuthLayout from '../../components/focusbuddy/AuthLayout.vue'
 import { wechatEnabled } from '../../constants/focusbuddy.js'
 
 const router = useRouter()
@@ -46,24 +47,32 @@ async function submit() {
 </script>
 
 <template>
-  <main class="fb-login">
+  <AuthLayout>
     <section class="fb-auth-card" aria-labelledby="auth-title">
-      <p class="fb-auth-brand"><span class="fb-auth-mark"><WorkspaceIcon name="check" /></span><span>FocusBuddy</span></p>
-      <h1 id="auth-title">{{ registering ? '创建账户' : '登录 FocusBuddy' }}</h1>
+      <h1 id="auth-title" :key="registering" aria-live="polite">{{ registering ? '创建账户' : '欢迎回来' }}</h1>
       <p v-if="draftCleanupFailed" class="fb-auth-error" role="alert">已退出，但浏览器未能清除本机草稿。请检查存储权限，重新登录原账号后在偏好中清除。</p>
-      <p class="fb-auth-muted">进入你的任务与专注工作台。</p>
-      <form class="fb-auth-form" @submit.prevent="submit">
+      <p class="fb-auth-muted">{{ registering ? '注册后就能保存任务和专注记录。' : '登录 FocusBuddy，继续你的计划。' }}</p>
+      <form class="fb-auth-form" :aria-busy="busy" @submit.prevent="submit">
         <label>用户名
-          <input v-model="username" autocomplete="username" spellcheck="false" autocapitalize="off" required pattern="[A-Za-z0-9_]{3,32}" maxlength="32" />
+          <span class="fb-auth-input">
+            <UserRound :size="18" aria-hidden="true" />
+            <input v-model="username" placeholder="输入用户名" autocomplete="username" spellcheck="false" autocapitalize="off" required pattern="[A-Za-z0-9_]{3,32}" maxlength="32" />
+          </span>
         </label>
         <label>密码
-          <input v-model="password" type="password" :autocomplete="registering ? 'new-password' : 'current-password'"
-            required maxlength="72" :minlength="registering ? 8 : 1" />
+          <span class="fb-auth-input">
+            <LockKeyhole :size="18" aria-hidden="true" />
+            <input v-model="password" placeholder="输入密码" type="password" :autocomplete="registering ? 'new-password' : 'current-password'"
+              required maxlength="72" :minlength="registering ? 8 : 1" />
+          </span>
         </label>
         <p v-if="registering" class="fb-auth-muted">用户名使用 3–32 位字母、数字或下划线。密码至少 8 个字符，最多 72 个 UTF-8 字节。</p>
         <p v-if="error" class="fb-auth-error" role="alert">{{ error }}</p>
-        <button class="fb-auth-primary" type="submit" :disabled="busy">{{ registering ? '注册并登录' : '登录' }}</button>
-        <button class="fb-auth-secondary" type="button" :disabled="busy" @click="toggleMode">
+        <button class="fb-auth-primary" type="submit" :disabled="busy">
+          {{ busy ? '请稍候…' : registering ? '注册并登录' : '登录' }}
+          <ArrowRight v-if="!busy" :size="18" aria-hidden="true" />
+        </button>
+        <button class="fb-auth-switch" type="button" :disabled="busy" @click="toggleMode">
           {{ registering ? '已有账户，返回登录' : '注册新账户' }}
         </button>
       </form>
@@ -72,5 +81,5 @@ async function submit() {
         <WeChatDialog v-if="scanning" @close="scanning = false" @success="enterWorkspace" />
       </template>
     </section>
-  </main>
+  </AuthLayout>
 </template>

@@ -1,6 +1,7 @@
 package com.sharkat.aiagent.focusbuddy.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.agent.AgentOutputGuard;
 import com.sharkat.aiagent.focusbuddy.redis.GlobalModelRateLimiter.Denied;
 import com.sharkat.aiagent.focusbuddy.agent.ModelCallLog;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestion;
@@ -14,6 +15,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Duration;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
@@ -29,15 +31,22 @@ public final class TaskSuggestionService {
     private final ObjectMapper json;
     private final ExecutorService workers;
     private final Duration timeout;
+    private final AgentOutputGuard.OutputGuardPolicy outputGuardPolicy;
 
     public TaskSuggestionService(CurrentUserProvider identity, TaskSuggestionModel model, ObjectMapper json,
                                  ExecutorService workers, Duration timeout) {
+        this(identity, model, json, workers, timeout, AgentOutputGuard.OutputGuardPolicy.disabled());
+    }
+
+    public TaskSuggestionService(CurrentUserProvider identity, TaskSuggestionModel model, ObjectMapper json,
+                                 ExecutorService workers, Duration timeout, AgentOutputGuard.OutputGuardPolicy outputGuardPolicy) {
         if (timeout.isNegative() || timeout.isZero()) throw new IllegalArgumentException("Positive timeout required");
         this.identity = identity;
         this.model = model;
         this.json = json;
         this.workers = workers;
         this.timeout = timeout;
+        this.outputGuardPolicy = Objects.requireNonNull(outputGuardPolicy);
     }
 
     public TaskSuggestion suggest(String description) {
@@ -73,6 +82,8 @@ public final class TaskSuggestionService {
         long businessDeadline = start + timeout.toNanos();
         String outcome = "INTERNAL_ERROR";
         boolean complete = false;
+        boolean formatCleaned = false;
+        TaskSuggestion.ParseFailure parseFailure = TaskSuggestion.ParseFailure.NONE;
         Future<String> pending = null;
         try {
             call.submitting();
@@ -96,9 +107,21 @@ public final class TaskSuggestionService {
             if (remaining <= 0) throw new TimeoutException();
             String output = pending.get(remaining, TimeUnit.NANOSECONDS);
             complete = output != null;
-            var suggestion = TaskSuggestion.parse(output, json);
+            String candidate = output;
+            if (outputGuardPolicy.cleanMarkdownFence() && TaskSuggestion.isWithinRawSizeLimit(output)) {
+                String cleaned = AgentOutputGuard.stripSingleFence(output);
+                if (cleaned != null) {
+                    formatCleaned = true;
+                    candidate = cleaned;
+                }
+            }
+            TaskSuggestion.ParseResult parsed = TaskSuggestion.parseDetailed(candidate, json);
+            if (parsed.suggestion() == null) {
+                parseFailure = parsed.failure();
+                throw new TaskSuggestionException(INVALID_MODEL_OUTPUT);
+            }
             outcome = "SUCCESS";
-            return suggestion;
+            return parsed.suggestion();
         } catch (RejectedExecutionException failure) {
             call.failed(ModelCallLog.Failure.WORKER_REJECTED, failure);
             outcome = MODEL_BUSY.name();
@@ -142,7 +165,8 @@ public final class TaskSuggestionService {
         } finally {
             call.finish(LOG, outcome, complete);
             if (usageObserver != null) usageObserver.accept(call.summary());
-            LOG.info("event=focusbuddy_task_suggestion entryPoint=task_suggestion requestId={} status={} elapsedMs={}", requestId, outcome,
+            LOG.info("event=focusbuddy_task_suggestion entryPoint=task_suggestion requestId={} status={} formatCleaned={} parseFailure={} elapsedMs={}",
+                    requestId, outcome, formatCleaned, parseFailure.name(),
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
         }
     }

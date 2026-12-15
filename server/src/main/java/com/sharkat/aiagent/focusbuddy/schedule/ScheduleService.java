@@ -490,7 +490,10 @@ public class ScheduleService {
         var available = insertionWindows(current.order(), target, current.day().windows(), occupied, current.earliest());
         var blocks = place(List.of(target), available, occupied, current.earliest(), 1).stream()
                 .filter(block -> !current.carryovers().contains(block)).toList();
-        if (blocks.size() == fixed.size()) throw invalid("现有日程中没有同时满足预计时长、截止时间和排序要求的空档。");
+        if (blocks.size() == fixed.size()) {
+            throw invalid(explainFeedbackInsertionFailure(current.order(), target, current.day().windows(),
+                    occupied, current.earliest()));
+        }
         var fallback = new Draft(feedbackBasis(current, feedback), Source.RULES, validateBlocks(current, blocks), feedback, target.ref());
         return new Generation(current, List.of(target), available, fixed, fallback);
     }

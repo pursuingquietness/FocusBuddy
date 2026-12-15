@@ -26,6 +26,8 @@ test('home omits terminal tasks and preserves loaded order outside the deadline 
 })
 test('only a current eligible confirmed block takes precedence, including rest', () => {
   assert.equal(nextAction(schedule, [soon], now).title, '打开笔记')
+  assert.equal(nextAction(schedule, [soon], now).scheduled, true)
+  assert.equal(nextAction(schedule, [soon], now - 1).scheduled, undefined)
   assert.equal(nextAction(schedule, [soon], now - 1).title, soon.title)
   assert.equal(nextAction(schedule, [soon], Date.parse(block.endsAt)).title, soon.title)
   assert.equal(nextAction({ ...schedule, items: [] }, [soon], now).title, soon.title)

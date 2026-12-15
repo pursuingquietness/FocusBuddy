@@ -349,6 +349,33 @@ class TaskApiPostgresTest {
         assertThat(count("task", userA)).isZero();
     }
 
+    @Test
+    void taskListAggregatesStepCountsPerPageAcrossModesAndIsolatesOwners() {
+        runner(userA).run(context -> {
+            var client = mvc(context);
+            var created = body(client.perform(create(UUID.randomUUID(), INPUT)).andExpect(status().isOk()).andReturn());
+            long taskId = created.path("id").asLong();
+            long firstStepId = created.path("steps").get(0).path("id").asLong();
+            client.perform(local(post("/api/focusbuddy/tasks/" + taskId + "/steps/" + firstStepId + "/complete")))
+                    .andExpect(status().isOk());
+
+            for (String url : new String[]{
+                    "/api/focusbuddy/tasks",
+                    "/api/focusbuddy/tasks?deadlineOrder=asc",
+                    "/api/focusbuddy/tasks?sort=custom"}) {
+                var list = body(client.perform(local(get(url))).andExpect(status().isOk()).andReturn());
+                assertThat(list.path("items")).hasSize(1);
+                assertThat(list.path("items").get(0).path("id").asLong()).isEqualTo(taskId);
+                assertThat(list.path("items").get(0).path("completedStepCount").asInt()).isEqualTo(1);
+                assertThat(list.path("items").get(0).path("totalStepCount").asInt()).isEqualTo(2);
+            }
+        });
+        runner(userB).run(context -> {
+            var list = body(mvc(context).perform(local(get("/api/focusbuddy/tasks"))).andExpect(status().isOk()).andReturn());
+            assertThat(list.path("items")).isEmpty();
+        });
+    }
+
     @AfterAll
     void cleanOnlyThisTestsRandomSchema() {
         suggestionWorkers.shutdownNow();

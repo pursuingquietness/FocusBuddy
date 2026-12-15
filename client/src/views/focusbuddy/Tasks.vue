@@ -1,42 +1,89 @@
 <script setup>
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import PageHeading from '../../components/focusbuddy/PageHeading.vue'
 import { useTaskWorkspace } from '../../composables/useTaskWorkspace.js'
-import { ref } from 'vue'
-import { useRouter } from 'vue-router'
 import WorkspaceIcon from '../../components/focusbuddy/WorkspaceIcon.vue'
-import DeadlineOrder from '../../components/focusbuddy/DeadlineOrder.vue'
 import TaskRows from '../../components/focusbuddy/TaskRows.vue'
+import TaskPreview from '../../components/focusbuddy/TaskPreview.vue'
 import ManualTask from '../../components/focusbuddy/ManualTask.vue'
+
 const router = useRouter()
 const workspace = useTaskWorkspace({ list: true, deadlineScope: 'task' })
 const state = workspace.state
 const manual = ref(false)
+const memory = inject('taskListReturn')
+const previous = memory.snapshot
+memory.snapshot = null
+const filter = ref(previous?.filter ?? '待推进')
+const selectedId = ref(null)
+const desktop = window.matchMedia('(min-width: 1101px)')
+const wide = ref(desktop.matches)
+const selected = computed(() => wide.value && state.user && state.items.find(task => task.id === selectedId.value))
+function resize() { wide.value = desktop.matches }
+desktop.addEventListener('change', resize)
+let leaving = false
+onBeforeUnmount(() => {
+  leaving = true
+  desktop.removeEventListener('change', resize)
+})
+
+onBeforeRouteLeave(to => {
+  if (to.name !== 'focusbuddy-task' || !state.user) return
+  memory.snapshot = {
+    filter: filter.value, top: memory.pageScroll.value.scrollTop,
+    count: state.items.length, id: Number(to.params.taskId), owner: state.user.id
+  }
+})
+
+// Re-read the original page range with fresh cursors so detail edits remain visible.
+const restoring = ref(!!previous)
+watch(() => state.busy, async busy => {
+  if (busy || !restoring.value) return
+  restoring.value = false
+  if (!state.listLoaded || state.user?.id !== previous.owner) return
+  const cursors = new Set()
+  while (state.items.length < previous.count && state.nextCursor && !cursors.has(state.nextCursor)) {
+    cursors.add(state.nextCursor)
+    const before = state.items.length
+    await workspace.loadTasks({ more: true })
+    if (leaving || state.error || state.items.length <= before || state.user?.id !== previous.owner) break
+  }
+  if (leaving || state.user?.id !== previous.owner) return
+  selectedId.value = previous.id
+  await nextTick()
+  if (!leaving) memory.pageScroll.value.scrollTop = previous.top
+})
+
+async function closePreview() {
+  const id = selectedId.value
+  selectedId.value = null
+  await nextTick()
+  document.getElementById('task-row-' + id)?.focus({ preventScroll: true })
+}
 </script>
 
 <template>
-  <ManualTask v-if="manual && state.user" :owner="state.user.id" @close="manual = false" @saved="router.push({ name: 'focusbuddy-task', params: { taskId: $event } })" />
+  <ManualTask v-if="manual && state.user" :owner="state.user.id" @close="manual = false"
+    @saved="router.push({ name: 'focusbuddy-task', params: { taskId: $event } })" />
   <div class="fp-page">
-    <header class="fp-page-heading"><div><h1>我的任务</h1><p>看清下一步，一次推进一件事。</p></div><div class="fp-actions"><RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-schedule' }">按当前顺序安排日程</RouterLink><RouterLink class="fb-button fb-button-primary" :to="{ name: 'focusbuddy-assistant' }"><WorkspaceIcon name="plus" />AI 拆解</RouterLink><button class="fb-button fb-button-secondary" :disabled="!state.user" @click="manual = true">手动创建</button></div></header>
+    <PageHeading title="我的任务">
+      <button class="fb-button fb-button-primary" :disabled="!state.user" @click="manual = true">
+        <WorkspaceIcon name="plus" />新建任务
+      </button>
+    </PageHeading>
     <div v-if="state.error" class="fp-inline-feedback" role="alert">{{ state.error }}</div>
     <p v-if="!state.online" class="fp-caption" role="status">网络已断开，恢复后请手动重试。</p>
-    <div>
-      <section aria-label="任务列表" :aria-busy="!!state.busy">
-        <div class="fb-task-toolbar">
-          <DeadlineOrder v-if="state.items.length" label="任务排序方式" :model-value="state.orderMode === 'deadline' ? state.deadlineOrder : state.orderMode" :disabled="!!state.busy || !state.online || !state.listLoaded" @change="workspace.setSort" />
-          <button v-if="state.items.length" class="fb-button fb-button-secondary" type="button" :disabled="!!state.busy || !state.online || state.taskOrderVersion === null || !state.items.length"
-            @click="workspace.reorder({ action: 'SHUFFLE' })">随机重排待执行任务</button>
-          <button class="fb-button fb-button-secondary fp-toolbar-refresh" :disabled="!!state.busy || !state.online" @click="workspace.loadTasks()">刷新列表</button>
-        </div>
-        <p v-if="state.items.length" class="fp-caption">{{ state.orderMode === 'deadline' ? '未设截止时间排在末尾' : '已完成和已取消的任务显示在待执行任务之后' }} · 已加载 {{ state.items.length }} 项</p>
-        <p v-if="state.busy" class="fp-caption" role="status">{{ state.busy === 'reading' ? '正在读取详情…' : '正在读取列表…' }}</p>
-        <div v-if="state.listLoaded && !state.items.length" class="fp-state-panel"><WorkspaceIcon name="tasks" /><h2>还没有任务</h2><p>在 AI 助手中生成建议，或手动填写后确认保存。</p><RouterLink class="fb-button fb-button-primary" :to="{ name: 'focusbuddy-assistant' }">创建第一个任务</RouterLink></div>
-        <TaskRows v-else :workspace="workspace" filterable />
-      </section>
+    <div class="task-board" :class="{ 'has-selection': selected }">
+      <TaskRows :workspace="workspace" :wide="wide" :filter="filter" :selected-id="selected?.id"
+        @filter="filter = $event; selectedId = null" @select="selectedId = $event" />
+      <TaskPreview v-if="selected" :task="selected" :owner="state.user.id" :online="state.online"
+        @close="closePreview" />
     </div>
   </div>
 </template>
 
 <style scoped>
-.fb-task-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
-.fp-toolbar-refresh { margin-left: auto; }
-@media (max-width: 760px) { .fp-toolbar-refresh { margin-left: 0; } }
+.task-board { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 28px; }
+.task-board.has-selection { grid-template-columns: minmax(0, 1fr) clamp(300px, 26vw, 390px); }
 </style>

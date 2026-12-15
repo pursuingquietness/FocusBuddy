@@ -255,8 +255,13 @@ try {
         $exitCode = 1
         $nodeReport = Join-Path $resultDirectory 'node-tests.xml'
         Invoke-Checked $NodeCommand @('--test', '--test-reporter=junit', "--test-reporter-destination=$nodeReport",
-            'test/contracts.test.js',
-            'test/taskWorkspace.test.js', 'test/focusbuddyApi.test.js', 'test/routes.test.js', 'test/focusSession.test.js', 'test/historyModule.test.js', 'test/historyComponents.test.js', 'test/preferences.test.js', 'test/demoRuntime.test.js', 'test/scheduleTime.test.js', 'test/scheduleReminders.test.js', 'test/scheduleJobs.test.js', 'test/chatStream.test.js', 'test/datePicker.test.js') 'Frontend Node tests'
+            'test/contracts.test.js', 'test/routes.test.js', 'test/focusbuddyApi.test.js', 'test/chatStream.test.js',
+            'test/home.test.js', 'test/candidateGuidance.test.js', 'test/draftShelf.test.js', 'test/taskWorkspace.test.js',
+            'test/tasksProgress.test.js', 'test/taskFeedback.test.js', 'test/focusSession.test.js', 'test/focusImmersive.test.js',
+            'test/scheduleWindows.test.js', 'test/scheduleMove.test.js', 'test/scheduleEdit.test.js', 'test/scheduleTime.test.js',
+            'test/scheduleReminders.test.js', 'test/scheduleJobs.test.js', 'test/scheduleIssues.test.js', 'test/datePicker.test.js',
+            'test/historyModule.test.js', 'test/historyComponents.test.js', 'test/historyReview.test.js',
+            'test/preferences.test.js', 'test/account.test.js', 'test/demoRuntime.test.js') 'Frontend Node tests'
         if (-not (Test-Path -LiteralPath $nodeReport)) { throw 'Missing current Node test report.' }
         [xml]$nodeXml = Get-Content -LiteralPath $nodeReport -Raw
         $result.tests = $nodeXml.SelectNodes('//testcase').Count

@@ -2165,3 +2165,86 @@ test('an editor opened earlier cannot overwrite a later unknown submission', asy
   assert.equal(calls.some(call => call[0] === 'create'), false)
   assert.ok(workspace.state.error)
 })
+
+test('candidate replacement unchecks replaced target while preserving its manual edits and unrelated candidates', async () => {
+  const keys = [
+    '35235885-162c-4cdd-9a1a-e5d3867f3590',
+    '35235885-162c-4cdd-9a1a-e5d3867f3591',
+    '35235885-162c-4cdd-9a1a-e5d3867f3592'
+  ]
+  let count = 0
+  const { workspace: w } = fixture({
+    suggest: async desc => {
+      count++
+      return {
+        title: `Plan ${count}`,
+        steps: [`Step ${count}A`, `Step ${count}B`],
+        suggestedFirstStep: `Step ${count}A`,
+        suggestedTimeboxSeconds: 120,
+        reason: desc,
+        evidenceRecordIds: []
+      }
+    }
+  }, new Map(), { assistantSession: true, createRequestKey: () => keys.shift() })
+
+  await w.open()
+  w.state.description = 'Task one'
+  await w.generate()
+  const first = w.state.candidateQueue[0]
+  w.state.draft.title = 'Manually edited plan 1'
+  first.checked = true
+
+  // Unrelated second task arrives without replaceTarget -> no decision prompt
+  w.state.description = 'Independent task'
+  await w.generate()
+  const unrelated = w.state.candidateQueue[1]
+  unrelated.checked = true
+  assert.equal(w.state.candidateDecision, null)
+
+  // Now explicitly replace first item
+  w.selectQueueItem(first.id)
+  w.setReplaceTarget(first.id)
+  w.state.description = 'Refined task one'
+  await w.generate()
+  const incoming = w.state.candidateQueue[2]
+  assert.equal(w.state.candidateDecision?.targetId, first.id)
+  assert.equal(w.state.candidateDecision?.incomingId, incoming.id)
+
+  w.applyReplaceCandidate(incoming.id, first.id)
+  assert.equal(first.checked, false)
+  assert.equal(first.paths[0].draft.title, 'Manually edited plan 1')
+  assert.equal(unrelated.checked, true)
+  assert.equal(incoming.checked, true)
+  assert.equal(w.state.activeQueueId, incoming.id)
+  assert.equal(w.state.candidateDecision, null)
+  w.dispose()
+})
+
+test('keepBothCandidates keeps both options and confirm returns verified task details while clearing pending', async () => {
+  const keys = [
+    '35235885-162c-4cdd-9a1a-e5d3867f3590',
+    '35235885-162c-4cdd-9a1a-e5d3867f3591',
+    '35235885-162c-4cdd-9a1a-e5d3867f3592'
+  ]
+  const { workspace: w, calls } = fixture({}, new Map(), { assistantSession: true, createRequestKey: () => keys.shift() })
+  await w.open()
+  w.state.description = 'First'
+  await w.generate()
+  const first = w.state.candidateQueue[0]
+  first.checked = true
+  w.setReplaceTarget(first.id)
+  w.state.description = 'Second'
+  await w.generate()
+  assert.ok(w.state.candidateDecision)
+  w.keepBothCandidates()
+  assert.equal(w.state.candidateDecision, null)
+  assert.equal(first.checked, true)
+
+  const confirmed = await w.confirm()
+  assert.equal(confirmed?.savedId, String(task.id))
+  assert.equal(confirmed?.task?.id, task.id)
+  assert.equal(Array.isArray(confirmed?.task?.steps), true)
+  assert.equal(w.state.pending, null)
+  assert.equal(calls.filter(c => c[0] === 'create').length, 1)
+  w.dispose()
+})

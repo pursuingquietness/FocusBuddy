@@ -1,6 +1,6 @@
 <script setup>
 import { PanelLeft } from 'lucide-vue-next'
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { DRAFT_SHELF, useDraftShelf } from '../composables/draftShelf.js'
 import { useAlerts } from '../composables/alerts.js'
@@ -14,6 +14,13 @@ import { SCHEDULE_REMINDERS, useScheduleReminders } from '../composables/useSche
 const route = useRoute()
 const router = useRouter()
 const account = route.meta.accountId
+provide('focusbuddyHeading', '#fb-page-heading')
+const pageWidth = computed(() => {
+  if (route.meta.conversationHome || ['focusbuddy-tasks', 'focusbuddy-schedule'].includes(route.name)) return 'wide'
+  if (route.name === 'focusbuddy-history') return 'history'
+  if (route.path === '/focusbuddy/focus') return 'focus'
+  return 'reading'
+})
 const shelf = useDraftShelf(account)
 provide(DRAFT_SHELF, shelf)
 const options = localOptions(account)
@@ -21,6 +28,15 @@ provide(LOCAL_OPTIONS, options)
 const reminders = useScheduleReminders(options.state)
 provide(SCHEDULE_REMINDERS, reminders)
 const base = '/focusbuddy'
+const menuOpen = ref(false)
+const focusImmersive = reactive({ active: false, exitedSessionId: null })
+provide('focusImmersive', focusImmersive)
+const immersive = computed(() => focusImmersive.active && route.path === base + '/focus')
+watch(() => route.path, path => {
+  menuOpen.value = false
+  if (path !== base + '/focus') focusImmersive.active = false
+})
+watch(immersive, enabled => { if (enabled) menuOpen.value = false })
 const navigation = [
   { label: '首页', icon: 'grid', path: base },
   { label: '我的任务', icon: 'tasks', path: base + '/tasks' },
@@ -29,8 +45,10 @@ const navigation = [
   { label: '历史记录', icon: 'history', path: base + '/history' }
 ]
 const collapsed = ref(false)
-const menuOpen = ref(false)
 const menuButton = ref(null)
+const pageScroll = ref(null)
+// Layout lifetime is scoped to one account. Never retain task payloads between pages.
+provide('taskListReturn', { pageScroll, snapshot: null })
 const sidebar = ref(null)
 const focus = createLiveFocus(account)
 provide(FOCUS_SESSION, focus)
@@ -59,10 +77,11 @@ async function toggleMenu() {
 }
 async function focusWorkspace() {
   await nextTick()
+  if (!pageScroll.value || route.meta.accountId !== account) return
   document.getElementById('workspace')?.focus({ preventScroll: true })
   if (route.hash) {
     try { document.getElementById(decodeURIComponent(route.hash.slice(1)))?.scrollIntoView() } catch { /* Ignore malformed anchors. */ }
-  } else window.scrollTo(0, 0)
+  } else pageScroll.value?.scrollTo(0, 0)
 }
 watch(() => route.path, focusWorkspace, { flush: 'post' })
 async function onNavClick(path, event) {
@@ -75,7 +94,7 @@ function isActiveNav(path) {
   return path === base + '/tasks' ? route.path.startsWith(path) : route.path === path
 }
 function onKeydown(event) {
-  if (!menuOpen.value) return
+  if (!menuOpen.value || !sidebar.value) return
   if (event.key === 'Escape') { event.preventDefault(); closeMenu(true) }
   if (event.key === 'Tab') {
     const controls = [...sidebar.value.querySelectorAll('button, a[href]')]
@@ -96,46 +115,52 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="fb-preview" :class="{ 'is-home': route.meta.conversationHome, 'nav-compact': collapsed }">
+  <div class="fb-preview" :class="{ 'is-home': route.meta.conversationHome, 'nav-compact': collapsed, 'is-immersive': immersive }">
     <a class="fb-skip" href="#workspace">跳到工作区</a>
-    <button v-if="menuOpen" class="fb-scrim" tabindex="-1" aria-label="关闭导航" @click="closeMenu(true)" />
-    <aside id="preview-sidebar" ref="sidebar" class="fb-sidebar" :class="{ 'is-open': menuOpen }" :role="menuOpen ? 'dialog' : undefined" :aria-modal="menuOpen ? 'true' : undefined" aria-label="FocusBuddy 导航">
-      <div class="fb-brand"><span class="fb-brand-mark"><WorkspaceIcon name="check" /></span><span>FocusBuddy<span class="fb-brand-caption">让开始，简单一点</span></span><button class="fb-icon-button fb-mobile-only" aria-label="关闭导航" @click="closeMenu(true)"><WorkspaceIcon name="close" /></button></div>
-      <div class="fb-space-label">个人工作空间</div>
+    <button v-if="!immersive && menuOpen" class="fb-scrim" tabindex="-1" aria-label="关闭导航" @click="closeMenu(true)" />
+    <aside v-if="!immersive" id="preview-sidebar" ref="sidebar" class="fb-sidebar" :class="{ 'is-open': menuOpen }" :role="menuOpen ? 'dialog' : undefined" :aria-modal="menuOpen ? 'true' : undefined" aria-label="FocusBuddy 导航">
+      <div class="fb-brand">
+        <span class="fb-brand-mark"><WorkspaceIcon name="check" /></span>
+        <span>FocusBuddy</span>
+        <button class="fb-icon-button fb-mobile-only" aria-label="关闭导航" @click="closeMenu(true)"><WorkspaceIcon name="close" /></button>
+        <button class="fb-icon-button fb-desktop-only" :aria-label="collapsed ? '展开导航' : '收起导航'" aria-controls="preview-sidebar" :aria-expanded="!collapsed" @click="collapsed = !collapsed"><PanelLeft :size="19" /></button>
+      </div>
       <nav aria-label="主导航">
         <RouterLink v-for="item in navigation" :key="item.label" class="fb-nav-item" :title="item.label" :aria-label="item.label" :class="{ 'is-active': isActiveNav(item.path) }" :aria-current="isActiveNav(item.path) ? 'page' : undefined" :to="item.path" @click="onNavClick(item.path, $event)"><WorkspaceIcon :name="item.icon" /><span>{{ item.label }}</span></RouterLink>
       </nav>
       <div class="fb-sidebar-bottom">
         <RouterLink title="偏好设置" aria-label="偏好设置" class="fb-nav-item" :class="{ 'is-active': route.path === base + '/settings' }" :aria-current="route.path === base + '/settings' ? 'page' : undefined" :to="base + '/settings'" @click="onNavClick(base + '/settings', $event)"><WorkspaceIcon name="settings" /><span>偏好设置</span></RouterLink>
-        <RouterLink title="我的账户" aria-label="我的账户" class="fb-nav-item" :class="{ 'is-active': route.path === base + '/account' }" :aria-current="route.path === base + '/account' ? 'page' : undefined" :to="base + '/account'" @click="onNavClick(base + '/account', $event)"><WorkspaceIcon name="user" /><span>我的账户</span></RouterLink>
       </div>
     </aside>
 
-    <div class="fb-main-shell" :inert="menuOpen || undefined">
-      <header class="fb-topbar">
-        <div class="fb-breadcrumb"><button ref="menuButton" class="fb-icon-button fb-mobile-only" aria-label="打开导航" aria-controls="preview-sidebar" :aria-expanded="menuOpen" @click="toggleMenu"><WorkspaceIcon name="menu" /></button><button class="fb-icon-button fb-desktop-only" :aria-label="collapsed ? '展开导航' : '收起导航'" aria-controls="preview-sidebar" :aria-expanded="!collapsed" @click="collapsed = !collapsed"><PanelLeft :size="19" /></button><span>{{ route.meta.previewLabel }}</span></div>
-        <div class="fb-topbar-actions">
+    <div class="fb-main-shell" :data-width="pageWidth" :inert="menuOpen || undefined">
+      <div v-if="!immersive" class="fb-floating-controls">
+        <button ref="menuButton" class="fb-icon-button fb-mobile-only" aria-label="打开导航" aria-controls="preview-sidebar" :aria-expanded="menuOpen" @click="toggleMenu"><WorkspaceIcon name="menu" /></button>
+        <div id="fb-page-heading" />
+        <div class="fb-account-actions">
           <div v-if="active && route.path !== base + '/focus'" class="mini-focus" :class="running ? 'is-running' : 'is-paused'">
             <RouterLink class="mini-focus-link" to="/focusbuddy/focus" aria-label="返回专注">
               <span class="fb-status-dot" :class="running ? 'is-live' : 'is-paused'" aria-hidden="true" />
-              <span>{{ formatFocusTime(timer.remainingSeconds) }} · 返回专注</span>
+              <span>{{ formatFocusTime(timer.remainingSeconds) }} <span class="mini-return">· 返回专注</span></span>
             </RouterLink>
             <button class="fb-button fb-button-secondary" :disabled="!!timer.busy || !timer.online || !timer.synchronized || timer.atDeadline"
               @click="focus.act(running ? 'pause' : 'resume')">{{ running ? '暂停' : '恢复' }}</button>
           </div>
-          <RouterLink v-if="displayName" class="fb-user-chip" to="/focusbuddy/account">
-            <span class="fb-avatar" aria-hidden="true">{{ Array.from(displayName)[0].toUpperCase() }}</span>
-            <span class="fb-user-name">{{ displayName }}</span>
+          <RouterLink class="fb-user-chip" :aria-label="displayName ? '我的账户 · ' + displayName : '我的账户'" to="/focusbuddy/account">
+            <span class="fb-avatar" aria-hidden="true"><template v-if="displayName">{{ Array.from(displayName)[0].toUpperCase() }}</template><WorkspaceIcon v-else name="user" /></span>
+            <span class="fb-user-name">{{ displayName || '我的账户' }}</span>
           </RouterLink>
         </div>
-      </header>
-      <main id="workspace" class="fb-workspace" :class="{ 'fb-workspace-assistant': route.meta.conversationHome }" tabindex="-1">
-        <div v-if="alertNotice" role="status" class="fp-inline-feedback">{{ alertNotice }}
-          <RouterLink class="fb-link" to="/focusbuddy/focus">查看专注</RouterLink><button class="fb-button fb-button-secondary" @click="alertNotice = ''">知道了</button>
-        </div>
-        <ScheduleReminder :reminders="reminders" />
-        <RouterView :key="route.path" />
-      </main>
+      </div>
+      <div ref="pageScroll" class="fb-page-scroll">
+        <main id="workspace" class="fb-workspace" :class="{ 'fb-workspace-assistant': route.meta.conversationHome }" tabindex="-1">
+          <div v-if="alertNotice" role="status" class="fp-inline-feedback">{{ alertNotice }}
+            <RouterLink class="fb-link" to="/focusbuddy/focus">查看专注</RouterLink><button class="fb-button fb-button-secondary" @click="alertNotice = ''">知道了</button>
+          </div>
+          <ScheduleReminder :reminders="reminders" />
+          <RouterView :key="route.path" />
+        </main>
+      </div>
     </div>
   </div>
 </template>
@@ -153,5 +178,11 @@ onBeforeUnmount(() => {
 }
 .mini-focus-link:hover { text-decoration: underline; text-underline-offset: 3px; }
 .mini-focus .fb-button { min-height: 28px; padding: 0 10px; border-radius: 999px; font-size: 12px; }
-@media (max-width: 580px) { .mini-focus + .fb-user-chip { display: none; } }
+@media (max-width: 520px) {
+  .mini-return { display: none; }
+  .mini-focus + .fb-user-chip { max-width: 105px; }
+}
+@media (max-width: 360px) {
+  .mini-focus + .fb-user-chip { max-width: 76px; }
+}
 </style>

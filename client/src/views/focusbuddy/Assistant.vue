@@ -1,9 +1,10 @@
 <script setup>
+import PageHeading from '../../components/focusbuddy/PageHeading.vue'
 import { DRAFT_SHELF } from '../../composables/draftShelf.js'
 import { LOCAL_OPTIONS } from '../../composables/localOptions.js'
 import Workspace from './Workspace.vue'
 import CompanionOrb from '../../components/focusbuddy/CompanionOrb.vue'
-import { PanelRight, MessageCirclePlus } from 'lucide-vue-next'
+import { PanelRight, MessageCirclePlus, NotebookPen } from 'lucide-vue-next'
 import { computed, nextTick, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { statusLabels, formatTaskDate } from '../../constants/focusbuddy.js'
@@ -15,6 +16,7 @@ import { afterDeadline } from '../../constants/taskDeadlines.js'
 import { claimWorkspaceAutoSend } from '../../composables/taskWorkspace.js'
 import { useTaskWorkspace } from '../../composables/useTaskWorkspace.js'
 import { useFocusSession } from '../../composables/useFocusSession.js'
+import { analyzeCandidateTime } from '../../constants/candidateGuidance.js'
 import { isActiveSession } from '../../constants/focusbuddy.js'
 import { helpLabel, helpTarget } from '../../composables/taskHelp.js'
 import api from '../../api/focusbuddy.js'
@@ -26,7 +28,8 @@ const router = useRouter()
 const debugMode = computed(() => route.query.debug === '1')
 const workspace = useTaskWorkspace({ streamChat: true, assistantSession: true })
 const state = workspace.state
-const focus = useFocusSession().state
+const focusSession = useFocusSession()
+const focus = focusSession.state
 const activeSession = computed(() => isActiveSession(focus.session) && focus.synchronized && !focus.atDeadline ? focus.session : null)
 const helping = computed(() => route.query.helpTask !== undefined)
 const target = computed(() => helpTarget(route.query))
@@ -64,16 +67,55 @@ const canRegenerateSuggestion = computed(() => !!state.suggestionRequest || stat
 const isPending = item => item?.status === 'pending' || item?.status === 'error'
 const pendingItems = computed(() => state.candidateQueue.filter(isPending))
 const activeItem = computed(() => state.candidateQueue.find(item => item.id === state.activeQueueId))
+const replaceTargetItem = computed(() => state.replaceTargetId && !state.candidateDecision
+  ? state.candidateQueue.find(item => item.id === state.replaceTargetId && isPending(item)) : null)
+const independentCandidate = ref(false)
 const activePath = computed(() => activeItem.value?.paths[activeItem.value.selectedPathIndex])
-const checkedCount = computed(() => pendingItems.value.filter(item => item.checked).length)
+const checkedItems = computed(() => pendingItems.value.filter(item => item.checked))
+const checkedCount = computed(() => checkedItems.value.length)
+const guidance = computed(() => analyzeCandidateTime(state.draft, {
+  userPrompt: activeItem.value?.userPrompt ?? '',
+  suggestedTimeboxSeconds: activeItem.value?.suggestionMeta?.suggestedTimeboxSeconds
+}))
+const launchBusy = ref(false)
+const activeConflictPrompt = ref(false)
+const savedLaunchNotice = ref(null)
+watch(() => state.activeQueueId, () => { activeConflictPrompt.value = false })
+watch(() => state.user?.id, () => { savedLaunchNotice.value = null })
 const savedQueueCount = computed(() => state.candidateQueue.filter(item => item.status === 'saved').length)
-const locked = computed(() => !state.user || !!state.busy || !!state.pending || state.recoveryError)
-const maySave = computed(() => !!state.user && !state.busy && state.online && !state.recoveryError && isPending(activeItem.value))
+const locked = computed(() => launchBusy.value || !state.user || !!state.busy || !!state.pending || state.recoveryError)
+const maySave = computed(() => !launchBusy.value && !!state.user && !state.busy && state.online && !state.recoveryError && isPending(activeItem.value))
 const maySaveChecked = computed(() => maySave.value && checkedCount.value > 0 && (!state.pending || activeItem.value.checked))
 const confirmNewConversation = ref(false)
 const empty = computed(() => !state.messages.length && !state.chatPreview)
-const overview = ref(true)
+// Keep the user's overview choice while the editor temporarily occupies the rail.
+const overviewChoice = ref(null)
 const panelOpen = ref(false)
+const suggestion = ref(null)
+const orbState = computed(() => helping.value ? 'helping' : (!activeSession.value && suggestion.value?.isBreak ? 'resting' : 'ready'))
+const currentPlan = computed(() => suggestion.value?.scheduled === true)
+const overview = computed(() => {
+  if (!state.user || panelOpen.value) return false
+  if (overviewChoice.value !== null) return overviewChoice.value
+  return !!focus.pendingStart || (empty.value && !helping.value && !!(activeSession.value || currentPlan.value))
+})
+const compactOverview = computed(() => overviewChoice.value === null)
+const showSuggestion = computed(() => empty.value && !helping.value && !panelOpen.value && !overview.value
+  && !focus.pendingStart && !isActiveSession(focus.session) && focus.synchronized && suggestion.value)
+watch(() => state.user?.id, () => {
+  suggestion.value = null
+  overviewChoice.value = null
+})
+async function toggleOverview() {
+  overviewChoice.value = !overview.value
+  panelOpen.value = false
+  await nextTick()
+  if (overview.value && window.matchMedia('(max-width: 1100px)').matches) {
+    const rail = document.getElementById('today-overview')
+    rail?.focus({ preventScroll: true })
+    rail?.scrollIntoView({ block: 'start' })
+  }
+}
 const editor = ref(null)
 watch(panelOpen, async open => {
   if (!open) return
@@ -88,6 +130,7 @@ const prompts = [
   '我只有两分钟', '这件事有点难开始', '帮我理理今天的事'
 ]
 watch(() => state.candidateQueue.length, (length, previous = 0) => {
+  independentCandidate.value = false
   if (length > previous) panelOpen.value = true
 }, { immediate: true })
 watch(() => state.pending, pending => {
@@ -110,13 +153,25 @@ function followUp() {
     return
   }
   followUpError.value = ''
+  independentCandidate.value = false
+  workspace.setReplaceTarget(activeItem.value?.id ?? null)
   panelOpen.value = false
   choosePrompt(prompt)
 }
 
 async function generateSuggestion(options) {
+  if (!options.retry && !independentCandidate.value && !replaceTargetItem.value
+      && (options.forceNew || activeItem.value?.source === 'suggestion'
+      && activeItem.value.userPrompt === state.description.trim())) {
+    workspace.setReplaceTarget(activeItem.value?.id ?? null)
+  }
   await workspace.generate(options)
   panelOpen.value = !state.error
+}
+
+function makeIndependentCandidate() {
+  independentCandidate.value = true
+  workspace.clearCandidateDecision()
 }
 
 function choosePrompt(prompt) {
@@ -144,6 +199,94 @@ const queueStatus = {
 }
 const detailRoute = taskId => ({ name: 'focusbuddy-task', params: { taskId } })
 
+let leftPage = false
+onBeforeUnmount(() => { leftPage = true })
+
+function launchDuration(item) {
+  const seconds = item.suggestionMeta?.suggestedTimeboxSeconds
+  if (!Number.isFinite(seconds)) return item.source === 'suggestion' || item.suggestionMeta ? 120 : 1500
+  return Math.max(60, Math.min(7200, Math.round(seconds)))
+}
+
+function saveAndStartFocus() {
+  if (locked.value || !maySave.value) return
+  if (isActiveSession(focus.session) || focus.pendingStart) {
+    activeConflictPrompt.value = true
+    return
+  }
+  return saveAndLaunch(false)
+}
+
+function saveAndDirectDo() {
+  return saveAndLaunch(true)
+}
+
+async function saveAndLaunch(direct) {
+  if (locked.value || !maySave.value) return
+  const item = activeItem.value
+  const durationSeconds = launchDuration(item)
+  activeConflictPrompt.value = false
+  launchBusy.value = true
+  try {
+    const saved = await workspace.confirm()
+    if (!saved?.savedId || leftPage) return
+    await launchSaved({ ...saved, durationSeconds, title: item.paths[item.selectedPathIndex].draft.title }, direct)
+  } finally {
+    launchBusy.value = false
+  }
+}
+
+async function retryLaunch(saved, direct = false) {
+  if (locked.value) return
+  launchBusy.value = true
+  try {
+    await launchSaved(saved, direct)
+  } finally {
+    launchBusy.value = false
+  }
+}
+
+async function launchSaved(saved, direct) {
+  const taskId = String(saved.savedId)
+  const current = () => !leftPage && state.user && state.candidateQueue.some(item => item.savedTaskId === taskId)
+  const showNotice = reason => {
+    if (!current()) return
+    savedLaunchNotice.value = { ...saved, reason, direct }
+    panelOpen.value = true
+  }
+  try {
+    const pending = focus.pendingStart
+    if (!direct && pending && String(pending.taskId) === taskId) {
+      await focusSession.start()
+    } else {
+      const task = saved.task ?? await api.getTask(saved.savedId)
+      if (!current()) return
+      if (String(task?.id) !== taskId || !Array.isArray(task.steps)) {
+        return showNotice('任务详情暂不可用，请稍后重试。')
+      }
+      const firstStep = task.steps.find(step => step.status === 'TODO')
+      if (direct) {
+        await router.push({ name: 'focusbuddy-task', params: { taskId },
+          query: { mode: 'direct', ...(firstStep ? { stepId: String(firstStep.id) } : {}) } })
+        return
+      }
+      if (!focus.pendingStart && !isActiveSession(focus.session)) {
+        await focusSession.start({ taskId: Number(saved.savedId),
+          ...(firstStep ? { stepId: firstStep.id } : {}), durationSeconds: saved.durationSeconds })
+      }
+    }
+    if (!current()) return
+    if (!focus.pendingStart && isActiveSession(focus.session) && String(focus.session.taskId) === taskId) {
+      await router.push('/focusbuddy/focus')
+      return
+    }
+    showNotice(focus.error || (focus.pendingStart ? '上次启动结果待确认。' :
+      isActiveSession(focus.session) ? '已有其他专注进行中。' : '暂未确认启动结果，请稍后重试。'))
+  } catch {
+    showNotice((!direct && focus.error) || '暂时无法打开任务或确认启动结果，请重试。')
+  }
+}
+
 // A history snapshot can predate edits in another entry of this tab.
 // Re-enter through the identity guard without persisting the stale Vue state.
 function restoreHistoryPage(event) {
@@ -167,6 +310,7 @@ watch([() => state.user, () => state.busy], ([user, busy]) => {
 function startNewConversation() {
   if (workspace.resetConversation()) {
     if (helping.value) void exitHelp()
+    savedLaunchNotice.value = null
     confirmNewConversation.value = false
     panelOpen.value = false
     followTail = true
@@ -248,16 +392,27 @@ function formatTokenUsage(trace) {
   <div class="fp-page fp-assistant-page">
     <ManualTask v-if="manual && state.user" :owner="state.user.id" :description="state.description"
       @close="manual = false" @saved="router.push(detailRoute($event))" />
-    <header class="home-tools">
-      <button class="fb-button" :disabled="locked" :aria-expanded="confirmNewConversation" @click="requestNewConversation">
-        <MessageCirclePlus :size="17" />新建对话
-      </button>
-      <button ref="panelToggle" class="fb-button" :aria-expanded="panelOpen"
-        @click="panelOpen = !panelOpen">{{ panelOpen ? '收起草案' : '任务草案' }} · {{ state.candidateQueue.length }}</button>
-      <button class="fb-button" :aria-expanded="overview && !panelOpen" @click="overview = panelOpen || !overview; panelOpen = false">
-        <PanelRight :size="17" />{{ overview && !panelOpen ? '收起概览' : '今日概览' }}
-      </button>
-    </header>
+    <PageHeading>
+      <div class="home-tools">
+        <button class="fb-button" aria-label="新建对话" title="新建对话" :disabled="locked"
+          :aria-expanded="confirmNewConversation" @click="requestNewConversation">
+          <MessageCirclePlus :size="18" /><span>新建对话</span>
+        </button>
+        <button ref="panelToggle" class="fb-button" :aria-expanded="panelOpen"
+          :title="panelOpen ? '收起草案' : '任务草案'" :aria-label="(panelOpen ? '收起草案' : '任务草案') + ' · ' + state.candidateQueue.length"
+          @click="panelOpen = !panelOpen">
+          <NotebookPen :size="18" /><span>{{ panelOpen ? '收起草案' : '任务草案' }}</span>
+          <b v-if="state.candidateQueue.length">{{ state.candidateQueue.length }}</b>
+        </button>
+        <button class="fb-button" :aria-expanded="overview" :disabled="!state.user"
+          :title="overview ? '收起概览' : '今日概览'" :aria-label="overview ? '收起概览' : '今日概览'" @click="toggleOverview">
+          <PanelRight :size="18" /><span>{{ overview ? '收起概览' : '今日概览' }}</span>
+        </button>
+      </div>
+    </PageHeading>
+    <p v-if="focus.pendingStart && !overview" class="fp-inline-feedback" role="status">
+      上次启动结果待确认。<RouterLink class="fb-link" to="/focusbuddy/focus">核对上次启动</RouterLink>
+    </p>
     <div v-if="confirmNewConversation" class="fp-inline-feedback fp-new-conversation" role="group" aria-label="确认新建对话">
       <span>新建对话将清除本页的聊天记录和未保存草稿。</span>
       <div class="fp-header-actions">
@@ -290,11 +445,11 @@ function formatTokenUsage(trace) {
       <p v-else-if="state.busy" role="status">{{ state.busy === 'chatting' ? '正在生成 AI 回复…' : state.busy === 'generating' ? '正在生成候选步骤…' : state.busy === 'saving' ? '正在确认保存结果…' : '正在加载…' }}</p>
     </div>
 
-    <div class="fp-assistant-grid" :class="{ 'has-panel': panelOpen, 'has-overview': overview && !panelOpen }" :aria-busy="!!state.busy">
+    <div class="fp-assistant-grid" :class="{ 'has-panel': panelOpen, 'has-overview': overview }" :aria-busy="!!state.busy">
       <section class="fp-chat-pane" :class="{ 'is-empty': empty }" aria-label="助手对话">
         <div ref="conversation" class="fp-conversation" @scroll="trackScroll">
           <div v-if="empty" class="fp-chat-empty">
-            <CompanionOrb />
+            <CompanionOrb :state="orbState" />
             <h1>{{ helping ? '哪一步让你停下来了？' : activeSession ? '要继续刚才的专注吗？' : '今天，想从哪里开始？' }}</h1>
             <RouterLink v-if="activeSession && !helping" class="fb-link" to="/focusbuddy/focus">{{ focus.task?.title || '返回专注' }} <WorkspaceIcon name="arrow" /></RouterLink>
             <p v-else>{{ helping ? '说说你试过什么，或是哪里不太确定。' : '不用想好整个计划，先说一句就好。' }}</p>
@@ -425,6 +580,10 @@ function formatTokenUsage(trace) {
               <button type="button" class="fb-link" :disabled="!!state.busy" @click="exitHelp">退出求助</button>
             </div>
           </div>
+          <div v-if="replaceTargetItem" class="fp-quiet-note follow-up-target" role="status">
+            <span>正在基于「{{ replaceTargetItem.paths[replaceTargetItem.selectedPathIndex].draft.title || '当前候选' }}」继续调整 · 生成新版后可选择替换或并存</span>
+            <button type="button" class="fb-link" :disabled="locked" @click="makeIndependentCandidate">改为独立新候选</button>
+          </div>
           <label class="fb-sr-only" for="task-description">{{ helping ? '说说具体卡在哪里' : '消息或任务描述' }}</label>
           <textarea id="task-description" ref="descriptionInput" v-model="state.description" maxlength="2000" rows="2" :disabled="locked"
             :placeholder="helping ? '例如：我看懂了数据，但不知道怎么解释差异' : '比如，明天要做分享，但我还没开始准备…'" aria-describedby="description-help assistant-error"
@@ -448,13 +607,20 @@ function formatTokenUsage(trace) {
           <RouterLink v-else class="fb-link" to="/focusbuddy/tasks">选择已有任务求助</RouterLink>
           </template>
         </div>
-        <div v-if="empty" class="fp-prompt-chips">
-          <button v-for="prompt in (helping ? helpPrompts : prompts)" :key="prompt" type="button" :disabled="locked || !!state.description.trim()"
+        <RouterLink v-if="showSuggestion" class="home-suggestion" :to="suggestion.to" :title="suggestion.title">
+          <WorkspaceIcon name="spark" />
+          <span>{{ currentPlan ? '当前安排' : '下一步建议' }}</span>
+          <strong>{{ suggestion.title }}</strong>
+          <WorkspaceIcon name="arrow" />
+        </RouterLink>
+        <div v-else-if="empty && !state.description.trim() && !activeSession && !currentPlan" class="fp-prompt-chips">
+          <button v-for="prompt in (helping ? helpPrompts : prompts)" :key="prompt" type="button" :disabled="locked"
             @click="choosePrompt(prompt)">{{ prompt }}</button>
         </div>
       </section>
 
-      <Workspace v-if="overview && !panelOpen && state.user" :key="state.user.id" :owner="state.user.id" />
+      <Workspace v-if="state.user" v-show="overview" :key="state.user.id" :owner="state.user.id"
+        :compact="compactOverview" :visible="overview" :saved-count="savedQueueCount" @suggestion="suggestion = $event" @expand="overviewChoice = true" />
       <div v-if="panelOpen" ref="editor" tabindex="-1" class="fp-assistant-tasks">
         <section class="fp-panel fp-candidate-queue" aria-labelledby="queue-heading">
           <div class="fp-panel-heading fp-queue-heading">
@@ -479,7 +645,7 @@ function formatTokenUsage(trace) {
                 aria-controls="focused-task-editor" @click="workspace.selectQueueItem(item.id)">
                 <strong>{{ item.paths[item.selectedPathIndex].draft.title.trim() || '未命名任务' }}</strong>
                 <span class="fp-queue-meta">
-                  <span class="fb-badge">{{ item.paths[item.selectedPathIndex].label || '单一路径' }}</span>
+                  <span v-if="item.paths[item.selectedPathIndex].label" class="fb-badge">{{ item.paths[item.selectedPathIndex].label }}</span>
                   <span>{{ item.paths[item.selectedPathIndex].draft.steps.length }} 步</span>
                 </span>
               </button>
@@ -494,6 +660,27 @@ function formatTokenUsage(trace) {
 
         <section id="focused-task-editor" class="fp-panel fp-draft" aria-labelledby="candidate-heading">
           <div class="fp-panel-heading"><h2 id="candidate-heading">聚焦编辑区</h2><span v-if="state.pending" class="fb-badge">保存结果待确认</span></div>
+          <div v-if="state.candidateDecision" class="home-guidance" role="status">
+            <strong>新版「{{ state.candidateDecision.incomingTitle }}」要替换「{{ state.candidateDecision.targetTitle }}」吗？</strong>
+            <p>替换只会取消勾选旧稿，手动编辑仍会保留。</p>
+            <div class="fp-actions">
+              <button type="button" class="fb-button fb-button-secondary" :disabled="locked"
+                @click="workspace.applyReplaceCandidate(state.candidateDecision.incomingId, state.candidateDecision.targetId)">替换原候选（保留旧稿编辑）</button>
+              <button type="button" class="fb-button" :disabled="locked" @click="workspace.keepBothCandidates()">保留两版并存</button>
+            </div>
+          </div>
+          <div v-if="savedLaunchNotice" class="home-guidance" role="status">
+            <strong>{{ savedLaunchNotice.direct ? '任务已保存，暂未打开' : '任务已保存，专注尚未启动' }}</strong>
+            <p>{{ savedLaunchNotice.title }} · {{ savedLaunchNotice.reason }}</p>
+            <div class="fp-actions">
+              <button v-if="!savedLaunchNotice.direct" type="button" class="fb-button fb-button-primary"
+                :disabled="locked || !!focus.busy || (!!focus.pendingStart && String(focus.pendingStart.taskId) !== String(savedLaunchNotice.savedId))"
+                @click="retryLaunch(savedLaunchNotice)">继续启动专注</button>
+              <RouterLink v-if="isActiveSession(focus.session)" class="fb-link" to="/focusbuddy/focus">返回当前专注</RouterLink>
+              <button class="fb-button fb-button-secondary" type="button" :disabled="locked" @click="retryLaunch(savedLaunchNotice, true)">直接做（不计时）</button>
+              <RouterLink class="fb-link" :to="detailRoute(savedLaunchNotice.savedId)">查看任务详情</RouterLink>
+            </div>
+          </div>
           <p v-if="!activeItem" class="fp-caption">从队列选择一项任务开始编辑。</p>
           <template v-else-if="activeItem.status === 'saved'">
             <h3 class="fp-detail-title">{{ state.draft.title }}</h3>
@@ -506,9 +693,11 @@ function formatTokenUsage(trace) {
             </ol>
             <div class="fp-actions">
               <RouterLink class="fb-button fb-button-secondary" :to="detailRoute(activeItem.savedTaskId)">查看任务详情</RouterLink>
+              <button type="button" class="fb-button fb-button-secondary" :disabled="locked"
+                @click="retryLaunch({ savedId: activeItem.savedTaskId, task: activeItem.savedTask, title: state.draft.title }, true)">直接做（不计时）</button>
               <RouterLink class="fb-button fb-button-primary" :to="{ path: '/focusbuddy/focus', query: {
                 taskId: activeItem.savedTaskId, first: '1', minutes: activeItem.suggestionMeta ? String(activeItem.suggestionMeta.suggestedTimeboxSeconds / 60) : undefined
-              } }">准备首个待办步骤</RouterLink>
+              } }">开始专注</RouterLink>
               <RouterLink class="fb-button" :to="{ name: 'focusbuddy-schedule', query: { taskId: activeItem.savedTaskId } }">前往今日日程</RouterLink>
               <button v-if="pendingItems.length" class="fb-button fb-button-secondary" type="button" :disabled="locked"
                 @click="workspace.selectQueueItem(pendingItems[0].id)">编辑下一个待确认任务</button>
@@ -520,10 +709,7 @@ function formatTokenUsage(trace) {
               <button class="fb-button fb-button-secondary" type="button" :disabled="locked" @click="workspace.restoreQueueItem(activeItem.id)">恢复编辑</button>
             </div>
           </template>
-          <form v-else @submit.prevent="workspace.confirm()">
-            <p v-if="state.draft.steps[0]" class="home-first-step">第一步 · {{ state.draft.steps[0] }}
-              <span v-if="state.suggestion"> · 建议 {{ Math.ceil(state.suggestion.suggestedTimeboxSeconds / 60) }} 分钟</span>
-            </p>
+          <form v-else @submit.prevent="maySave && workspace.confirm()">
             <div class="fp-actions fp-followup-row">
               <button class="fb-button fb-button-secondary" type="button" :disabled="locked" @click="followUp">基于这版追问</button>
             </div>
@@ -575,10 +761,35 @@ function formatTokenUsage(trace) {
             <div v-if="state.suggestion && !state.pending" class="fp-advice"><span>建议先尝试</span><strong>{{ Math.ceil(state.suggestion.suggestedTimeboxSeconds / 60) }} 分钟</strong><p>{{ state.suggestion.reason }}</p></div>
             <p v-if="activeItem.error && activeItem.error !== state.error" class="fp-live-help">{{ activeItem.error }}</p>
             <p v-if="state.pending" class="fp-live-help">上次保存结果待确认，可以用原内容重试。</p>
+            <div class="home-guidance" aria-label="保存前核对">
+              <strong>{{ state.draft.title.trim() || '未命名任务' }} · {{ state.draft.steps.length }} 步</strong>
+              <p>第一步 · {{ state.draft.steps[0] || '待填写' }}</p>
+              <p v-if="guidance.firstMinutes != null">首次建议专注 {{ guidance.firstMinutes }} 分钟</p>
+              <p v-if="guidance.conflictWarning" role="status">{{ guidance.conflictWarning }}</p>
+            </div>
+            <div v-if="activeConflictPrompt" class="home-guidance" role="status">
+              <strong>{{ focus.pendingStart ? '上次启动结果待确认。' : '已有专注进行中。' }}当前任务尚未保存。</strong>
+              <div class="fp-actions">
+                <RouterLink class="fb-link" to="/focusbuddy/focus">返回当前专注</RouterLink>
+                <button type="submit" class="fb-button fb-button-secondary" :disabled="!maySave">仅保存此任务</button>
+              </div>
+            </div>
             <div class="fp-save-actions">
-              <button class="fb-button fb-button-primary" :disabled="!maySave" type="submit">保存当前任务</button>
-              <button v-if="pendingItems.length > 1" class="fb-button fb-button-secondary" :disabled="!maySaveChecked" type="button"
-                @click="workspace.confirmSelected()">确认保存已勾选任务 ({{ checkedCount }})</button>
+              <button class="fb-button fb-button-primary" :disabled="locked || !maySave" type="button"
+                @click="saveAndStartFocus">保存并开始专注</button>
+              <button class="fb-button fb-button-secondary" :disabled="locked || !maySave" type="button"
+                @click="saveAndDirectDo">保存并直接做（不计时）</button>
+              <button class="fb-button" :disabled="!maySave" type="submit">仅保存</button>
+              <div v-if="checkedCount > 1" class="home-guidance home-batch">
+                <strong>批量仅保存以下任务</strong>
+                <ul>
+                  <li v-for="item in checkedItems" :key="item.id">
+                    {{ item.id === state.activeQueueId ? state.draft.title || '未命名任务' : item.paths[item.selectedPathIndex].draft.title || '未命名任务' }}
+                  </li>
+                </ul>
+                <button class="fb-button fb-button-secondary" :disabled="!maySaveChecked" type="button"
+                  @click="workspace.confirmSelected()">确认保存已勾选任务 ({{ checkedCount }})</button>
+              </div>
               <button class="fb-button fp-discard-task" :disabled="locked" type="button"
                 @click="workspace.discardQueueItem(activeItem.id)">放弃此任务</button>
             </div>
@@ -590,6 +801,8 @@ function formatTokenUsage(trace) {
 </template>
 
 <style scoped>
+.follow-up-target { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; overflow-wrap: anywhere; }
+.follow-up-target span { flex: 1 1 16rem; min-width: 0; }
 .local-preview { max-height: 32vh; overflow: auto; overflow-wrap: anywhere; }
 .local-preview summary { cursor: pointer; font-size: 13px; }
 .local-preview article { padding: 12px; border-bottom: 1px solid var(--fb-border); }

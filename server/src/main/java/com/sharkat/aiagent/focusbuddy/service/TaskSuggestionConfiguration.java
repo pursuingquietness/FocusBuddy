@@ -3,6 +3,7 @@ package com.sharkat.aiagent.focusbuddy.service;
 import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeChatProperties;
 import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeConnectionProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.agent.AgentOutputGuard;
 import com.sharkat.aiagent.focusbuddy.agent.FocusBuddyAgentConfiguration;
 import com.sharkat.aiagent.focusbuddy.agent.QwenCallTransport;
 import com.sharkat.aiagent.focusbuddy.agent.QwenTaskSuggestionModel;
@@ -32,8 +33,9 @@ public class TaskSuggestionConfiguration {
 
     @Bean
     public TaskSuggestionService taskSuggestionService(CurrentUserProvider identity, TaskSuggestionModel model,
-            ObjectMapper json, @Qualifier("taskSuggestionWorkers") ExecutorService workers) {
-        return new TaskSuggestionService(identity, model, json, workers, Duration.ofSeconds(25));
+            ObjectMapper json, @Qualifier("taskSuggestionWorkers") ExecutorService workers,
+            AgentOutputGuard.OutputGuardPolicy outputGuardPolicy) {
+        return new TaskSuggestionService(identity, model, json, workers, Duration.ofSeconds(25), outputGuardPolicy);
     }
 
 }

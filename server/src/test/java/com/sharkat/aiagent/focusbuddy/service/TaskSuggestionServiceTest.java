@@ -1,6 +1,10 @@
 package com.sharkat.aiagent.focusbuddy.service;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sharkat.aiagent.focusbuddy.agent.AgentOutputGuard;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestion;
 import com.sharkat.aiagent.focusbuddy.dto.TaskSuggestionRequest;
 import com.sharkat.aiagent.focusbuddy.identity.CurrentUserProvider;
@@ -8,6 +12,7 @@ import com.sharkat.aiagent.focusbuddy.model.AppUser;
 import com.sharkat.aiagent.focusbuddy.model.UserStatus;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.http.HttpStatus;
 
@@ -35,6 +40,31 @@ class TaskSuggestionServiceTest {
 
     private TaskSuggestionService service(CurrentUserProvider identity, TaskSuggestionModel model, Duration timeout) {
         return new TaskSuggestionService(identity, model, json, workers, timeout);
+    }
+
+    private TaskSuggestionService service(TaskSuggestionModel model, AgentOutputGuard.OutputGuardPolicy policy) {
+        return new TaskSuggestionService(active, model, json, workers, Duration.ofSeconds(1), policy);
+    }
+
+    private List<String> captureServiceLogs(Runnable action) {
+        var logger = (Logger) LoggerFactory.getLogger(TaskSuggestionService.class);
+        var appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            action.run();
+            return appender.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
+    }
+
+    private static String suggestionLogLine(List<String> logs) {
+        return logs.stream()
+                .filter(line -> line.contains("event=focusbuddy_task_suggestion"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Missing focusbuddy_task_suggestion log line in " + logs));
     }
 
     @Test
@@ -202,5 +232,100 @@ class TaskSuggestionServiceTest {
             assertThat(first.get(2, TimeUnit.SECONDS).title()).isEqualTo("Prepare meeting");
             assertThat(second.get(2, TimeUnit.SECONDS).title()).isEqualTo("Prepare meeting");
         }
+    }
+
+    @Test
+    void cleansSingleOuterMarkdownFenceWhenPolicyEnabled() {
+        var cleanEnabled = new AgentOutputGuard.OutputGuardPolicy(true, 0);
+        for (String fenced : List.of("```json\n" + VALID + "```", "  ```\n" + VALID + "```\n ")) {
+            var logs = captureServiceLogs(() -> {
+                var suggestion = service(ignored -> fenced, cleanEnabled).suggest("Prepare meeting");
+                assertThat(suggestion.title()).isEqualTo("Prepare meeting");
+                assertThat(suggestion.steps()).containsExactly("Open notes", "Write one point");
+            });
+            assertThat(suggestionLogLine(logs))
+                    .contains("status=SUCCESS formatCleaned=true parseFailure=NONE");
+        }
+    }
+
+    @Test
+    void rejectsMarkdownFenceWhenPolicyDisabledOrUsingFiveArgConstructor() {
+        String fenced = "```json\n" + VALID + "```";
+        for (TaskSuggestionService svc : List.of(
+                service(active, ignored -> fenced, Duration.ofSeconds(1)),
+                service(ignored -> fenced, AgentOutputGuard.OutputGuardPolicy.disabled()))) {
+            var logs = captureServiceLogs(() -> assertThatThrownBy(() -> svc.suggest("Prepare meeting"))
+                    .isInstanceOfSatisfying(TaskSuggestionException.class,
+                            error -> assertThat(error.reason()).isEqualTo(INVALID_MODEL_OUTPUT)));
+            assertThat(suggestionLogLine(logs))
+                    .contains("status=INVALID_MODEL_OUTPUT formatCleaned=false parseFailure=JSON_PARSE");
+        }
+    }
+
+    @Test
+    void fenceCleaningStillEnforcesStrictBoundariesSizeLimitAndSanitizedLogs() {
+        var cleanEnabled = new AgentOutputGuard.OutputGuardPolicy(true, 0);
+        String canary = "SECRET_RAW_MODEL_OUTPUT";
+        String validWithCanary = VALID.replace("Prepare meeting", canary);
+
+        for (String badFenced : List.of(
+                "好的：\n```json\n" + validWithCanary + "```",
+                "```json\n```json\n" + validWithCanary + "```\n```")) {
+            var logs = captureServiceLogs(() -> assertThatThrownBy(() ->
+                    service(ignored -> badFenced, cleanEnabled).suggest("task"))
+                    .isInstanceOfSatisfying(TaskSuggestionException.class,
+                            error -> assertThat(error.reason()).isEqualTo(INVALID_MODEL_OUTPUT)));
+            assertThat(suggestionLogLine(logs))
+                    .contains("status=INVALID_MODEL_OUTPUT formatCleaned=false parseFailure=JSON_PARSE");
+            assertThat(logs).allSatisfy(line -> assertThat(line).doesNotContain(canary));
+        }
+
+        String oversized = "```json\n" + validWithCanary + "\n```" + " ".repeat(16385);
+        var oversizedLogs = captureServiceLogs(() -> assertThatThrownBy(() ->
+                service(ignored -> oversized, cleanEnabled).suggest("task"))
+                .isInstanceOfSatisfying(TaskSuggestionException.class,
+                        error -> assertThat(error.reason()).isEqualTo(INVALID_MODEL_OUTPUT)));
+        assertThat(suggestionLogLine(oversizedLogs))
+                .contains("status=INVALID_MODEL_OUTPUT formatCleaned=false parseFailure=INVALID_SIZE");
+        assertThat(oversizedLogs).allSatisfy(line -> assertThat(line).doesNotContain(canary));
+
+        var innerViolations = List.of(
+                new Object[]{"```json\n" + validWithCanary.replace(",\"evidenceRecordIds\":[]", "") + "```",
+                        "INVALID_FIELDS"},
+                new Object[]{"```json\n" + validWithCanary.replace("\"suggestedFirstStep\":\"Open notes\"",
+                        "\"suggestedFirstStep\":\"Write one point\"") + "```", "FIRST_STEP_MISMATCH"},
+                new Object[]{"```json\n" + validWithCanary.replace("120", "30") + "```", "INVALID_TIMEBOX"}
+        );
+        for (var entry : innerViolations) {
+            String raw = (String) entry[0];
+            String expectedFailure = (String) entry[1];
+            var logs = captureServiceLogs(() -> assertThatThrownBy(() ->
+                    service(ignored -> raw, cleanEnabled).suggest("task"))
+                    .isInstanceOfSatisfying(TaskSuggestionException.class,
+                            error -> assertThat(error.reason()).isEqualTo(INVALID_MODEL_OUTPUT)));
+            assertThat(suggestionLogLine(logs))
+                    .contains("status=INVALID_MODEL_OUTPUT formatCleaned=true parseFailure=" + expectedFailure);
+            assertThat(logs).allSatisfy(line -> assertThat(line).doesNotContain(canary));
+        }
+    }
+
+    @Test
+    void parseDetailedClassifiesAllValidationFailureReasons() {
+        assertThat(TaskSuggestion.parseDetailed("[]", json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.NOT_OBJECT);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("\" Prepare meeting \"", "123"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.INVALID_TEXT_TYPE);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("120", "120.0"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.INVALID_SHAPE);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("\"evidenceRecordIds\":[]", "\"evidenceRecordIds\":[1]"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.INVALID_SHAPE);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("\" Open notes \"", "123"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.INVALID_STEP_TYPE);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("\" Open notes \",\"Write one point\"", "\"Open notes\""), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.INVALID_STEPS_COUNT);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace(" Prepare meeting ", " "), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.INVALID_TEXT_VALUE);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("Prepare meeting", "a\\u0000b"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.INVALID_TEXT_VALUE);
     }
 }

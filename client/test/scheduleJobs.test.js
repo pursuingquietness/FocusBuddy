@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { canApplyScheduleView, createScheduleJobs } from '../src/composables/scheduleJobs.js'
+import { canApplyScheduleView, createScheduleJobs, scheduleFallbackMessage } from '../src/composables/scheduleJobs.js'
 
 const date = '2035-05-01'
 const input = { action: 'GENERATE', ai: true, zone: 'UTC', version: 2, basis: 'fixture' }
@@ -106,3 +106,43 @@ for (const [code, status] of [
     assert.deepEqual(ids, ['1', '2', '3'])
   })
 }
+
+test('scheduleFallbackMessage covers disabled, request failure, validation, unknown and empty reasons', () => {
+  assert.equal(scheduleFallbackMessage(null), undefined)
+  assert.equal(scheduleFallbackMessage(''), undefined)
+  assert.match(scheduleFallbackMessage('AI_DISABLED'), /未启用/)
+  assert.match(scheduleFallbackMessage('API_KEY_MISSING'), /未启用/)
+  assert.match(scheduleFallbackMessage('MODEL_BUSY'), /繁忙/)
+  assert.match(scheduleFallbackMessage('MODEL_TIMEOUT'), /超时/)
+  assert.match(scheduleFallbackMessage('MODEL_INTERRUPTED'), /中断/)
+  assert.match(scheduleFallbackMessage('MODEL_REQUEST_FAILED'), /失败/)
+  assert.match(scheduleFallbackMessage('JSON_PARSE_FAILED'), /格式/)
+  assert.match(scheduleFallbackMessage('FIELD_VALIDATION_FAILED'), /格式/)
+  assert.match(scheduleFallbackMessage('OUTPUT_LIMIT'), /格式/)
+  assert.match(scheduleFallbackMessage('SCHEDULE_CONSTRAINT_REJECTED'), /约束/)
+  assert.match(scheduleFallbackMessage('UNEXPECTED_CODE'), /未能采用 AI 结果/)
+})
+
+test('createScheduleJobs returns draftSource and fallbackReason on succeeded AI job', async () => {
+  const jobs = createScheduleJobs({
+    submitScheduleGeneration: async (_, __, id) => ({
+      status: 200,
+      data: {
+        requestId: id,
+        jobId: 'job-ok',
+        status: 'SUCCEEDED',
+        result: {
+          date,
+          version: 5,
+          draft: { source: 'RULES', blocks: [] },
+          fallbackReason: 'SCHEDULE_CONSTRAINT_REJECTED'
+        }
+      }
+    })
+  }, { requestKey: () => 'req-ok' })
+  const out = await jobs.run(date, input, { signal: new AbortController().signal })
+  assert.equal(out.version, 5)
+  assert.equal(out.draftSource, 'RULES')
+  assert.equal(out.fallbackReason, 'SCHEDULE_CONSTRAINT_REJECTED')
+  assert.match(out.fallback, /约束/)
+})

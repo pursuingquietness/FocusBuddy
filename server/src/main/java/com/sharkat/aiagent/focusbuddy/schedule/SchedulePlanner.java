@@ -46,7 +46,8 @@ final class SchedulePlanner {
         Instant end = target.deadline();
         boolean beforeTarget = true;
         for (Item item : order) {
-            if (item.equals(target)) {
+            // A deadline-free probe still refers to the same position in the order.
+            if (item.ref().equals(target.ref())) {
                 beforeTarget = false;
                 continue;
             }
@@ -59,6 +60,10 @@ final class SchedulePlanner {
                 end = block.startsAt();
             }
         }
+        return clipWindows(windows, start, end);
+    }
+
+    private static List<Slot> clipWindows(List<Slot> windows, Instant start, Instant end) {
         var available = new ArrayList<Slot>();
         for (Slot window : windows) {
             Instant from = window.startsAt().isAfter(start) ? window.startsAt() : start;
@@ -66,6 +71,61 @@ final class SchedulePlanner {
             if (from.isBefore(to)) available.add(new Slot(from, to));
         }
         return available;
+    }
+
+    static String explainFeedbackInsertionFailure(List<Item> order, Item target, List<Slot> windows,
+                                                   List<Block> occupied, Instant earliest) {
+        for (Item item : order) {
+            if (item.ref().equals(target.ref())) break;
+            if (item.ref().taskId() == target.ref().taskId()
+                    && occupied.stream().noneMatch(block -> duplicates(item.ref(), block.ref()))) {
+                return "该步骤的前序步骤尚未安排，受任务步骤顺序约束，暂不能直接补排。";
+            }
+        }
+
+        int minutes = target.minutes();
+        var rawWindows = clipWindows(windows, earliest, null);
+        if (maxWindowMinutes(rawWindows) < minutes) {
+            return "当前剩余可用时段不足以容纳该事项所需的 " + minutes + " 分钟，请延长可用时段后再补排。";
+        }
+
+        var noOrderWindows = clipWindows(windows, earliest, target.deadline());
+        if (place(List.of(target), noOrderWindows, occupied, earliest, 1).size() > occupied.size()) {
+            return "现有可见空档受任务或步骤顺序约束不能插入此事项，请延长可用时段或调整相关顺序与安排后再补排。";
+        }
+
+        var withoutDeadline = new Item(target.ref(), target.label(), minutes, null, target.eligible(),
+                target.completed(), target.estimate());
+        var noDeadlineWindows = insertionWindows(order, withoutDeadline, windows, occupied, earliest);
+        if (place(List.of(withoutDeadline), noDeadlineWindows, occupied, earliest, 1).size() > occupied.size()) {
+            return "现有合规空档均晚于该事项的截止时间，无法在截止前完成补排。";
+        }
+
+        var candidates = insertionWindows(order, target, windows, occupied, earliest);
+        if (maxWindowMinutes(candidates) >= minutes) {
+            return "合规时段已被现有日程占用，连续空档不足以容纳 " + minutes + " 分钟，请延长可用时段或调整已有安排。";
+        }
+
+        // Compare each independent restriction against the same remaining windows.
+        var causes = new ArrayList<String>();
+        if (!windows.equals(rawWindows) || rawWindows.stream().anyMatch(slot -> windowMinutes(slot) < minutes)) {
+            causes.add("可用时段");
+        }
+        if (!noDeadlineWindows.equals(rawWindows)) causes.add("顺序约束");
+        if (!noOrderWindows.equals(rawWindows)) causes.add("截止时间");
+        if (candidates.stream().anyMatch(slot -> occupied.stream().anyMatch(block -> overlaps(slot, block.slot())))) {
+            causes.add("现有日程占用");
+        }
+        if (causes.isEmpty()) return "现有日程中没有同时满足可用时段、预计时长、截止时间和排序要求的空档。";
+        return "受" + String.join("、", causes) + "共同限制，当前没有可容纳 " + minutes + " 分钟的连续合规空档，原日程保持不变。";
+    }
+
+    private static long windowMinutes(Slot slot) {
+        return ChronoUnit.MINUTES.between(slot.startsAt(), slot.endsAt());
+    }
+
+    private static long maxWindowMinutes(List<Slot> windows) {
+        return windows.stream().mapToLong(SchedulePlanner::windowMinutes).max().orElse(0);
     }
 
     static List<Block> place(List<Item> order, List<Slot> windows, List<Block> fixed, Instant now, int limit) {
