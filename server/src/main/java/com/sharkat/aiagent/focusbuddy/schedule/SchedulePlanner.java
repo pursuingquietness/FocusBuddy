@@ -91,10 +91,7 @@ final class SchedulePlanner {
 
         var noOrderWindows = clipWindows(windows, earliest, target.deadline());
         if (place(List.of(target), noOrderWindows, occupied, earliest, 1).size() > occupied.size()) {
-            if (maxFreeGapMinutes(rawWindows, occupied) >= minutes) {
-                return "现有可见空档受任务或步骤顺序约束不能插入此事项，请延长可用时段或调整相关顺序与安排后再补排。";
-            }
-            return "受任务或步骤顺序约束，符合顺序的区间内没有足够容纳 " + minutes + " 分钟的连续空档。";
+            return "现有可见空档受任务或步骤顺序约束不能插入此事项，请延长可用时段或调整相关顺序与安排后再补排。";
         }
 
         var withoutDeadline = new Item(target.ref(), target.label(), minutes, null, target.eligible(),
@@ -129,27 +126,6 @@ final class SchedulePlanner {
 
     private static long maxWindowMinutes(List<Slot> windows) {
         return windows.stream().mapToLong(SchedulePlanner::windowMinutes).max().orElse(0);
-    }
-
-    private static long maxFreeGapMinutes(List<Slot> windows, List<Block> occupied) {
-        var ordered = occupied.stream().sorted(BY_START).toList();
-        long longest = 0;
-        for (Slot window : windows) {
-            Instant cursor = window.startsAt();
-            for (Block block : ordered) {
-                if (!block.startsAt().isBefore(window.endsAt())) break;
-                if (!block.endsAt().isAfter(cursor)) continue;
-                if (block.startsAt().isAfter(cursor)) {
-                    longest = Math.max(longest, ChronoUnit.MINUTES.between(cursor, block.startsAt()));
-                }
-                if (block.endsAt().isAfter(cursor)) cursor = block.endsAt();
-                if (!cursor.isBefore(window.endsAt())) break;
-            }
-            if (cursor.isBefore(window.endsAt())) {
-                longest = Math.max(longest, ChronoUnit.MINUTES.between(cursor, window.endsAt()));
-            }
-        }
-        return longest;
     }
 
     static List<Block> place(List<Item> order, List<Slot> windows, List<Block> fixed, Instant now, int limit) {
