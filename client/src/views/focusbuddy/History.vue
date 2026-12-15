@@ -1,4 +1,5 @@
 <script setup>
+import PageHeading from '../../components/focusbuddy/PageHeading.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import api, { readCurrentUser } from '../../api/focusbuddy.js'
@@ -101,7 +102,7 @@ onBeforeUnmount(() => { disposed = true; for (const request of requests.values()
 
 <template>
   <div class="fp-page">
-    <header class="fp-page-heading"><div><h1>历史记录</h1><p>回顾任务进度、专注情况和行动反馈。</p></div></header>
+    <PageHeading title="历史记录" />
     <div v-if="identityError" class="fp-inline-feedback" role="alert">{{ identityError }}<button class="fb-button fb-button-secondary" @click="reloadPage">重新载入页面</button></div>
     <template v-else>
       <section aria-labelledby="statistics-title" :aria-busy="busy.stats">

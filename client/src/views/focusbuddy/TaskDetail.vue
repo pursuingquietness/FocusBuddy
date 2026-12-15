@@ -1,4 +1,5 @@
 <script setup>
+import PageHeading from '../../components/focusbuddy/PageHeading.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import ManualTask from '../../components/focusbuddy/ManualTask.vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -80,14 +81,17 @@ async function confirmAction() {
 
 <template>
   <div class="fp-page">
-    <header class="fp-page-heading"><div><h1>任务详情</h1><p>一步步推进，由你确认每次改变。</p></div><div class="fp-actions"><RouterLink v-if="state.savedTask && !terminal" class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-schedule', query: { taskId: String(state.savedTask.id) } }">安排日程与估时</RouterLink><RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-assistant' }">创建另一个任务</RouterLink></div></header>
+    <PageHeading title="任务详情">
+      <RouterLink v-if="state.savedTask && !terminal" class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-schedule', query: { taskId: String(state.savedTask.id) } }">安排日程与估时</RouterLink>
+      <RouterLink v-else class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-assistant' }">创建另一个任务</RouterLink>
+    </PageHeading>
     <p v-if="!state.online" class="fp-caption" role="status">网络已断开，恢复后请手动重试。</p>
     <div v-if="state.error" class="fp-inline-feedback" role="alert"><span>{{ state.error }}</span><button class="fb-button fb-button-secondary" :disabled="locked" @click="confirming = ''; workspace.open(route.params.taskId)">重新读取</button></div>
     <p v-if="state.notice" class="fp-caption" role="status">{{ state.notice }}</p>
     <p v-if="state.busy" class="fp-caption" role="status">{{ state.busy === 'updating' ? '正在更新任务…' : '正在读取任务…' }}</p>
     <section v-if="state.savedTask" class="fp-panel" aria-labelledby="saved-task-title" :aria-busy="!!state.busy">
       <div class="fp-panel-heading">
-        <span class="fp-overline">任务详情</span>
+        <RouterLink v-if="!terminal" class="fb-link" :to="{ name: 'focusbuddy-assistant' }">创建另一个任务</RouterLink>
         <div class="fp-header-actions">
           <span class="fb-badge" :class="state.savedTask.status === 'IN_PROGRESS' ? 'fb-badge-success' : state.savedTask.status === 'CANCELLED' ? 'fb-badge-danger' : ''">{{ statusLabels[state.savedTask.status] || state.savedTask.status }}</span>
           <button class="fb-button fb-button-secondary" :disabled="locked" @click="copying = true">复制为新草稿</button>

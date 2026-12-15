@@ -11,6 +11,7 @@ registerHooks({ load(url, context, next) {
   const { descriptor } = parse(fs.readFileSync(new URL(url), 'utf8'), { filename: url })
   return { format: 'module', source: compileScript(descriptor, { id: url, inlineTemplate: true, templateOptions: { compilerOptions: { hoistStatic: false } } }).content, shortCircuit: true }
 } })
+const TodaySchedule = (await import('../src/components/focusbuddy/TodaySchedule.vue')).default
 const History = (await import('../src/views/focusbuddy/History.vue')).default
 const TaskDetail = (await import('../src/views/focusbuddy/TaskDetail.vue')).default
 const Focus = (await import('../src/views/focusbuddy/Focus.vue')).default
@@ -59,6 +60,27 @@ async function mount(location, overrides = {}) {
   app.use(router); app.mount(root); await flush()
   return { root, router, calls, listeners, cleanup: () => { app.unmount(); Object.assign(api, originals) } }
 }
+
+test('today schedule passes current confirmed blocks to home, independently of the four-row preview', async () => {
+  const original = { ...api }
+  const now = Date.now()
+  const current = { startsAt: new Date(now - 60000).toISOString(), endsAt: new Date(now + 60000).toISOString(), ref: null }
+  const confirmed = Array.from({ length: 5 }, (_, index) => ({
+    ...current, startsAt: new Date(now - (5 - index) * 60000).toISOString()
+  }))
+  api.getMe = async () => user
+  api.getSchedule = async () => ({ zone: 'UTC', tasks: [], confirmed, carryovers: [], draft: { blocks: [current] } })
+  const root = node('root')
+  let received
+  const app = renderer.createApp(TodaySchedule, { owner: user.id, now, onLoaded: result => { received = result } })
+  app.component('RouterLink', { render: () => h('a', this.$slots.default?.()) })
+  try {
+    app.mount(root)
+    await flush()
+    assert.equal(received.blocks.length, 5)
+    assert.equal(text(root).match(/休息/g)?.length, 4)
+  } finally { app.unmount(); Object.assign(api, original) }
+})
 
 test('real history component reads all three data sources and follows its server cursor', async () => {
   const f = await mount('/history?taskId=70&eventId=21')
@@ -225,6 +247,7 @@ test('explicit first pending step and source duration are prepared without an au
     startSession: async (id, body) => { starts.push([id, body]); throw failed(409) }
   })
   try {
+    assert.equal(find(f.root, el => el.props.id === 'focus-duration'), undefined)
     const button = find(f.root, el => el.tag === 'button' && text(el).includes('开始 5 分钟专注'))
     assert.equal(button.props.disabled, false)
     assert.equal(starts.length, 0)
@@ -238,6 +261,7 @@ test('a stale step link cannot silently start the entire task', async () => {
   try {
     assert.match(text(f.root), /微步骤已结束或不可用/)
     assert.match(text(f.root), /超过 120 分钟/)
+    assert.equal(find(f.root, el => el.props.id === 'focus-duration').value, 120)
     assert.equal(find(f.root, el => el.tag === 'button' && text(el).includes('开始 120 分钟专注')).props.disabled, true)
   } finally { f.cleanup() }
 })

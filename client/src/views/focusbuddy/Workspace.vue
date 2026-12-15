@@ -7,7 +7,10 @@ import { isActionableTask, focusSessionLabel, formatFocusTime, isActiveSession }
 import { nextAction } from '../../constants/home.js'
 import api, { readCurrentUser } from '../../api/focusbuddy.js'
 
-const props = defineProps({ owner: { type: Number, required: true } })
+const props = defineProps({
+  owner: { type: Number, required: true }, compact: Boolean, visible: Boolean, savedCount: Number
+})
+const emit = defineEmits(['suggestion', 'expand'])
 const focus = useFocusSession()
 const timer = focus.state
 const active = computed(() => isActiveSession(timer.session))
@@ -17,8 +20,9 @@ const failed = ref(false)
 const loading = ref(true)
 const now = ref(Date.now())
 const action = computed(() => nextAction(schedule.value, tasks.value, now.value))
+watch(action, value => emit('suggestion', value))
 const firstStep = ref('')
-watch(() => active.value || timer.pendingStart || !timer.synchronized ? null : action.value?.taskId,
+watch(() => !props.visible || active.value || timer.pendingStart || !timer.synchronized ? null : action.value?.taskId,
   async (taskId, _, cleanup) => {
     firstStep.value = ''
     if (!taskId) return
@@ -34,27 +38,34 @@ watch(() => active.value || timer.pendingStart || !timer.synchronized ? null : a
       if (!controller.signal.aborted) firstStep.value = '暂时无法读取步骤，请打开任务核对。'
     }
   })
-const request = new AbortController()
 let clock
-onMounted(async () => {
+onMounted(() => {
   clock = setInterval(() => { now.value = Date.now() }, 15000)
+})
+onBeforeUnmount(() => clearInterval(clock))
+watch(() => props.savedCount, async (_, previous, cleanup) => {
+  const request = new AbortController()
+  cleanup(() => request.abort())
+  loading.value = true
+  failed.value = false
   try {
     const { data } = await readCurrentUser(api, options => api.listTasks({ deadlineOrder: 'asc' }, options),
       props.owner, { signal: request.signal })
     if (!Array.isArray(data.items)) throw new Error('INVALID_RESPONSE')
     tasks.value = data.items
   } catch {
-    if (!request.signal.aborted) failed.value = true
-  } finally { loading.value = false }
-})
-onBeforeUnmount(() => {
-  request.abort()
-  clearInterval(clock)
-})
+    if (!request.signal.aborted) {
+      tasks.value = []
+      failed.value = true
+    }
+  } finally {
+    if (!request.signal.aborted) loading.value = false
+  }
+}, { immediate: true })
 </script>
 
 <template>
-  <aside class="home-rail" aria-label="今日概览">
+  <aside id="today-overview" tabindex="-1" class="home-rail" :class="{ compact }" aria-label="今日概览">
     <section class="home-card home-next">
       <h2><WorkspaceIcon name="timer" />{{ active || timer.pendingStart ? '当前专注' : '下一步' }}</h2>
       <template v-if="timer.pendingStart">
@@ -78,12 +89,13 @@ onBeforeUnmount(() => {
         <p v-if="firstStep">{{ firstStep }}</p>
       </template>
       <p v-else>{{ loading ? '正在读取任务…' : failed ? '暂时无法读取任务。' : '说说你想做的事，我们一起找个起点。' }}</p>
-      <RouterLink v-if="!active && !timer.pendingStart" class="fb-link" to="/focusbuddy/tasks">查看我的任务</RouterLink>
-      <RouterLink v-if="!active && timer.session" class="fb-link" to="/focusbuddy/focus">查看专注与反馈</RouterLink>
+      <RouterLink v-if="!compact && !active && !timer.pendingStart" class="fb-link" to="/focusbuddy/tasks">查看我的任务</RouterLink>
+      <RouterLink v-if="!compact && !active && timer.session" class="fb-link" to="/focusbuddy/focus">查看专注与反馈</RouterLink>
+      <button v-if="compact" class="fb-button" @click="emit('expand')">查看完整概览 <WorkspaceIcon name="chevron" /></button>
     </section>
-    <section class="home-card">
+    <section v-show="!compact" class="home-card">
       <h2><WorkspaceIcon name="calendar" />今日日程</h2>
-      <TodaySchedule :owner="owner" @loaded="schedule = $event" />
+      <TodaySchedule :owner="owner" :now="now" @loaded="schedule = $event" />
       <RouterLink class="fb-link" to="/focusbuddy/schedule">查看每日日程<WorkspaceIcon name="chevron" /></RouterLink>
     </section>
   </aside>

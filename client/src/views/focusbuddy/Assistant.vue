@@ -1,9 +1,10 @@
 <script setup>
+import PageHeading from '../../components/focusbuddy/PageHeading.vue'
 import { DRAFT_SHELF } from '../../composables/draftShelf.js'
 import { LOCAL_OPTIONS } from '../../composables/localOptions.js'
 import Workspace from './Workspace.vue'
 import CompanionOrb from '../../components/focusbuddy/CompanionOrb.vue'
-import { PanelRight, MessageCirclePlus } from 'lucide-vue-next'
+import { PanelRight, MessageCirclePlus, NotebookPen } from 'lucide-vue-next'
 import { computed, nextTick, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { statusLabels, formatTaskDate } from '../../constants/focusbuddy.js'
@@ -72,8 +73,33 @@ const maySave = computed(() => !!state.user && !state.busy && state.online && !s
 const maySaveChecked = computed(() => maySave.value && checkedCount.value > 0 && (!state.pending || activeItem.value.checked))
 const confirmNewConversation = ref(false)
 const empty = computed(() => !state.messages.length && !state.chatPreview)
-const overview = ref(true)
+// Keep the user's overview choice while the editor temporarily occupies the rail.
+const overviewChoice = ref(null)
 const panelOpen = ref(false)
+const suggestion = ref(null)
+const currentPlan = computed(() => suggestion.value?.scheduled === true)
+const overview = computed(() => {
+  if (!state.user || panelOpen.value) return false
+  if (overviewChoice.value !== null) return overviewChoice.value
+  return !!focus.pendingStart || (empty.value && !helping.value && !!(activeSession.value || currentPlan.value))
+})
+const compactOverview = computed(() => overviewChoice.value === null)
+const showSuggestion = computed(() => empty.value && !helping.value && !panelOpen.value && !overview.value
+  && !focus.pendingStart && !isActiveSession(focus.session) && focus.synchronized && suggestion.value)
+watch(() => state.user?.id, () => {
+  suggestion.value = null
+  overviewChoice.value = null
+})
+async function toggleOverview() {
+  overviewChoice.value = !overview.value
+  panelOpen.value = false
+  await nextTick()
+  if (overview.value && window.matchMedia('(max-width: 1100px)').matches) {
+    const rail = document.getElementById('today-overview')
+    rail?.focus({ preventScroll: true })
+    rail?.scrollIntoView({ block: 'start' })
+  }
+}
 const editor = ref(null)
 watch(panelOpen, async open => {
   if (!open) return
@@ -248,16 +274,27 @@ function formatTokenUsage(trace) {
   <div class="fp-page fp-assistant-page">
     <ManualTask v-if="manual && state.user" :owner="state.user.id" :description="state.description"
       @close="manual = false" @saved="router.push(detailRoute($event))" />
-    <header class="home-tools">
-      <button class="fb-button" :disabled="locked" :aria-expanded="confirmNewConversation" @click="requestNewConversation">
-        <MessageCirclePlus :size="17" />新建对话
-      </button>
-      <button ref="panelToggle" class="fb-button" :aria-expanded="panelOpen"
-        @click="panelOpen = !panelOpen">{{ panelOpen ? '收起草案' : '任务草案' }} · {{ state.candidateQueue.length }}</button>
-      <button class="fb-button" :aria-expanded="overview && !panelOpen" @click="overview = panelOpen || !overview; panelOpen = false">
-        <PanelRight :size="17" />{{ overview && !panelOpen ? '收起概览' : '今日概览' }}
-      </button>
-    </header>
+    <PageHeading>
+      <div class="home-tools">
+        <button class="fb-button" aria-label="新建对话" title="新建对话" :disabled="locked"
+          :aria-expanded="confirmNewConversation" @click="requestNewConversation">
+          <MessageCirclePlus :size="18" /><span>新建对话</span>
+        </button>
+        <button ref="panelToggle" class="fb-button" :aria-expanded="panelOpen"
+          :title="panelOpen ? '收起草案' : '任务草案'" :aria-label="(panelOpen ? '收起草案' : '任务草案') + ' · ' + state.candidateQueue.length"
+          @click="panelOpen = !panelOpen">
+          <NotebookPen :size="18" /><span>{{ panelOpen ? '收起草案' : '任务草案' }}</span>
+          <b v-if="state.candidateQueue.length">{{ state.candidateQueue.length }}</b>
+        </button>
+        <button class="fb-button" :aria-expanded="overview" :disabled="!state.user"
+          :title="overview ? '收起概览' : '今日概览'" :aria-label="overview ? '收起概览' : '今日概览'" @click="toggleOverview">
+          <PanelRight :size="18" /><span>{{ overview ? '收起概览' : '今日概览' }}</span>
+        </button>
+      </div>
+    </PageHeading>
+    <p v-if="focus.pendingStart && !overview" class="fp-inline-feedback" role="status">
+      上次启动结果待确认。<RouterLink class="fb-link" to="/focusbuddy/focus">核对上次启动</RouterLink>
+    </p>
     <div v-if="confirmNewConversation" class="fp-inline-feedback fp-new-conversation" role="group" aria-label="确认新建对话">
       <span>新建对话将清除本页的聊天记录和未保存草稿。</span>
       <div class="fp-header-actions">
@@ -290,7 +327,7 @@ function formatTokenUsage(trace) {
       <p v-else-if="state.busy" role="status">{{ state.busy === 'chatting' ? '正在生成 AI 回复…' : state.busy === 'generating' ? '正在生成候选步骤…' : state.busy === 'saving' ? '正在确认保存结果…' : '正在加载…' }}</p>
     </div>
 
-    <div class="fp-assistant-grid" :class="{ 'has-panel': panelOpen, 'has-overview': overview && !panelOpen }" :aria-busy="!!state.busy">
+    <div class="fp-assistant-grid" :class="{ 'has-panel': panelOpen, 'has-overview': overview }" :aria-busy="!!state.busy">
       <section class="fp-chat-pane" :class="{ 'is-empty': empty }" aria-label="助手对话">
         <div ref="conversation" class="fp-conversation" @scroll="trackScroll">
           <div v-if="empty" class="fp-chat-empty">
@@ -448,13 +485,20 @@ function formatTokenUsage(trace) {
           <RouterLink v-else class="fb-link" to="/focusbuddy/tasks">选择已有任务求助</RouterLink>
           </template>
         </div>
-        <div v-if="empty" class="fp-prompt-chips">
-          <button v-for="prompt in (helping ? helpPrompts : prompts)" :key="prompt" type="button" :disabled="locked || !!state.description.trim()"
+        <RouterLink v-if="showSuggestion" class="home-suggestion" :to="suggestion.to" :title="suggestion.title">
+          <WorkspaceIcon name="spark" />
+          <span>{{ currentPlan ? '当前安排' : '下一步建议' }}</span>
+          <strong>{{ suggestion.title }}</strong>
+          <WorkspaceIcon name="arrow" />
+        </RouterLink>
+        <div v-else-if="empty && !state.description.trim() && !activeSession && !currentPlan" class="fp-prompt-chips">
+          <button v-for="prompt in (helping ? helpPrompts : prompts)" :key="prompt" type="button" :disabled="locked"
             @click="choosePrompt(prompt)">{{ prompt }}</button>
         </div>
       </section>
 
-      <Workspace v-if="overview && !panelOpen && state.user" :key="state.user.id" :owner="state.user.id" />
+      <Workspace v-if="state.user" v-show="overview" :key="state.user.id" :owner="state.user.id"
+        :compact="compactOverview" :visible="overview" :saved-count="savedQueueCount" @suggestion="suggestion = $event" @expand="overviewChoice = true" />
       <div v-if="panelOpen" ref="editor" tabindex="-1" class="fp-assistant-tasks">
         <section class="fp-panel fp-candidate-queue" aria-labelledby="queue-heading">
           <div class="fp-panel-heading fp-queue-heading">

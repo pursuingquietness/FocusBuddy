@@ -1,4 +1,5 @@
 <script setup>
+import PageHeading from '../../components/focusbuddy/PageHeading.vue'
 import { DRAFT_SHELF } from '../../composables/draftShelf.js'
 import { computed, inject, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
@@ -69,9 +70,7 @@ async function onBound() {
 
 <template>
   <div class="fp-page fp-account">
-    <header class="fp-page-heading">
-      <div><h1>我的账户</h1><p>管理你的个人信息、登录方式与账户安全。</p></div>
-    </header>
+    <PageHeading title="我的账户" />
     <div v-if="error" class="fp-inline-feedback" role="alert">{{ error }}</div>
     <div v-else-if="notice" class="fp-inline-feedback is-success" role="status">{{ notice }}</div>
     <template v-if="account">

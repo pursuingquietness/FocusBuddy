@@ -52,7 +52,7 @@ async function openFocus() {
 
 <style scoped>
 .schedule-reminder {
-  position: sticky; top: calc(var(--fb-header-height) + 12px); z-index: 15;
+  position: sticky; top: 12px; z-index: 15;
   margin-bottom: 20px; padding: 16px; border: 1px solid var(--fb-border); border-left: 3px solid var(--fb-warning-dot);
   border-radius: var(--fb-radius-card); background: var(--fb-bg); box-shadow: var(--fb-shadow-soft);
 }

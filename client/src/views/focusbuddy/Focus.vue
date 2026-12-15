@@ -1,7 +1,8 @@
 <script setup>
+import PageHeading from '../../components/focusbuddy/PageHeading.vue'
 import AfterFocus from '../../components/focusbuddy/AfterFocus.vue'
 import { LOCAL_OPTIONS } from '../../composables/localOptions.js'
-import { computed, inject, ref, watch } from 'vue'
+import { computed, inject, nextTick, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import WorkspaceIcon from '../../components/focusbuddy/WorkspaceIcon.vue'
 import { useTaskWorkspace } from '../../composables/useTaskWorkspace.js'
@@ -15,7 +16,19 @@ const focus = useFocusSession()
 const state = focus.state
 const taskId = ref(null)
 const stepId = ref('')
-const minutes = ref(15)
+const presets = [2, 5, 15, 25]
+const preset = ref(15)
+const customMinutes = ref(null)
+const durationInput = ref(null)
+const minutes = computed(() => preset.value ?? customMinutes.value)
+
+async function chooseCustom() {
+  if (customMinutes.value == null) customMinutes.value = preset.value
+  preset.value = null
+  await nextTick()
+  durationInput.value?.focus()
+  durationInput.value?.select()
+}
 const confirmation = ref('')
 const reviewing = ref(false)
 const requested = computed(() => route.query.taskId !== undefined || route.query.stepId !== undefined || route.query.first !== undefined)
@@ -64,7 +77,11 @@ function initialMinutes(source, owner) {
   return 15
 }
 watch([() => list.user?.id, () => route.fullPath], ([owner]) => {
-  if (owner) minutes.value = initialMinutes(route.query.minutes, owner)
+  if (owner) {
+    const initial = initialMinutes(route.query.minutes, owner)
+    preset.value = presets.includes(initial) ? initial : null
+    customMinutes.value = preset.value == null ? initial : null
+  }
   reviewing.value = false
   confirmation.value = ''
 }, { immediate: true })
@@ -108,7 +125,9 @@ async function perform() {
 
 <template>
   <div class="fp-page">
-    <header class="fp-page-heading"><div><h1>专注模式</h1><p>给眼前的一步留出一小段时间。</p></div><button class="fb-button fb-button-secondary" :disabled="!!state.busy || !state.online" @click="focus.refresh()">重新读取状态</button></header>
+    <PageHeading title="专注模式">
+      <button class="fb-icon-button" title="重新读取状态" :disabled="!!state.busy || !state.online" @click="focus.refresh()"><WorkspaceIcon name="reset" /><span class="fb-sr-only">重新读取状态</span></button>
+    </PageHeading>
     <div v-if="previous" class="fp-actions">
       <button class="fb-button fb-button-secondary" @click="reviewing = !reviewing">{{ reviewing ? '返回待开始的任务' : '查看上次专注与反馈' }}</button>
     </div>
@@ -168,9 +187,24 @@ async function perform() {
       <aside class="fp-focus-settings"><section class="fp-panel"><h2>本次安排</h2>
         <template v-if="session"><p class="fp-caption">{{ state.task?.title || '当前任务' }}</p><p class="fp-caption">专注时长 · {{ session.durationSeconds / 60 }} 分钟</p><p class="fp-caption">{{ session.stepId ? '已关联微步骤' : '整个任务' }}</p><RouterLink class="fp-next-link fb-link" :to="{ name: 'focusbuddy-task', params: { taskId: String(session.taskId) } }">打开关联任务<WorkspaceIcon name="arrow" /></RouterLink></template>
         <template v-else-if="state.pendingStart"><p class="fp-caption">待确认的任务</p><p class="fp-caption">{{ state.pendingStart.body.durationSeconds / 60 }} 分钟 · {{ state.pendingStart.body.stepId ? '已关联微步骤' : '整个任务' }}</p><p class="fp-caption">请先确认上次启动结果。</p></template>
-        <fieldset v-else :disabled="settingsLocked"><label for="focus-task">关联任务</label><select id="focus-task" :value="taskId" @change="chooseTask($event.target.value)"><option :value="null" disabled>请选择任务</option><option v-for="task in choices" :key="task.id" :value="task.id">{{ task.title }}</option></select><label for="focus-step">专注范围</label><select id="focus-step" v-model="stepId"><option value="">整个任务</option><option v-for="step in list.savedTask?.steps.filter(item => item.status === 'TODO') || []" :key="step.id" :value="String(step.id)">步骤 {{ step.stepOrder }} · {{ step.description }}</option></select><p v-if="overLimit" class="fp-caption">原时段超过 120 分钟，已预填 120 分钟，可自行调整。</p><label for="focus-duration">时长（分钟）</label><div class="fp-actions">
-          <button v-for="n in [2, 5, 15, 25]" :key="n" type="button" class="fb-button" :class="{ 'fb-button-primary': minutes === n }" :aria-pressed="minutes === n" @click="minutes = n">{{ n }} 分钟</button>
-        </div><input id="focus-duration" v-model.number="minutes" type="number" min="1" max="120" step="1" :aria-invalid="!validDuration" aria-describedby="focus-duration-help" /><p id="focus-duration-help" class="fp-caption">可选 1–120 分钟。</p></fieldset>
+        <fieldset v-else :disabled="settingsLocked"><label for="focus-task">关联任务</label><select id="focus-task" :value="taskId" @change="chooseTask($event.target.value)"><option :value="null" disabled>请选择任务</option><option v-for="task in choices" :key="task.id" :value="task.id">{{ task.title }}</option></select><label for="focus-step">专注范围</label><select id="focus-step" v-model="stepId"><option value="">整个任务</option><option v-for="step in list.savedTask?.steps.filter(item => item.status === 'TODO') || []" :key="step.id" :value="String(step.id)">步骤 {{ step.stepOrder }} · {{ step.description }}</option></select><p v-if="overLimit" class="fp-caption">原时段超过 120 分钟，已预填 120 分钟，可自行调整。</p>
+          <div class="duration-picker" role="group" aria-labelledby="duration-label">
+            <span id="duration-label">专注时长</span>
+            <div class="duration-options">
+              <button v-for="n in presets" :key="n" type="button" :aria-pressed="preset === n"
+                @click="preset = n">{{ n }} 分钟</button>
+              <button type="button" :aria-pressed="preset === null" :aria-expanded="preset === null"
+                :aria-controls="preset === null ? 'focus-duration' : undefined" @click="chooseCustom">自定义</button>
+            </div>
+            <div v-if="preset === null" class="duration-custom">
+              <label for="focus-duration" class="fb-sr-only">自定义专注时长（分钟）</label>
+              <input id="focus-duration" ref="durationInput" v-model.number="customMinutes" type="number" min="1" max="120" step="1"
+                :aria-invalid="!validDuration" aria-describedby="focus-duration-help" />
+              <span aria-hidden="true">分钟</span>
+              <p id="focus-duration-help" class="fp-caption" :class="{ 'fp-alert-text': !validDuration }">请输入 1–120 的整数。</p>
+            </div>
+          </div>
+        </fieldset>
         <p v-if="list.savedTask && ['COMPLETED', 'CANCELLED'].includes(list.savedTask.status) && !session" class="fp-caption">这项任务已结束，不能开启新专注。请选择未结束的任务。</p><p v-if="list.error && !session" class="fp-caption fp-alert-text" role="alert">{{ list.error }}</p><p v-if="!choices.length && !session" class="fp-caption">当前列表没有待执行任务。可以加载更多或创建任务。</p><div v-if="!session" class="fp-actions"><button class="fb-button fb-button-secondary" :disabled="settingsLocked" @click="tasks.loadTasks()">刷新任务</button><button v-if="list.nextBeforeId !== null" class="fb-button fb-button-secondary" :disabled="settingsLocked" @click="tasks.loadTasks({ more: true })">加载更多任务</button><RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-assistant' }">创建任务</RouterLink></div>
       </section></aside>
     </div>
@@ -178,6 +212,17 @@ async function perform() {
 </template>
 
 <style scoped>
+.duration-picker { margin-top: 20px; font-size: 13px; font-weight: 500; }
+.duration-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin-top: 10px; }
+.duration-options button { min-height: 40px; background: var(--fb-sidebar-bg); color: var(--fb-primary); border-radius: var(--fb-radius-pill); }
+.duration-options button[aria-pressed=true], .duration-options button[aria-pressed=true]:hover:not(:disabled) {
+  background: var(--fb-primary); color: var(--fb-primary-text);
+}
+.duration-options button:disabled { opacity: .6; }
+.duration-custom { margin-top: 16px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 10px; }
+.duration-custom p { grid-column: 1 / -1; font-weight: 400; }
+@media (prefers-reduced-motion: no-preference) { .duration-custom { animation: fb-enter 180ms ease-out; } }
+
 .feedback-area { margin-bottom: 20px; font-size: 13px; }
 .switch-target, .fp-focus-task-title, .fp-muted, .fp-caption { overflow-wrap: anywhere; }
 .fp-focus-settings :is(input:not([type=radio]), select) { border-color: var(--fb-editor-border); border-radius: var(--fb-editor-radius); background: var(--fb-editor-bg); }

@@ -1,9 +1,11 @@
 <script setup>
+import PageHeading from '../../components/focusbuddy/PageHeading.vue'
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import api, { readCurrentUser } from '../../api/focusbuddy.js'
 import { LOCAL_OPTIONS } from '../../composables/localOptions.js'
 import { scheduleItems, checkWindows, suggestWindow, makeTemplate, previewTemplate } from '../../constants/scheduleWindows.js'
+import ScheduleIssues from '../../components/focusbuddy/ScheduleIssues.vue'
 import DatePicker from '../../components/focusbuddy/DatePicker.vue'
 import DateTimePicker from '../../components/focusbuddy/DateTimePicker.vue'
 import ScheduleTimeline from '../../components/focusbuddy/ScheduleTimeline.vue'
@@ -124,14 +126,6 @@ const diff = computed(() => scheduleDiff(
 const estimateItem = computed(() => eligible.value.find(item => refKey(item.ref) === estimateTarget.value))
 const hasDifferences = computed(() => !!(diff.value.added.length || diff.value.removed.length))
 const sourceLabels = { QWEN: 'AI 建议', RULES: '按规则排程', MANUAL: '已保存手动调整' }
-const reasons = {
-  NO_WINDOW: '尚未设置可用时段', DEADLINE_OR_TIME: '截止前没有足够的可用时间',
-  NO_TIME_OR_ORDER: '剩余时间不足或受前序步骤限制', OVERLAP: '与其他日期的已确认时间块重叠',
-  DUPLICATE: '已在跨日日程中安排', OUTSIDE_WINDOWS: '超出当前可用时段',
-  DEADLINE: '超过任务或微步骤的截止时间', INELIGIBLE: '任务或微步骤已结束',
-  ELAPSED_OR_FOCUS: '开始时间已过或与正在进行的专注冲突'
-}
-
 function refKey(ref) {
   return ref ? `${ref.taskId}/${ref.stepId ?? ''}` : 'break'
 }
@@ -305,6 +299,11 @@ async function refreshPage(quiet = false) {
 const blockedBy = computed(() => windowsDirty.value ? ['windows', '可用时段']
   : editingBlock.value ? ['blocks', '时间块编辑'] : localBlocks.value !== null ? ['blocks', '本地草稿']
     : estimateDirty.value ? ['estimate', '预计时长'] : null)
+function showWindows() {
+  const panel = document.getElementById('schedule-windows')
+  panel.focus({ preventScroll: true })
+  panel.scrollIntoView({ block: 'start' })
+}
 function locate() {
   const panel = document.getElementById('schedule-' + blockedBy.value[0])
   if (panel.tagName === 'DETAILS') panel.open = true
@@ -457,10 +456,9 @@ onBeforeUnmount(() => {
         <button class="fb-button fb-button-secondary" @click="finishLeave(true)">放弃并离开</button>
       </div>
     </dialog>
-    <header class="fp-page-heading">
-      <div><h1>每日日程</h1><p>按任务和微步骤顺序规划时间，在确认前核对每一项安排。</p></div>
-      <RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-tasks' }">查看任务顺序</RouterLink>
-    </header>
+    <PageHeading title="每日日程">
+      <RouterLink class="fb-button" :to="{ name: 'focusbuddy-tasks' }">查看任务顺序</RouterLink>
+    </PageHeading>
     <div class="fp-actions schedule-controls">
       <DatePicker v-model="date" label="日期" min="1900-01-01" max="9998-12-31" :disabled="busy || dirty" />
       <button type="button" class="fb-button fb-button-secondary" :disabled="busy || dirty" @click="refreshPage()">刷新日程</button>
@@ -565,9 +563,9 @@ onBeforeUnmount(() => {
         </template>
       </div>
 
-      <aside v-if="view" class="schedule-side">
-        <section class="fp-panel" id="schedule-windows">
-          <h2>可用时段</h2>
+      <aside v-if="view" class="fp-panel schedule-side">
+        <section class="fp-panel" id="schedule-windows" tabindex="-1" aria-labelledby="windows-title">
+          <h2 id="windows-title">可用时段</h2>
           <p class="fp-caption">时段从所选日期开始。跨午夜时，将结束日期选为次日。</p>
           <p class="fp-caption">日程时区 {{ zone }} · 起点避开已填写的时段，添加后可继续调整。</p>
           <p v-if="local.state.limited" role="status">本机存储受限，常用时段仅本次有效。</p>
@@ -614,17 +612,7 @@ onBeforeUnmount(() => {
           <p v-if="reminderState.error || reminderState.readFailed" class="fp-caption" role="status">{{ reminderState.error || '暂时无法读取提醒设置，稍后自动重试。' }}</p>
         </details>
 
-        <details class="fp-panel" :open="!!(view.unplanned.length || view.conflicts.length)">
-          <summary>未安排与时间冲突（{{ view.unplanned.length + view.conflicts.length }}）</summary>
-          <p v-if="view.update || view.draft" class="fp-caption">未安排项目按当前候选日程统计。</p>
-          <p v-if="!view.unplanned.length && !view.conflicts.length" class="fp-caption">暂无未安排项目或冲突。</p>
-          <ul v-if="view.unplanned.length" class="schedule-issue-list">
-            <li v-for="item in view.unplanned" :key="refKey(item.ref)">{{ labelFor(item.ref) }} · {{ reasons[item.reason] }}</li>
-          </ul>
-          <ul v-if="view.conflicts.length" class="schedule-issue-list">
-            <li v-for="(item, index) in view.conflicts" :key="index">冲突 · {{ labelFor(item.ref) }} · {{ reasons[item.reason] }}</li>
-          </ul>
-        </details>
+        <ScheduleIssues :key="date" :view="view" @windows="showWindows" />
 
         <details class="fp-panel" id="schedule-estimate">
           <summary>预计时长</summary>
@@ -655,7 +643,9 @@ summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .schedule-feedback-task { margin-top: 8px; font-size: 13px; }
 .schedule-controls { margin-top: 0; align-items: end; }
 .schedule-layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.85fr); gap: 24px; align-items: start; }
-.schedule-main, .schedule-side { display: grid; gap: 16px; min-width: 0; }
+.schedule-main, .schedule-side { display: grid; gap: 24px; min-width: 0; }
+.schedule-side > .fp-panel { padding: 20px 0 0; border-radius: 0; border: 0; border-top: 1px solid var(--fb-border); box-shadow: none; }
+.schedule-side > .fp-panel:first-child { border: none; padding: 0; }
 .schedule-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 14px; }
 .schedule-window-row { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--fb-border); }
 .schedule-block-form { margin-top: 16px; }
@@ -665,7 +655,6 @@ summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .schedule-lead { width: fit-content; margin-top: 12px; }
 .schedule-page select { max-width: min(100%, 320px); }
 .schedule-page input[type=number] { width: 120px; }
-.schedule-issue-list { margin-top: 12px; padding-left: 18px; font-size: 13px; color: var(--fb-text-muted); display: grid; gap: 6px; }
 .schedule-diff { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 16px; margin-top: 12px; }
 @media (max-width: 1023px) { .schedule-layout { grid-template-columns: minmax(0, 1fr); } }
 </style>

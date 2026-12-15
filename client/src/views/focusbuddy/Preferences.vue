@@ -1,4 +1,5 @@
 <script setup>
+import PageHeading from '../../components/focusbuddy/PageHeading.vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import api, { isTrustedUser, readCurrentUser } from '../../api/focusbuddy.js'
 import { replyStyles, replyStyleValue } from '../../constants/focusbuddy.js'
@@ -76,7 +77,9 @@ onBeforeUnmount(() => { disposed = true; controller?.abort(); window.removeEvent
 
 <template>
   <div class="fp-page">
-    <header class="fp-page-heading"><div><h1>偏好设置</h1><p>让助手用适合你的方式回应。</p></div><button class="fb-button fb-button-secondary" :disabled="!!busy || !online" @click="load">重新读取偏好</button></header>
+    <PageHeading title="偏好设置">
+      <button class="fb-icon-button" title="重新读取偏好" :disabled="!!busy || !online" @click="load"><WorkspaceIcon name="reset" /><span class="fb-sr-only">重新读取偏好</span></button>
+    </PageHeading>
     <div class="fp-live-feedback"><p v-if="!online" role="status">网络已断开，恢复连接后请手动重试。</p><p v-if="busy" role="status">{{ busy === 'loading' ? '正在读取偏好…' : busy === 'save' ? '正在保存偏好…' : '正在移除偏好…' }}</p><p v-if="error" class="fp-inline-feedback" role="alert">{{ error }}</p><p v-if="notice" class="fp-inline-feedback is-success" role="status">{{ notice }}</p><p v-if="uncertain && saved" class="fp-caption">上次确认：{{ saved }}。当前持久化结果需重新读取核对。</p></div>
       <div class="fp-preferences-layout" :aria-busy="!!busy">
         <div class="fp-preference-stack">
