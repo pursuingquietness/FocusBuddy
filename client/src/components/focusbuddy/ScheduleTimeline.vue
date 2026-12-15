@@ -34,7 +34,6 @@ function time(instant) {
         <span v-else>休息</span>
         <span v-if="active(block)" class="fb-badge">进行中</span>
         <span v-if="carryovers.includes(block)" class="fb-badge">跨日已确认</span>
-        <span v-else-if="locked.has(scheduleBlockKey(block))" class="fb-badge">受保护</span>
         <span v-if="block.manual" class="fb-badge">手动安排</span>
       </div>
       <RouterLink v-if="items && (!editable || carryovers.includes(block) || confirmed.some(row => scheduleBlockKey(row) === scheduleBlockKey(block))) && blockFocus(block, items)" class="fb-button fb-button-secondary" :to="blockFocus(block, items)">去专注</RouterLink>

@@ -49,7 +49,7 @@ const cards = computed(() => {
     const top = Math.max(bottom, y(Date.parse(block.startsAt)))
     bottom = top + 94
     return { key, block, top, active, canEdit, focus: confirmed && blockFocus(block, props.items),
-      state: carry ? '跨日已确认' : protectedBlock ? '受保护' : props.editable ? '草稿' : '正式' }
+      state: carry ? '跨日已确认' : props.editable && !protectedBlock ? '草稿' : '' }
   })
 })
 let gesture
@@ -123,7 +123,7 @@ onBeforeUnmount(clean)
         <div class="bar" :style="span(row.block)" @click="row.canEdit && !disabled && emit('edit', row.block)" />
         <article :style="{ top: row.top + 'px' }">
           <strong :title="labelFor(row.block.ref)">{{ labelFor(row.block.ref) }}</strong>
-          <div>{{ time(row.block.startsAt) }}–{{ time(row.block.endsAt) }} · {{ row.state }}{{ row.active ? ' · 进行中' : '' }}{{ row.block.manual ? ' · 手动' : '' }}</div>
+          <div>{{ time(row.block.startsAt) }}–{{ time(row.block.endsAt) }}{{ row.state ? ' · ' + row.state : '' }}{{ row.active ? ' · 进行中' : '' }}{{ row.block.manual ? ' · 手动' : '' }}</div>
           <div class="tools">
             <template v-if="row.canEdit">
               <button v-for="mode in (moveOnly ? ['move'] : ['start','move','end'])" :key="mode" type="button"

@@ -599,7 +599,6 @@ onBeforeUnmount(() => {
       <RouterLink class="fb-button" :to="{ name: 'focusbuddy-tasks' }">查看任务顺序</RouterLink>
     </PageHeading>
     <div class="fp-actions schedule-controls">
-      <span class="fp-caption">日程时区 {{ zone }}</span>
       <button v-for="(title, key) in { board: '时间轴', list: '列表' }" :key="key" class="fb-button"
         :class="mode === key ? 'fb-button-primary' : 'fb-button-secondary'" :aria-pressed="mode === key" @click="mode = key">{{ title }}</button>
       <button v-if="view" ref="toolsButton" class="fb-button fb-button-secondary narrow" :aria-expanded="drawer" aria-controls="schedule-tools" @click="openTools">日程工具</button>
@@ -766,7 +765,7 @@ onBeforeUnmount(() => {
         <section class="fp-panel" id="schedule-windows" tabindex="-1" aria-labelledby="windows-title">
           <h2 id="windows-title">可用时段</h2>
           <p class="fp-caption">时段从所选日期开始。跨午夜时，将结束日期选为次日。</p>
-          <p class="fp-caption">日程时区 {{ zone }} · 起点避开已填写的时段，添加后可继续调整。</p>
+          <p class="fp-caption">起点避开已填写的时段，添加后可继续调整。</p>
           <p v-if="local.state.limited" role="status">本机存储受限，常用时段仅本次有效。</p>
           <form @submit.prevent="saveWindows">
             <fieldset :disabled="windowsLocked">
