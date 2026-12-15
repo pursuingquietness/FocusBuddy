@@ -39,6 +39,8 @@ const collapsed = ref(false)
 const menuOpen = ref(false)
 const menuButton = ref(null)
 const pageScroll = ref(null)
+// Layout lifetime is scoped to one account. Never retain task payloads between pages.
+provide('taskListReturn', { pageScroll, snapshot: null })
 const sidebar = ref(null)
 const focus = createLiveFocus(account)
 provide(FOCUS_SESSION, focus)

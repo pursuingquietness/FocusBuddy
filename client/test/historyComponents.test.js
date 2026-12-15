@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { registerHooks } from 'node:module'
 import { parse, compileScript } from '@vue/compiler-sfc'
-import { createRenderer, h, nextTick } from 'vue'
+import { createRenderer, h, nextTick, ref } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import api from '../src/api/focusbuddy.js'
 registerHooks({ load(url, context, next) {
@@ -13,11 +13,15 @@ registerHooks({ load(url, context, next) {
 } })
 const TodaySchedule = (await import('../src/components/focusbuddy/TodaySchedule.vue')).default
 const History = (await import('../src/views/focusbuddy/History.vue')).default
+const TaskPreview = (await import('../src/components/focusbuddy/TaskPreview.vue')).default
+const TaskRows = (await import('../src/components/focusbuddy/TaskRows.vue')).default
+const Tasks = (await import('../src/views/focusbuddy/Tasks.vue')).default
 const TaskDetail = (await import('../src/views/focusbuddy/TaskDetail.vue')).default
 const Focus = (await import('../src/views/focusbuddy/Focus.vue')).default
 class FixtureDocument {
   activeElement = null
   hidden = false
+  getElementById() { return null }
   addEventListener() {}
   removeEventListener() {}
 }
@@ -280,5 +284,265 @@ test('step completion waits for inline confirmation and cancellation writes noth
     await flush()
     assert.doesNotMatch(text(f.root), /完成后暂不能撤回/)
     assert.equal(writes.length, 0)
+  } finally { f.cleanup() }
+})
+
+function mountPreview(getTask, initialOnline = true) {
+  const originals = { ...api }
+  api.getMe = async () => user
+  api.getTask = getTask
+  const root = node('root')
+  const id = ref(70)
+  const online = ref(initialOnline)
+  const app = renderer.createApp({ render: () => h(TaskPreview, { task: { id: id.value }, owner: user.id, online: online.value }) })
+  app.component('RouterLink', { props: ['to'], render() { return h('a', { targetRoute: this.to }, this.$slots.default?.()) } })
+  app.mount(root)
+  const show = value => { id.value = value }
+  const setOnline = value => { online.value = value }
+  const cleanup = () => { app.unmount(); Object.assign(api, originals) }
+  return { root, show, setOnline, cleanup }
+}
+
+test('preview cancels obsolete reads and links the first unfinished step in original order', async () => {
+  let finish, firstSignal
+  const f = mountPreview(async (id, { signal }) => {
+    if (id === '70') {
+      firstSignal = signal
+      return new Promise(resolve => { finish = resolve })
+    }
+    return { ...task, id: 71, title: '当前选择', steps: [
+      { id: 8, stepOrder: 3, description: '第三步', status: 'TODO' },
+      { id: 9, stepOrder: 1, description: '第一步', status: 'COMPLETED' },
+      { id: 7, stepOrder: 2, description: '第二步', status: 'TODO' }
+    ] }
+  })
+  try {
+    await flush()
+    f.show(71)
+    await flush()
+    assert.equal(firstSignal.aborted, true)
+    finish(task)
+    await flush()
+    assert.match(text(f.root), /当前选择/)
+    assert.doesNotMatch(text(f.root), /真实任务/)
+    assert.match(text(f.root), /已完成 1 \/ 3 步/)
+    assert.match(text(f.root), /第二步/)
+    assert.deepEqual(find(f.root, el => el.props.targetRoute?.path === '/focusbuddy/focus').props.targetRoute.query,
+      { taskId: '71', stepId: '7' })
+  } finally { f.cleanup() }
+})
+
+test('all steps complete leaves the task actionable, while terminal tasks offer no focus action', async () => {
+  const f = mountPreview(async id => ({ ...task, id: Number(id), status: id === '70' ? 'TODO' : 'CANCELLED',
+    steps: [{ id: 1, status: 'COMPLETED', stepOrder: 1 }] }))
+  try {
+    await flush()
+    assert.match(text(f.root), /单独确认完成/)
+    assert.match(text(f.root), /专注整个任务/)
+    f.show(71)
+    await flush()
+    assert.match(text(f.root), /已取消/)
+    assert.equal(find(f.root, el => el.props.targetRoute?.path === '/focusbuddy/focus'), undefined)
+  } finally { f.cleanup() }
+})
+
+test('preview rejects mismatched tasks and does not render responses after identity changes', async () => {
+  const f = mountPreview(async id => {
+    if (id === '71') api.getMe = async () => ({ ...user, id: user.id + 1 })
+    return { ...task, id: 71 }
+  })
+  try {
+    await flush()
+    assert.match(text(f.root), /暂时无法读取任务/)
+    f.show(71)
+    await flush()
+    assert.match(text(f.root), /账号或访问权限已变化/)
+    assert.doesNotMatch(text(f.root), /真实任务/)
+  } finally { f.cleanup() }
+})
+
+test('preview skips reads while offline, recovers from 404 on retry, and aborts in-flight read on unmount', async () => {
+  const calls = []
+  let inFlightSignal, finishInFlight
+  const f = mountPreview(async (id, { signal }) => {
+    calls.push(id)
+    if (calls.length === 1) throw failed(404)
+    if (id === '71') {
+      inFlightSignal = signal
+      return new Promise(resolve => { finishInFlight = resolve })
+    }
+    return { ...task, id: Number(id), title: '恢复的任务' }
+  }, false)
+  try {
+    await flush()
+    assert.equal(calls.length, 0)
+    assert.match(text(f.root), /网络已断开/)
+    f.setOnline(true)
+    await flush()
+    assert.deepEqual(calls, ['70'])
+    assert.match(text(f.root), /任务不可用，请刷新任务列表/)
+    find(f.root, el => el.tag === 'button' && text(el).trim() === '重试').props.onClick()
+    await flush()
+    assert.match(text(f.root), /恢复的任务/)
+    f.show(71)
+    await flush()
+    assert.equal(inFlightSignal.aborted, false)
+    f.cleanup()
+    assert.equal(inFlightSignal.aborted, true)
+    finishInFlight?.({ ...task, id: 71 })
+    await flush()
+  } finally { f.cleanup() }
+})
+
+test('task rows intercept plain clicks in wide mode, allow modifier or narrow navigation, and clear missing selection', async () => {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/tasks', name: 'focusbuddy-tasks', component: { render: () => h('p', 'tasks') } },
+      { path: '/tasks/:taskId', name: 'focusbuddy-task', component: { render: () => h('p', 'detail') } },
+      { path: '/assistant', name: 'focusbuddy-assistant', component: { render: () => h('p', 'assistant') } },
+      { path: '/schedule', name: 'focusbuddy-schedule', component: { render: () => h('p', 'schedule') } },
+      { path: '/focusbuddy/focus', component: { render: () => h('p', 'focus') } }
+    ]
+  })
+  await router.push('/tasks'); await router.isReady()
+  const { reactive } = await import('vue')
+  const workspace = {
+    state: reactive({ items: [{ ...task, id: 70, status: 'TODO' }], listLoaded: true, orderMode: 'deadline', deadlineOrder: 'asc', nextCursor: null, taskOrderVersion: 1, online: true, busy: '' }),
+    loadTasks() {}, setSort() {}, reorder() {}
+  }
+  const wide = ref(true), filter = ref('待推进'), selectedId = ref(null), selectedEvents = []
+  const root = node('root')
+  const app = renderer.createApp({
+    render: () => h(TaskRows, {
+      workspace, filter: filter.value, wide: wide.value, selectedId: selectedId.value,
+      onSelect: id => { selectedEvents.push(id); selectedId.value = id },
+      onFilter: value => { filter.value = value }
+    })
+  })
+  app.use(router); app.mount(root)
+  try {
+    await flush()
+    const rowLink = () => find(root, el => el.tag === 'a' && el.props.id === 'task-row-70')
+    let plainPrevented = false
+    rowLink().props.onClick({ button: 0, preventDefault() { plainPrevented = true } })
+    await flush()
+    assert.equal(plainPrevented, true)
+    assert.deepEqual(selectedEvents, [70])
+    assert.equal(router.currentRoute.value.path, '/tasks')
+
+    let ctrlPrevented = false
+    rowLink().props.onClick({ button: 0, ctrlKey: true, preventDefault() { ctrlPrevented = true } })
+    await flush()
+    assert.equal(ctrlPrevented, false)
+    assert.deepEqual(selectedEvents, [70])
+
+    workspace.state.items[0].status = 'COMPLETED'
+    await flush()
+    assert.deepEqual(selectedEvents, [70, null])
+    assert.equal(selectedId.value, null)
+
+    filter.value = '全部'
+    wide.value = false
+    await flush()
+    let narrowPrevented = false
+    rowLink().props.onClick({ button: 0, preventDefault() { narrowPrevented = true } })
+    await flush()
+    assert.equal(narrowPrevented, true)
+    assert.deepEqual(selectedEvents, [70, null])
+    assert.equal(router.currentRoute.value.path, '/tasks/70')
+  } finally { app.unmount() }
+})
+
+test('tasks page restores return snapshot pages, selection, and scroll only for the same owner', async () => {
+  async function mountTasks(snapshot) {
+    const originals = { ...api }, listCalls = [], taskReads = []
+    globalThis.document = new FixtureDocument()
+    globalThis.window = {
+      setInterval: () => 1, clearInterval() {},
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      addEventListener() {}, removeEventListener() {},
+      matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+      location: { reload() {} }
+    }
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true } })
+    Object.assign(api, {
+      getMe: async () => user,
+      listPreferences: async () => [],
+      listTasks: async query => {
+        listCalls.push(query.cursor ?? null)
+        if (!query.cursor) return { items: [{ ...task, id: 70 }], nextCursor: 'page2', orderVersion: 1 }
+        return { items: [{ ...task, id: 72, title: '第二页任务' }], nextCursor: null, orderVersion: 1 }
+      },
+      getTask: async id => {
+        taskReads.push(id)
+        return { ...task, id: Number(id), title: '第二页预览', steps: [{ id: 1, stepOrder: 1, description: '第一步', status: 'TODO' }] }
+      }
+    })
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/tasks', name: 'focusbuddy-tasks', component: Tasks },
+        { path: '/tasks/:taskId', name: 'focusbuddy-task', component: { render: () => h('p', 'detail') } },
+        { path: '/assistant', name: 'focusbuddy-assistant', component: { render: () => h('p', 'assistant') } },
+        { path: '/schedule', name: 'focusbuddy-schedule', component: { render: () => h('p', 'schedule') } },
+        { path: '/focusbuddy/focus', component: { render: () => h('p', 'focus') } }
+      ]
+    })
+    await router.push('/tasks'); await router.isReady()
+    const memory = { pageScroll: ref({ scrollTop: 0 }), snapshot }
+    const root = node('root'), app = renderer.createApp({ render: () => h(RouterView) })
+    app.provide('taskListReturn', memory)
+    app.use(router); app.mount(root); await flush()
+    return { root, memory, listCalls, taskReads, cleanup: () => { app.unmount(); Object.assign(api, originals) } }
+  }
+
+  const sameOwner = await mountTasks({ filter: '全部', top: 640, count: 2, id: 72, owner: user.id })
+  try {
+    assert.equal(sameOwner.memory.snapshot, null)
+    assert.deepEqual(sameOwner.listCalls, [null, 'page2'])
+    assert.deepEqual(sameOwner.taskReads, ['72'])
+    assert.match(text(sameOwner.root), /第二页预览/)
+    assert.equal(sameOwner.memory.pageScroll.value.scrollTop, 640)
+  } finally { sameOwner.cleanup() }
+
+  const otherOwner = await mountTasks({ filter: '全部', top: 640, count: 2, id: 72, owner: user.id + 1 })
+  try {
+    assert.equal(otherOwner.memory.snapshot, null)
+    assert.deepEqual(otherOwner.listCalls, [null])
+    assert.deepEqual(otherOwner.taskReads, [])
+    assert.doesNotMatch(text(otherOwner.root), /第二页预览/)
+    assert.equal(otherOwner.memory.pageScroll.value.scrollTop, 0)
+  } finally { otherOwner.cleanup() }
+})
+
+test('task detail renders step progress, compact deadline trigger, and mutually exclusive confirmations cleared on navigation', async () => {
+  const f = await mount('/tasks/70', {
+    getTask: async id => id === '70'
+      ? { ...task, id: 70, steps: [
+        { id: 71, description: '第一步', status: 'COMPLETED', stepOrder: 1 },
+        { id: 72, description: '第二步', status: 'TODO', stepOrder: 2 }
+      ] }
+      : { ...task, id: 71, title: '另一个任务', steps: [{ id: 81, description: '子步', status: 'TODO', stepOrder: 1 }] }
+  })
+  try {
+    assert.match(text(f.root), /已完成 1 \/ 2 步/)
+    const deadlineTrigger = find(f.root, el => el.tag === 'button' && el.props['aria-label'] === '编辑第 1 步截止时间')
+    assert.ok(deadlineTrigger)
+    assert.match(text(deadlineTrigger), /截止时间/)
+
+    find(f.root, el => el.tag === 'button' && text(el).trim() === '标记任务完成').props.onClick()
+    await flush()
+    assert.match(text(f.root), /确认完成这项任务/)
+
+    find(f.root, el => el.props?.['aria-label'] === '完成步骤：第二步').props.onClick()
+    await flush()
+    assert.doesNotMatch(text(f.root), /确认完成这项任务/)
+    assert.match(text(f.root), /完成后暂不能撤回/)
+
+    await f.router.push('/tasks/71')
+    await flush()
+    assert.match(text(f.root), /另一个任务/)
+    assert.doesNotMatch(text(f.root), /完成后暂不能撤回|确认完成这项任务/)
   } finally { f.cleanup() }
 })
