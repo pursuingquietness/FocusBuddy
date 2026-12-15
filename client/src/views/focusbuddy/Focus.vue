@@ -1,8 +1,11 @@
 <script setup>
 import PageHeading from '../../components/focusbuddy/PageHeading.vue'
+import CompanionOrb from '../../components/focusbuddy/CompanionOrb.vue'
+import api, { readCurrentUser } from '../../api/focusbuddy.js'
+import { scheduleLocalTime } from '../../constants/scheduleTime.js'
 import AfterFocus from '../../components/focusbuddy/AfterFocus.vue'
 import { LOCAL_OPTIONS } from '../../composables/localOptions.js'
-import { computed, inject, nextTick, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import WorkspaceIcon from '../../components/focusbuddy/WorkspaceIcon.vue'
 import { useTaskWorkspace } from '../../composables/useTaskWorkspace.js'
@@ -48,6 +51,141 @@ const choices = computed(() => {
 })
 const active = computed(() => isActiveSession(session.value))
 const terminal = computed(() => isTerminalSession(session.value))
+const immersiveState = inject('focusImmersive', null) || reactive({ active: false, exitedSessionId: null })
+const immersive = computed(() => immersiveState.active && active.value)
+const exitImmersiveBtn = ref(null)
+const enterImmersiveBtn = ref(null)
+const moreBtn = ref(null)
+const backBtn = ref(null)
+const endBtn = ref(null)
+const cancelBtn = ref(null)
+const moreOpen = ref(false)
+const isFullscreen = ref(false)
+const fullscreenNotice = ref('')
+const resting = ref(false)
+const celebrating = ref(false)
+let celebrationTimer
+let disposed = false
+const currentStep = computed(() => session.value?.stepId
+  ? state.task?.steps.find(step => step.id === session.value.stepId)?.description : '')
+const orbState = computed(() => {
+  if (session.value?.status === 'CANCELLED') return 'cancelled'
+  if (celebrating.value) return 'celebrate'
+  if (state.atDeadline) return 'ready'
+  if (active.value) return session.value.status === 'RUNNING' ? 'running' : 'paused'
+  return resting.value ? 'resting' : 'ready'
+})
+const statusText = computed(() => {
+  if (state.atDeadline) return '正在核对结束状态'
+  if (resting.value) return '当前为休息安排'
+  return ({ RUNNING: '正在专注', PAUSED: '已暂停', ENDED: '已完成本次专注', CANCELLED: '已取消' })[session.value?.status] || '准备专注'
+})
+
+function syncFullscreen() { isFullscreen.value = !!document.fullscreenElement }
+async function leaveFullscreen() {
+  if (!document.fullscreenElement) return
+  try {
+    if (!document.exitFullscreen) throw new Error()
+    await document.exitFullscreen?.()
+  } catch { fullscreenNotice.value = '未能退出全屏，请使用浏览器的退出全屏功能。' }
+  syncFullscreen()
+}
+async function toggleFullscreen() {
+  fullscreenNotice.value = ''
+  if (document.fullscreenElement) return leaveFullscreen()
+  try {
+    if (!document.documentElement?.requestFullscreen) throw new Error()
+    await document.documentElement?.requestFullscreen?.()
+    syncFullscreen()
+    if (disposed || !immersive.value) await leaveFullscreen()
+  } catch { fullscreenNotice.value = '浏览器未允许全屏，仍可继续沉浸专注。' }
+}
+function enterImmersive() {
+  fullscreenNotice.value = ''
+  immersiveState.exitedSessionId = null
+  immersiveState.active = true
+}
+function exitImmersive() {
+  immersiveState.active = false
+  immersiveState.exitedSessionId = session.value?.id ?? null
+  confirmation.value = ''
+  moreOpen.value = false
+  fullscreenNotice.value = ''
+  void leaveFullscreen()
+  nextTick(() => enterImmersiveBtn.value?.focus?.())
+}
+function dismissConfirmation() {
+  const trigger = confirmation.value === 'end' ? endBtn : cancelBtn
+  confirmation.value = ''
+  nextTick(() => (trigger.value ?? moreBtn.value)?.focus?.())
+}
+watch(confirmation, action => {
+  if (action) nextTick(() => backBtn.value?.focus?.())
+})
+function onKeydown(event) {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.repeat) return
+  if (confirmation.value) dismissConfirmation()
+  else if (moreOpen.value) {
+    moreOpen.value = false
+    moreBtn.value?.focus?.()
+  } else if (immersive.value && !isFullscreen.value) exitImmersive()
+}
+onMounted(() => {
+  syncFullscreen()
+  document.addEventListener('fullscreenchange', syncFullscreen)
+  window.addEventListener('keydown', onKeydown)
+})
+onBeforeUnmount(() => {
+  disposed = true
+  clearTimeout(celebrationTimer)
+  document.removeEventListener('fullscreenchange', syncFullscreen)
+  window.removeEventListener('keydown', onKeydown)
+  if (immersive.value || exitImmersiveBtn.value) void leaveFullscreen()
+})
+watch(immersive, enabled => {
+  if (enabled) nextTick(() => exitImmersiveBtn.value?.focus?.())
+})
+watch([() => session.value?.id, () => session.value?.status], ([id, status], [oldId]) => {
+  clearTimeout(celebrationTimer)
+  celebrating.value = status === 'ENDED'
+  if (celebrating.value) celebrationTimer = setTimeout(() => { celebrating.value = false }, 2800)
+  if (id !== oldId) moreOpen.value = false
+  if (!active.value) {
+    fullscreenNotice.value = ''
+    if (immersiveState.active) void leaveFullscreen()
+    immersiveState.active = false
+    confirmation.value = ''
+    moreOpen.value = false
+  } else if (status === 'RUNNING' && immersiveState.exitedSessionId !== id) {
+    immersiveState.active = true
+  }
+}, { immediate: true })
+
+// A read-only hint. Re-evaluate only at confirmed break boundaries.
+watch(() => !active.value && !terminal.value && state.loaded && state.online && !state.pendingStart
+  && !state.busy && state.user?.id, async (owner, _, onCleanup) => {
+  resting.value = false
+  if (!owner || typeof api.getSchedule !== 'function') return
+  const request = new AbortController()
+  let boundary
+  onCleanup(() => { request.abort(); clearTimeout(boundary) })
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+    const today = z => scheduleLocalTime(Date.now(), z).slice(0, 10)
+    const fetchDay = z => readCurrentUser(api, options => api.getSchedule(today(z), z, options), owner, { signal: request.signal })
+    let { data } = await fetchDay(zone)
+    if (data.zone && today(data.zone) !== today(zone)) data = (await fetchDay(data.zone)).data
+    const breaks = [...data.confirmed, ...(data.carryovers ?? [])].filter(block => !block.ref)
+    function updateHint() {
+      if (request.signal.aborted) return
+      const now = Date.now()
+      resting.value = breaks.some(block => Date.parse(block.startsAt) <= now && now < Date.parse(block.endsAt))
+      const next = Math.min(...breaks.flatMap(block => [Date.parse(block.startsAt), Date.parse(block.endsAt)]).filter(time => time > now))
+      if (Number.isFinite(next)) boundary = setTimeout(updateHint, next - now)
+    }
+    updateHint()
+  } catch { /* Optional schedule hint must not affect timer errors. */ }
+}, { immediate: true })
 const selected = computed(() => session.value ? state.task : list.savedTask)
 const locked = computed(() => !!state.busy || !state.online || !state.synchronized)
 const validDuration = computed(() => Number.isInteger(minutes.value) && minutes.value >= 1 && minutes.value <= 120)
@@ -112,6 +250,10 @@ async function start() {
   if (!mayStart.value) return
   const target = route.fullPath
   await focus.start({ taskId: taskId.value, durationSeconds: minutes.value * 60, ...(stepId.value ? { stepId: Number(stepId.value) } : {}) })
+  if (disposed) return
+  // The user may have exited while start() was reconciling the accepted session.
+  if (active.value && state.session?.status === 'RUNNING' && !state.error
+    && immersiveState.exitedSessionId !== state.session.id) enterImmersive()
   if (active.value && route.fullPath === target && route.path === '/focusbuddy/focus' && state.session.taskId === taskId.value && !state.error) {
     await router.replace({ path: route.path })
   }
@@ -125,7 +267,7 @@ async function perform() {
 
 <template>
   <div class="fp-page">
-    <PageHeading title="专注模式">
+    <PageHeading v-if="!immersive" title="专注模式">
       <button class="fb-icon-button" title="重新读取状态" :disabled="!!state.busy || !state.online" @click="focus.refresh()"><WorkspaceIcon name="reset" /><span class="fb-sr-only">重新读取状态</span></button>
     </PageHeading>
     <div v-if="previous" class="fp-actions">
@@ -137,20 +279,36 @@ async function perform() {
     </p>
     <p v-if="invalidStepLink && !session" class="fp-inline-feedback" role="status">关联的微步骤已结束或不可用。<RouterLink class="fb-link" to="/focusbuddy/focus">重新选择专注范围</RouterLink></p>
     <div class="feedback-area" aria-live="polite"><p v-if="!state.online" role="status">网络已断开。恢复连接后将同步专注状态。</p><p v-else-if="!state.synchronized && state.loaded" role="status">正在同步专注状态…</p><div v-if="state.error" class="fp-inline-feedback" role="alert">{{ state.error }}</div><p v-if="state.notice" class="fp-caption" role="status">{{ state.notice }}</p><p v-if="state.busy" class="fp-caption" role="status">正在处理，请稍候…</p></div>
-    <div class="fp-focus-layout">
+    <div v-if="immersive" class="fp-focus-toolbar">
+      <span class="fb-badge">{{ focusSessionLabel(session) }}</span>
+      <button ref="exitImmersiveBtn" class="fb-button fb-button-secondary" @click="exitImmersive">退出沉浸</button>
+      <button ref="moreBtn" class="fb-button fb-button-secondary" :aria-expanded="moreOpen" @click="moreOpen = !moreOpen">更多</button>
+      <div v-if="moreOpen" class="fp-focus-more">
+        <button class="fb-button fb-button-secondary" @click="toggleFullscreen">{{ isFullscreen ? '退出全屏' : '全屏显示' }}</button>
+        <button class="fb-button fb-button-secondary" :disabled="!!state.busy || !state.online" @click="focus.refresh()">重新读取状态</button>
+        <button ref="cancelBtn" class="fb-button fb-button-secondary" :disabled="locked || !!confirmation" @click="confirmation = 'cancel'">取消本次专注</button>
+      </div>
+    </div>
+    <p v-if="fullscreenNotice" class="fp-inline-feedback" role="status">{{ fullscreenNotice }}</p>
+    <div class="fp-focus-layout" :class="{ 'is-immersive': immersive }">
       <section class="fp-panel fp-focus-main" aria-labelledby="session-title" :aria-busy="!!state.busy">
-        <div class="fp-panel-heading">
+        <div v-if="!immersive" class="fp-panel-heading">
           <div class="fb-section-heading">
             <span class="fb-badge" :class="session?.status === 'RUNNING' ? 'fb-badge-success' : session?.status === 'PAUSED' ? 'fb-badge-warning' : session?.status === 'CANCELLED' ? 'fb-badge-danger' : ''">
               <span v-if="active" class="fb-status-dot" :class="session.status === 'RUNNING' ? 'is-live' : 'is-paused'" aria-hidden="true" />
-              <span id="session-title">{{ session ? focusSessionLabel(session) : '准备专注' }}</span>
+              <span>{{ session ? focusSessionLabel(session) : '准备专注' }}</span>
             </span>
           </div>
           <WorkspaceIcon name="timer" />
         </div>
-        <p class="fp-focus-task-title">{{ selected?.title || (session ? '当前任务' : '选择一项任务，从眼前的一步开始。') }}</p>
+        <div class="fp-focus-companion">
+          <CompanionOrb :state="orbState" />
+          <span id="session-title" role="status">{{ statusText }}</span>
+        </div>
+        <p class="fp-focus-task-title">{{ (immersive && currentStep) || selected?.title || (session ? '当前任务' : '选择一项任务，从眼前的一步开始。') }}</p>
+        <p v-if="immersive && currentStep" class="fp-muted">{{ selected?.title || '当前任务' }}</p>
         <div class="fp-focus-time" role="timer" aria-live="off">{{ formatFocusTime(session ? state.remainingSeconds : validDuration ? minutes * 60 : 0) }}</div>
-        <p class="fp-muted">{{ session ? (session.stepId ? state.task?.steps.find(step => step.id === session.stepId)?.description || '已关联微步骤' : '整个任务') : (stepId ? list.savedTask?.steps.find(step => String(step.id) === stepId)?.description : '整个任务') }}</p>
+        <p v-if="!immersive" class="fp-muted">{{ session ? (session.stepId ? currentStep || '已关联微步骤' : '整个任务') : (stepId ? list.savedTask?.steps.find(step => String(step.id) === stepId)?.description : '整个任务') }}</p>
         <p v-if="state.atDeadline" class="fp-caption" role="status">时间已到，正在确认结果…</p>
         <p v-else-if="terminal" class="fp-caption">{{ session.endReason === 'EXPIRED' ? '专注时间已到。' : '计时已停止，显示结束时的剩余时间。' }}</p>
         <p v-else-if="session?.status === 'PAUSED'" class="fp-caption">计时已暂停。准备好后可以继续。</p>
@@ -159,8 +317,14 @@ async function perform() {
           <button class="fb-button" :disabled="!!state.busy || !state.online" @click="focus.start()">按原请求重试启动</button>
         </div>
         <div v-if="!session && !state.pendingStart" class="fp-focus-actions"><button class="fb-button fb-button-primary" :disabled="!mayStart || !!confirmation" @click="start"><WorkspaceIcon name="play" />{{ validDuration ? `开始 ${minutes} 分钟专注` : '请调整时长' }}</button></div>
-        <div v-else-if="active" class="fp-focus-actions"><button v-if="session.status === 'RUNNING'" class="fb-button fb-button-primary" :disabled="locked || state.atDeadline || !!confirmation" @click="focus.act('pause')"><WorkspaceIcon name="pause" />暂停</button><button v-else class="fb-button fb-button-primary" :disabled="locked || !!confirmation" @click="focus.act('resume')"><WorkspaceIcon name="play" />恢复专注</button><button class="fb-button fb-button-secondary" :disabled="locked || !!confirmation" @click="confirmation = 'end'">结束本次专注</button><button class="fb-button fb-button-secondary" :disabled="locked || !!confirmation" @click="confirmation = 'cancel'">取消本次专注</button></div>
-        <div v-if="confirmation" class="fp-confirm" role="group" aria-label="确认专注操作"><p>{{ confirmation === 'end' ? '确认结束本次专注？' : '确认取消本次专注？' }}</p><div class="fp-actions"><button class="fb-button fb-button-secondary" :disabled="locked" @click="confirmation = ''">返回调整</button><button class="fb-button fb-button-primary" :disabled="locked" @click="perform">{{ confirmation === 'end' ? '确认结束' : '确认取消专注' }}</button></div></div>
+        <div v-else-if="active" class="fp-focus-actions">
+          <button v-if="session.status === 'RUNNING'" class="fb-button fb-button-primary" :disabled="locked || state.atDeadline || !!confirmation" @click="focus.act('pause')"><WorkspaceIcon name="pause" />暂停</button>
+          <button v-else class="fb-button fb-button-primary" :disabled="locked || !!confirmation" @click="focus.act('resume')"><WorkspaceIcon name="play" />恢复专注</button>
+          <button ref="endBtn" class="fb-button fb-button-secondary" :disabled="locked || !!confirmation" @click="confirmation = 'end'">结束本次专注</button>
+          <button v-if="!immersive" ref="cancelBtn" class="fb-button fb-button-secondary" :disabled="locked || !!confirmation" @click="confirmation = 'cancel'">取消本次专注</button>
+          <button v-if="!immersive" ref="enterImmersiveBtn" class="fb-button fb-button-secondary" :disabled="!!confirmation" @click="enterImmersive">进入沉浸专注</button>
+        </div>
+        <div v-if="confirmation" class="fp-confirm" role="group" aria-label="确认专注操作"><p>{{ confirmation === 'end' ? '确认结束本次专注？' : '确认取消本次专注？' }}</p><div class="fp-actions"><button ref="backBtn" class="fb-button fb-button-secondary" :disabled="locked" @click="dismissConfirmation">返回调整</button><button class="fb-button fb-button-primary" :disabled="locked" @click="perform">{{ confirmation === 'end' ? '确认结束' : '确认取消专注' }}</button></div></div>
         <RouterLink v-if="active && !locked && !state.atDeadline && !confirmation" class="fb-link"
           :to="{ name: 'focusbuddy-assistant', query: { helpTask: String(session.taskId), helpSession: String(session.id),
             ...(session.stepId ? { helpStep: String(session.stepId) } : {}) } }">我卡住了</RouterLink>
@@ -184,7 +348,7 @@ async function perform() {
           <div class="fp-actions"><button class="fb-button fb-button-primary" :disabled="locked || !!state.pendingStart" @click="focus.prepareNext()">安排下一次专注</button><RouterLink class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-tasks' }">回到任务</RouterLink></div>
         </div>
       </section>
-      <aside class="fp-focus-settings"><section class="fp-panel"><h2>本次安排</h2>
+      <aside v-if="!immersive" class="fp-focus-settings"><section class="fp-panel"><h2>本次安排</h2>
         <template v-if="session"><p class="fp-caption">{{ state.task?.title || '当前任务' }}</p><p class="fp-caption">专注时长 · {{ session.durationSeconds / 60 }} 分钟</p><p class="fp-caption">{{ session.stepId ? '已关联微步骤' : '整个任务' }}</p><RouterLink class="fp-next-link fb-link" :to="{ name: 'focusbuddy-task', params: { taskId: String(session.taskId) } }">打开关联任务<WorkspaceIcon name="arrow" /></RouterLink></template>
         <template v-else-if="state.pendingStart"><p class="fp-caption">待确认的任务</p><p class="fp-caption">{{ state.pendingStart.body.durationSeconds / 60 }} 分钟 · {{ state.pendingStart.body.stepId ? '已关联微步骤' : '整个任务' }}</p><p class="fp-caption">请先确认上次启动结果。</p></template>
         <fieldset v-else :disabled="settingsLocked"><label for="focus-task">关联任务</label><select id="focus-task" :value="taskId" @change="chooseTask($event.target.value)"><option :value="null" disabled>请选择任务</option><option v-for="task in choices" :key="task.id" :value="task.id">{{ task.title }}</option></select><label for="focus-step">专注范围</label><select id="focus-step" v-model="stepId"><option value="">整个任务</option><option v-for="step in list.savedTask?.steps.filter(item => item.status === 'TODO') || []" :key="step.id" :value="String(step.id)">步骤 {{ step.stepOrder }} · {{ step.description }}</option></select><p v-if="overLimit" class="fp-caption">原时段超过 120 分钟，已预填 120 分钟，可自行调整。</p>

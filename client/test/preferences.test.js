@@ -144,3 +144,15 @@ test('leaving during a read aborts it and removes this page network listeners',a
  assert.match(flatten(f.root),/正在读取/);f.cleanup();assert.equal(signal.aborted,true);assert.equal(f.listeners.size,0)
  wait.resolve([preference('详细')]);await flush()
 })
+
+test('preferences groups sections with scope tags and anchor navigation without resetting form',async()=>{
+ const f=await mountPreferences()
+ try{
+  for(const id of ['pref-reply-style','pref-reminders','pref-device','pref-drafts']){
+   assert.ok(find(f.root,el=>el.props.id===id),'missing '+id)
+   assert.ok(find(f.root,el=>el.tag==='a'&&el.props.href==='#'+id),'missing nav #'+id)
+  }
+  assert.match(flatten(f.root),/跟随账号 · 需保存/)
+  assert.match(flatten(f.root),/仅当前浏览器/)
+ }finally{f.cleanup()}
+})

@@ -1,6 +1,6 @@
 <script setup>
 import { PanelLeft } from 'lucide-vue-next'
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { DRAFT_SHELF, useDraftShelf } from '../composables/draftShelf.js'
 import { useAlerts } from '../composables/alerts.js'
@@ -28,6 +28,15 @@ provide(LOCAL_OPTIONS, options)
 const reminders = useScheduleReminders(options.state)
 provide(SCHEDULE_REMINDERS, reminders)
 const base = '/focusbuddy'
+const menuOpen = ref(false)
+const focusImmersive = reactive({ active: false, exitedSessionId: null })
+provide('focusImmersive', focusImmersive)
+const immersive = computed(() => focusImmersive.active && route.path === base + '/focus')
+watch(() => route.path, path => {
+  menuOpen.value = false
+  if (path !== base + '/focus') focusImmersive.active = false
+})
+watch(immersive, enabled => { if (enabled) menuOpen.value = false })
 const navigation = [
   { label: '首页', icon: 'grid', path: base },
   { label: '我的任务', icon: 'tasks', path: base + '/tasks' },
@@ -36,7 +45,6 @@ const navigation = [
   { label: '历史记录', icon: 'history', path: base + '/history' }
 ]
 const collapsed = ref(false)
-const menuOpen = ref(false)
 const menuButton = ref(null)
 const pageScroll = ref(null)
 // Layout lifetime is scoped to one account. Never retain task payloads between pages.
@@ -69,6 +77,7 @@ async function toggleMenu() {
 }
 async function focusWorkspace() {
   await nextTick()
+  if (!pageScroll.value || route.meta.accountId !== account) return
   document.getElementById('workspace')?.focus({ preventScroll: true })
   if (route.hash) {
     try { document.getElementById(decodeURIComponent(route.hash.slice(1)))?.scrollIntoView() } catch { /* Ignore malformed anchors. */ }
@@ -85,7 +94,7 @@ function isActiveNav(path) {
   return path === base + '/tasks' ? route.path.startsWith(path) : route.path === path
 }
 function onKeydown(event) {
-  if (!menuOpen.value) return
+  if (!menuOpen.value || !sidebar.value) return
   if (event.key === 'Escape') { event.preventDefault(); closeMenu(true) }
   if (event.key === 'Tab') {
     const controls = [...sidebar.value.querySelectorAll('button, a[href]')]
@@ -106,10 +115,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="fb-preview" :class="{ 'is-home': route.meta.conversationHome, 'nav-compact': collapsed }">
+  <div class="fb-preview" :class="{ 'is-home': route.meta.conversationHome, 'nav-compact': collapsed, 'is-immersive': immersive }">
     <a class="fb-skip" href="#workspace">跳到工作区</a>
-    <button v-if="menuOpen" class="fb-scrim" tabindex="-1" aria-label="关闭导航" @click="closeMenu(true)" />
-    <aside id="preview-sidebar" ref="sidebar" class="fb-sidebar" :class="{ 'is-open': menuOpen }" :role="menuOpen ? 'dialog' : undefined" :aria-modal="menuOpen ? 'true' : undefined" aria-label="FocusBuddy 导航">
+    <button v-if="!immersive && menuOpen" class="fb-scrim" tabindex="-1" aria-label="关闭导航" @click="closeMenu(true)" />
+    <aside v-if="!immersive" id="preview-sidebar" ref="sidebar" class="fb-sidebar" :class="{ 'is-open': menuOpen }" :role="menuOpen ? 'dialog' : undefined" :aria-modal="menuOpen ? 'true' : undefined" aria-label="FocusBuddy 导航">
       <div class="fb-brand">
         <span class="fb-brand-mark"><WorkspaceIcon name="check" /></span>
         <span>FocusBuddy</span>
@@ -125,7 +134,7 @@ onBeforeUnmount(() => {
     </aside>
 
     <div class="fb-main-shell" :data-width="pageWidth" :inert="menuOpen || undefined">
-      <div class="fb-floating-controls">
+      <div v-if="!immersive" class="fb-floating-controls">
         <button ref="menuButton" class="fb-icon-button fb-mobile-only" aria-label="打开导航" aria-controls="preview-sidebar" :aria-expanded="menuOpen" @click="toggleMenu"><WorkspaceIcon name="menu" /></button>
         <div id="fb-page-heading" />
         <div class="fb-account-actions">

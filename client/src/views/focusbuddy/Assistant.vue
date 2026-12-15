@@ -77,6 +77,7 @@ const empty = computed(() => !state.messages.length && !state.chatPreview)
 const overviewChoice = ref(null)
 const panelOpen = ref(false)
 const suggestion = ref(null)
+const orbState = computed(() => helping.value ? 'helping' : (!activeSession.value && suggestion.value?.isBreak ? 'resting' : 'ready'))
 const currentPlan = computed(() => suggestion.value?.scheduled === true)
 const overview = computed(() => {
   if (!state.user || panelOpen.value) return false
@@ -331,7 +332,7 @@ function formatTokenUsage(trace) {
       <section class="fp-chat-pane" :class="{ 'is-empty': empty }" aria-label="助手对话">
         <div ref="conversation" class="fp-conversation" @scroll="trackScroll">
           <div v-if="empty" class="fp-chat-empty">
-            <CompanionOrb />
+            <CompanionOrb :state="orbState" />
             <h1>{{ helping ? '哪一步让你停下来了？' : activeSession ? '要继续刚才的专注吗？' : '今天，想从哪里开始？' }}</h1>
             <RouterLink v-if="activeSession && !helping" class="fb-link" to="/focusbuddy/focus">{{ focus.task?.title || '返回专注' }} <WorkspaceIcon name="arrow" /></RouterLink>
             <p v-else>{{ helping ? '说说你试过什么，或是哪里不太确定。' : '不用想好整个计划，先说一句就好。' }}</p>

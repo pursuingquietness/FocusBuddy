@@ -4,7 +4,7 @@ import { isActionableTask, formatTaskDate } from './focusbuddy.js'
 export function nextAction(schedule, tasks, now) {
   for (const block of schedule?.blocks ?? []) {
     if (!(Date.parse(block.startsAt) <= now && now < Date.parse(block.endsAt))) continue
-    if (!block.ref) return { title: '休息一下', scheduled: true, reason: '当前安排', to: '/focusbuddy/schedule' }
+    if (!block.ref) return { title: '休息一下', scheduled: true, isBreak: true, reason: '当前安排', to: '/focusbuddy/schedule' }
     const item = schedule.items.find(row => row.eligible && row.ref.taskId === block.ref.taskId
       && (row.ref.stepId ?? null) === (block.ref.stepId ?? null))
     if (item) return { title: item.label, scheduled: true, reason: '当前安排', to: '/focusbuddy/tasks/' + block.ref.taskId }

@@ -94,7 +94,11 @@ test('real history component reads all three data sources and follows its server
     assert.match(text(f.root), /真实证据/)
     assert.match(text(f.root), /未启动/)
     assert.doesNotMatch(text(f.root), /合成数据|示例日期/)
-    assert.doesNotMatch(text(f.root), /本机开发身份|Asia\/Shanghai|GMT\+|会话 #|事件 #|原始事件编号/)
+    assert.doesNotMatch(text(f.root), /本机开发身份|GMT\+|会话 #|事件 #|原始事件编号/)
+    assert.match(text(f.root), /浏览器时区/)
+    assert.match(text(f.root), /你记录了 4 次开始行动/)
+    assert.match(text(f.root), /2026-11-03/)
+    assert.match(text(f.root), /独立于上方统计时间范围/)
     const more = find(f.root, el => el.tag === 'button' && text(el).includes('加载更多'))
     assert.ok(more); await more.props.onClick(); await flush()
     assert.deepEqual(f.calls.filter(call => call[0] === 'list'), [['list', undefined], ['list', 70]])
@@ -151,9 +155,35 @@ test('task detail reads real feedback and links each original event to history e
 test('all-zero responses remain real zero statistics and an empty task list stays empty', async () => {
   const f = await mount('/history', { listTasks: async () => ({ items: [], nextBeforeId: null }), getStatistics: async range => ({ ...range, tasks: { completed_count: 0 }, sessions: { expired_count: 0, user_ended_count: 0 }, self_reports: { started_count: 0, not_started_count: 0 } }) })
   try {
+    assert.match(text(f.root), /这段时间暂无相关记录/)
     assert.match(text(f.root), /还没有可读取的任务/)
     assert.match(text(f.root), /自然到期 0 次/)
     assert.match(text(f.root), /用户自述未启动 0 次/)
+  } finally { f.cleanup() }
+})
+
+test('history presets fetch once per selection and failed statistics offer retry', async () => {
+  let failStats = true
+  let statsCalls = 0
+  const f = await mount('/history', {
+    getStatistics: async range => {
+      statsCalls++
+      if (failStats) throw failed(503)
+      return { ...range, tasks: { completed_count: 1 }, sessions: { expired_count: 0, user_ended_count: 1 }, self_reports: { started_count: 2, not_started_count: 0 } }
+    }
+  })
+  try {
+    assert.match(text(f.root), /暂时无法读取/)
+    const retry = find(f.root, el => el.tag === 'button' && text(el).trim() === '重试')
+    assert.ok(retry)
+    failStats = false
+    await retry.props.onClick()
+    await flush()
+    assert.match(text(f.root), /你记录了 2 次开始行动，完成了 1 项任务，手动结束专注 1 次。/)
+    const before = statsCalls
+    await find(f.root, el => el.tag === 'button' && text(el).trim() === '本周').props.onClick()
+    await flush()
+    assert.equal(statsCalls, before + 1)
   } finally { f.cleanup() }
 })
 

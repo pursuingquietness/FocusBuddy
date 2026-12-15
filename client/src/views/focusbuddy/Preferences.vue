@@ -81,19 +81,21 @@ onBeforeUnmount(() => { disposed = true; controller?.abort(); window.removeEvent
       <button class="fb-icon-button" title="重新读取偏好" :disabled="!!busy || !online" @click="load"><WorkspaceIcon name="reset" /><span class="fb-sr-only">重新读取偏好</span></button>
     </PageHeading>
     <div class="fp-live-feedback"><p v-if="!online" role="status">网络已断开，恢复连接后请手动重试。</p><p v-if="busy" role="status">{{ busy === 'loading' ? '正在读取偏好…' : busy === 'save' ? '正在保存偏好…' : '正在移除偏好…' }}</p><p v-if="error" class="fp-inline-feedback" role="alert">{{ error }}</p><p v-if="notice" class="fp-inline-feedback is-success" role="status">{{ notice }}</p><p v-if="uncertain && saved" class="fp-caption">上次确认：{{ saved }}。当前持久化结果需重新读取核对。</p></div>
-      <div class="fp-preferences-layout" :aria-busy="!!busy">
-        <div class="fp-preference-stack">
-          <form class="fp-panel fp-preference-form" @submit.prevent="update('save')"><div class="fp-panel-heading"><h2>回复风格</h2><span class="fb-badge" :data-tone="uncertain ? 'warning' : saved ? 'success' : undefined">{{ badge }}</span></div><p class="fp-muted">只影响助手回复的详细程度，不改变任务、步骤或专注状态。</p><fieldset class="fp-preference-options" :disabled="locked"><legend class="fb-sr-only">选择回复风格</legend><label :class="{ 'is-selected': draft === '简短' }"><input v-model="draft" type="radio" name="reply-style" value="简短" /><span><strong>简短</strong><small>先给出要点，减少阅读负担。</small></span><WorkspaceIcon name="tasks" /></label><label :class="{ 'is-selected': draft === '详细' }"><input v-model="draft" type="radio" name="reply-style" value="详细" /><span><strong>详细</strong><small>补充解释，帮助理解建议的原因。</small></span><WorkspaceIcon name="book" /></label></fieldset><div class="fp-reply-preview"><span class="fp-overline">回复样例 · 固定文案</span><p>{{ draft === '简短' ? '先打开论文，标出一段你愿意分享的内容。' : '先打开论文，不需要从头读完。找出一段你愿意分享的内容并标记下来，再用一句话写下你想讨论的观点。这样可以先确定一个具体的起点。' }}</p></div><div class="fp-actions fp-separated"><button class="fb-button fb-button-primary" :disabled="!maySave" type="submit">保存偏好</button><span class="fp-muted">{{ !loaded ? '请先读取有效配置' : uncertain ? '请先核对本次操作结果' : draft === saved ? '当前选择与已保存记录一致' : '当前选择尚未保存' }}</span></div>
+      <div class="fp-settings-layout" :aria-busy="!!busy">
+        <nav class="fp-settings-nav" aria-label="偏好分类">
+          <a href="#pref-reply-style">回复风格</a>
+          <a href="#pref-reminders">账号提醒</a>
+          <a href="#pref-device">本机选项</a>
+          <a href="#pref-drafts">草稿恢复</a>
+        </nav>
+        <div class="fp-settings-stack">
+          <form id="pref-reply-style" class="fp-panel fp-preference-form" @submit.prevent="update('save')"><div class="fp-panel-heading"><h2>回复风格</h2><span class="fb-badge" :data-tone="uncertain ? 'warning' : saved ? 'success' : undefined">{{ badge }}</span></div>
+            <span class="pref-tag">跟随账号 · 需保存</span>
+            <p class="fp-muted">只影响助手回复的详细程度，不改变任务、步骤或专注状态。</p><fieldset class="fp-preference-options" :disabled="locked"><legend class="fb-sr-only">选择回复风格</legend><label :class="{ 'is-selected': draft === '简短' }"><input v-model="draft" type="radio" name="reply-style" value="简短" /><span><strong>简短</strong><small>先给出要点，减少阅读负担。</small></span><WorkspaceIcon name="tasks" /></label><label :class="{ 'is-selected': draft === '详细' }"><input v-model="draft" type="radio" name="reply-style" value="详细" /><span><strong>详细</strong><small>补充解释，帮助理解建议的原因。</small></span><WorkspaceIcon name="book" /></label></fieldset><div class="fp-reply-preview"><span class="fp-overline">回复样例 · 固定文案，不调用模型</span><p>{{ draft === '简短' ? '先打开论文，标出一段你愿意分享的内容。' : '先打开论文，不需要从头读完。找出一段你愿意分享的内容并标记下来，再用一句话写下你想讨论的观点。这样可以先确定一个具体的起点。' }}</p></div><div class="fp-actions fp-separated"><button class="fb-button fb-button-primary" :disabled="!maySave" type="submit">保存偏好</button><span class="fp-muted">{{ !loaded ? '请先读取有效配置' : uncertain ? '请先核对本次操作结果' : draft === saved ? '当前选择与已保存记录一致' : '当前选择尚未保存' }}</span></div>
             <div class="fp-separated"><button class="fb-button fp-remove-preference" type="button" :disabled="locked || !saved" @click="confirmRemove = true">移除已保存的偏好</button><div v-if="confirmRemove" class="fp-confirm"><p>确认移除回复风格？仅清除这一项明确偏好。</p><div class="fp-actions"><button class="fb-button fb-button-secondary" type="button" :disabled="!!busy" @click="confirmRemove = false">保留</button><button class="fb-button fb-button-primary" type="button" @click="update('delete')" :disabled="locked">确认移除偏好</button></div></div></div>
           </form>
           <DeviceOptions />
         </div>
-        <aside class="fp-quiet-note"><h3>由你明确选择</h3><p>偏好只来自你的主动设置，随时可以更改或移除。</p><p>回复风格和日程提醒提前量跟随账号。</p><p>样例只用于比较呈现方式，不会调用模型。</p></aside>
       </div>
   </div>
 </template>
-
-<style scoped>
-.fp-preference-stack { display: grid; gap: 20px; min-width: 0; max-width: 680px; }
-@media (max-width: 1100px) { .fp-preference-stack { max-width: none; } }
-</style>

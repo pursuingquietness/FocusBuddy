@@ -1,5 +1,5 @@
 <script setup>
-import { inject, ref } from 'vue'
+import { inject, onBeforeUnmount, ref } from 'vue'
 import { LOCAL_OPTIONS } from '../../composables/localOptions.js'
 import { DRAFT_SHELF } from '../../composables/draftShelf.js'
 import { playTone } from '../../composables/alerts.js'
@@ -13,6 +13,8 @@ const duration = ref(state.minutes)
 const notice = ref('')
 const clearing = ref(false)
 const permission = ref(globalThis.Notification?.permission || 'unsupported')
+let disposed = false
+onBeforeUnmount(() => { disposed = true })
 async function sound() {
   try { await playTone(); notice.value = '已播放提示音。' }
   catch { notice.value = '浏览器未能播放提示音，请检查站点的声音权限。' }
@@ -20,7 +22,9 @@ async function sound() {
 async function desktop() {
   if (state.desktop) return save('desktop', false)
   try {
-    permission.value = await Notification.requestPermission()
+    const result = await Notification.requestPermission()
+    if (disposed) return
+    permission.value = result
     if (permission.value === 'granted') save('desktop', true)
     else notice.value = '未取得通知权限，继续使用站内提示。可在浏览器站点设置中修改权限。'
   } catch { notice.value = '此浏览器不支持桌面通知，保留站内提示。' }
@@ -33,8 +37,9 @@ function setLead(event) {
 </script>
 
 <template>
-  <section class="fp-panel device">
-    <h2>日程提醒</h2>
+  <section id="pref-reminders" class="fp-panel device">
+    <h2>账号提醒</h2>
+    <span class="pref-tag">跟随账号 · 选择即保存</span>
     <label>本账号的提醒时间
       <select :value="lead.leadMinutes ?? ''" :disabled="!lead.available || lead.busy || lead.leadMinutes === null" @change="setLead">
         <option disabled value="">等待读取</option>
@@ -42,7 +47,10 @@ function setLead(event) {
       </select>
     </label>
     <p v-if="lead.error || lead.readFailed" role="status">{{ lead.error || '暂时无法读取提醒设置。' }}</p>
-    <h2>本机偏好</h2>
+  </section>
+  <section id="pref-device" class="fp-panel device">
+    <h2>本机选项</h2>
+    <span class="pref-tag">仅当前浏览器 · 时长需保存，其余即时生效</span>
     <p class="fp-caption">以下设置仅用于此浏览器中的当前账号。网页打开时才会尝试提醒，后台暂停、离线或权限受限时可能延迟或无法送达。</p>
     <form class="fp-actions device-duration-form" @submit.prevent="save('minutes', duration)">
       <label class="device-inline-field"><span>默认专注时长（分钟）</span><input v-model.number="duration" type="number" required min="1" max="120" step="1" /></label>
@@ -62,7 +70,10 @@ function setLead(event) {
       <p v-for="row in state.template" :key="row.start">{{ row.start }} – {{ row.days ? '次日' : '' }}{{ row.end }}</p>
       <button v-if="state.template.length" class="fb-button" @click="save('template', [])">清除常用时段</button>
     </details>
-    <h2>本机草稿恢复</h2>
+  </section>
+  <section id="pref-drafts" class="fp-panel device">
+    <h2>草稿恢复</h2>
+    <span class="pref-tag">仅当前设备 · 即时生效，退出登录清除</span>
     <p class="fp-caption">默认仅恢复当前标签页。开启后，未提交的手动任务和助手任务草稿会留在这台设备，可在助手中预览和恢复。不会保留整段聊天或历史证据。共用设备请谨慎开启，退出登录时清除。</p>
     <p v-if="shelf.state.error" class="fp-inline-feedback is-error" role="alert">{{ shelf.state.error }}</p>
     <p v-if="shelf.state.revoked" role="status">其他页面已关闭恢复，请刷新后再操作。</p>
@@ -77,8 +88,7 @@ function setLead(event) {
 </template>
 
 <style scoped>
-.device { display: grid; gap: 14px; font-size: 14px; }
-.device h2:not(:first-child) { border-top: 1px solid var(--fb-border); padding-top: 20px; margin-top: 6px; }
+.device { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; font-size: 14px; }
 .device label { display: grid; gap: 8px; font-size: 13px; max-width: 340px; }
 .device .device-inline-field { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; max-width: none; }
 .device .device-check { display: inline-flex; align-items: center; gap: 8px; max-width: none; cursor: pointer; font-size: 13px; }
