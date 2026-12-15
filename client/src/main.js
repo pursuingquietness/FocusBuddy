@@ -4,6 +4,7 @@ import './styles/base.css'
 import './styles/focusbuddy.css'
 import './styles/focusbuddy-pages.css'
 import './styles/focusbuddy-auth.css'
+import './styles/home.css'
 import App from './App.vue'
 import router from './router'
 

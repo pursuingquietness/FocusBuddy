@@ -1,3 +1,4 @@
+const conversationHome = () => import('../views/focusbuddy/Assistant.vue')
 const base = '/focusbuddy'
 export function legacyTaskRedirect(to) {
   if (to.path.replace(/\/+$/, '').toLowerCase() !== base || !Object.hasOwn(to.query, 'taskId')) return undefined
@@ -14,8 +15,8 @@ export const routes = [
   { path: '/', redirect: to => ({ path: base, query: to.query, hash: to.hash }) },
   { path: base + '/login', name: 'focusbuddy-login', component: () => import('../views/focusbuddy/Login.vue'), meta: { title: '登录 - FocusBuddy' } },
   { path: base, name: 'focusbuddy', meta: { requiresAuth: true }, component: () => import('../layouts/FocusBuddyLayout.vue'), children: [
-    { path: '', name: 'focusbuddy-workspace', component: () => import('../views/focusbuddy/Workspace.vue'), meta: { previewLabel: '工作台', title: '工作台 - FocusBuddy' } },
-    { path: 'assistant', name: 'focusbuddy-assistant', component: () => import('../views/focusbuddy/Assistant.vue'), meta: { previewLabel: 'AI 助手', title: 'AI 助手 - FocusBuddy' } },
+    { path: '', name: 'focusbuddy-workspace', component: conversationHome, meta: { previewLabel: '首页', title: '首页 - FocusBuddy', conversationHome: true } },
+    { path: 'assistant', name: 'focusbuddy-assistant', component: conversationHome, meta: { previewLabel: '首页', title: '首页 - FocusBuddy', conversationHome: true } },
     { path: 'tasks', name: 'focusbuddy-tasks', component: () => import('../views/focusbuddy/Tasks.vue'), meta: { previewLabel: '我的任务', title: '我的任务 - FocusBuddy' } },
     { path: 'tasks/:taskId', name: 'focusbuddy-task', component: () => import('../views/focusbuddy/TaskDetail.vue'), meta: { previewLabel: '我的任务', title: '任务详情 - FocusBuddy' } },
     { path: 'schedule', name: 'focusbuddy-schedule', component: () => import('../views/focusbuddy/Schedule.vue'), meta: { previewLabel: '每日日程', title: '每日日程 - FocusBuddy' } },

@@ -364,6 +364,39 @@ class FocusBuddyAgentConfigurationTest {
         try (var output = exchange.getResponseBody()) { output.write(body); }
     }
 
+    @Test
+    void repeatedIdArgumentDeltasReachTheToolOnceThroughDashScope(CapturedOutput logs) {
+        providerReply = exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (var body = exchange.getResponseBody()) {
+                if (requests.size() == 1) {
+                    String arguments = "{\"taskId\":" + " ".repeat(130) + "41}";
+                    for (int i = 0; i < arguments.length(); i++) {
+                        var function = Map.of("name", i == 0 ? "get_task_status" : "",
+                                "arguments", arguments.substring(i, i + 1));
+                        var call = Map.of("id", "same-id", "type", "function", "function", function);
+                        var message = Map.of("role", "assistant", "content", "", "tool_calls", List.of(call));
+                        var choice = Map.of("finish_reason", "null", "message", message);
+                        writeEvent(body, json.writeValueAsString(Map.of("request_id", "fake",
+                                "output", Map.of("choices", List.of(choice)))));
+                    }
+                    writeEvent(body, streamChunk("", "tool_calls"));
+                } else {
+                    writeEvent(body, streamChunk(AgentContextFixtures.output("Task checked."), "stop"));
+                }
+                writeEvent(body, "[DONE]");
+            }
+        };
+        var agent = new FocusBuddyAgent(FocusBuddyAgentConfiguration.createModel(connection(), chat(true), transport),
+                tools(), identity, json, workers, Duration.ofSeconds(8), 3, 4,
+                AgentContextFixtures.empty(json), AgentContextFixtures.validator());
+        var result = agent.chatStream(new FocusBuddyChatRequest("Read task 41"), mock(FocusBuddyAgent.StreamEvents.class));
+        assertThat(result.toolResults()).hasSize(1);
+        assertThat(requests).hasSize(2);
+        assertThat(logs.getAll()).contains("toolCallsCharged=1");
+    }
+
     private String streamChunk(String text, String finish) throws IOException {
         return json.writeValueAsString(Map.of("request_id", "fake", "output", Map.of("choices", List.of(Map.of(
                 "finish_reason", finish, "message", Map.of("role", "assistant", "content", text))))));

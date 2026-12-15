@@ -1,7 +1,10 @@
 <script setup>
 import { DRAFT_SHELF } from '../../composables/draftShelf.js'
 import { LOCAL_OPTIONS } from '../../composables/localOptions.js'
-import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import Workspace from './Workspace.vue'
+import CompanionOrb from '../../components/focusbuddy/CompanionOrb.vue'
+import { PanelRight, MessageCirclePlus } from 'lucide-vue-next'
+import { computed, nextTick, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { statusLabels, formatTaskDate } from '../../constants/focusbuddy.js'
 import HistoryReference from '../../components/focusbuddy/HistoryReference.vue'
@@ -68,15 +71,21 @@ const locked = computed(() => !state.user || !!state.busy || !!state.pending || 
 const maySave = computed(() => !!state.user && !state.busy && state.online && !state.recoveryError && isPending(activeItem.value))
 const maySaveChecked = computed(() => maySave.value && checkedCount.value > 0 && (!state.pending || activeItem.value.checked))
 const confirmNewConversation = ref(false)
+const empty = computed(() => !state.messages.length && !state.chatPreview)
+const overview = ref(true)
 const panelOpen = ref(false)
+const editor = ref(null)
+watch(panelOpen, async open => {
+  if (!open) return
+  await nextTick()
+  if (window.matchMedia('(max-width: 1100px)').matches) editor.value?.focus()
+})
 const panelToggle = ref(null)
 const descriptionInput = ref(null)
 const canSend = computed(() => !locked.value && state.online && !!state.description.trim() && !(canRecoverChat && state.chatRetry)
   && (!helping.value || !!helpTitle.value))
 const prompts = [
-  '明天要分享一篇论文，但我还不知道从哪里开始',
-  '想推进一个拖延很久的项目，帮我想几种轻松开始的做法',
-  '帮我规划今天下午的两项重要任务'
+  '我只有两分钟', '这件事有点难开始', '帮我理理今天的事'
 ]
 watch(() => state.candidateQueue.length, (length, previous = 0) => {
   if (length > previous) panelOpen.value = true
@@ -106,9 +115,8 @@ function followUp() {
 }
 
 async function generateSuggestion(options) {
-  panelOpen.value = true
   await workspace.generate(options)
-  if (state.error) panelOpen.value = false
+  panelOpen.value = !state.error
 }
 
 function choosePrompt(prompt) {
@@ -136,6 +144,14 @@ const queueStatus = {
 }
 const detailRoute = taskId => ({ name: 'focusbuddy-task', params: { taskId } })
 
+// A history snapshot can predate edits in another entry of this tab.
+// Re-enter through the identity guard without persisting the stale Vue state.
+function restoreHistoryPage(event) {
+  if (event.persisted && !state.storageWarning) window.location.reload()
+}
+window.addEventListener('pageshow', restoreHistoryPage)
+onBeforeUnmount(() => window.removeEventListener('pageshow', restoreHistoryPage))
+
 // Claim the entry before waiting for identity and session recovery.
 const inboxOpen = ref(true)
 const entry = globalThis.history?.state
@@ -158,7 +174,7 @@ function startNewConversation() {
 }
 
 function requestNewConversation() {
-  if (pendingItems.value.length) confirmNewConversation.value = true
+  if (pendingItems.value.length || state.description.trim() || state.messages.length) confirmNewConversation.value = true
   else startNewConversation()
 }
 
@@ -232,15 +248,15 @@ function formatTokenUsage(trace) {
   <div class="fp-page fp-assistant-page">
     <ManualTask v-if="manual && state.user" :owner="state.user.id" :description="state.description"
       @close="manual = false" @saved="router.push(detailRoute($event))" />
-    <header class="fp-page-heading">
-      <div><h1>AI 助手</h1><p>先描述想做的事，再把建议调整成你愿意开始的小步骤。</p></div>
-      <div class="fp-header-actions">
-        <button ref="panelToggle" class="fb-button fb-button-secondary" type="button" :aria-expanded="panelOpen"
-          @click="panelOpen = !panelOpen">{{ panelOpen ? '收起任务栏' : `任务草案 (${state.candidateQueue.length})` }}</button>
-        <button class="fb-button fb-button-secondary" type="button" :disabled="locked" @click="workspace.addManualQueueItem()">+ 手动新增</button>
-        <button class="fb-button fb-button-secondary" type="button" :disabled="locked"
-          :aria-expanded="confirmNewConversation" @click="requestNewConversation">新建对话</button>
-      </div>
+    <header class="home-tools">
+      <button class="fb-button" :disabled="locked" :aria-expanded="confirmNewConversation" @click="requestNewConversation">
+        <MessageCirclePlus :size="17" />新建对话
+      </button>
+      <button ref="panelToggle" class="fb-button" :aria-expanded="panelOpen"
+        @click="panelOpen = !panelOpen">{{ panelOpen ? '收起草案' : '任务草案' }} · {{ state.candidateQueue.length }}</button>
+      <button class="fb-button" :aria-expanded="overview && !panelOpen" @click="overview = panelOpen || !overview; panelOpen = false">
+        <PanelRight :size="17" />{{ overview && !panelOpen ? '收起概览' : '今日概览' }}
+      </button>
     </header>
     <div v-if="confirmNewConversation" class="fp-inline-feedback fp-new-conversation" role="group" aria-label="确认新建对话">
       <span>新建对话将清除本页的聊天记录和未保存草稿。</span>
@@ -274,20 +290,18 @@ function formatTokenUsage(trace) {
       <p v-else-if="state.busy" role="status">{{ state.busy === 'chatting' ? '正在生成 AI 回复…' : state.busy === 'generating' ? '正在生成候选步骤…' : state.busy === 'saving' ? '正在确认保存结果…' : '正在加载…' }}</p>
     </div>
 
-    <div class="fp-assistant-grid" :class="{ 'has-panel': panelOpen }" :aria-busy="!!state.busy">
-      <section class="fp-chat-pane" aria-label="助手对话">
+    <div class="fp-assistant-grid" :class="{ 'has-panel': panelOpen, 'has-overview': overview && !panelOpen }" :aria-busy="!!state.busy">
+      <section class="fp-chat-pane" :class="{ 'is-empty': empty }" aria-label="助手对话">
         <div ref="conversation" class="fp-conversation" @scroll="trackScroll">
-          <div v-if="!state.messages.length && !state.chatPreview" class="fp-chat-empty">
-            <WorkspaceIcon name="spark" />
-            <h2>{{ helping ? '哪一点让你停下来了？' : '说说卡住你的那件事，我们先聊聊不同切入方案' }}</h2>
-            <div class="fp-prompt-chips">
-              <button v-for="prompt in (helping ? helpPrompts : prompts)" :key="prompt" type="button" :disabled="locked"
-                @click="choosePrompt(prompt)">{{ prompt }}</button>
-            </div>
+          <div v-if="empty" class="fp-chat-empty">
+            <CompanionOrb />
+            <h1>{{ helping ? '哪一步让你停下来了？' : activeSession ? '要继续刚才的专注吗？' : '今天，想从哪里开始？' }}</h1>
+            <RouterLink v-if="activeSession && !helping" class="fb-link" to="/focusbuddy/focus">{{ focus.task?.title || '返回专注' }} <WorkspaceIcon name="arrow" /></RouterLink>
+            <p v-else>{{ helping ? '说说你试过什么，或是哪里不太确定。' : '不用想好整个计划，先说一句就好。' }}</p>
           </div>
           <div aria-label="对话记录" role="log" aria-live="polite" aria-relevant="additions">
             <article v-for="(entry, messageIndex) in state.messages" :key="messageIndex" class="fp-message" :class="{ 'fp-message-user': entry.role === 'user' }">
-              <div class="fp-message-label"><WorkspaceIcon :name="entry.role === 'user' ? 'tasks' : 'spark'" />{{ entry.role === 'user' ? '你' : 'AI 助手' }}<span v-if="entry.status === 'pending'"> · 等待答复</span><span v-if="entry.status === 'failed'"> · 未获得有效答复</span><span v-if="entry.status === 'cancelled'"> · 已取消</span></div>
+              <div class="fp-message-label"><WorkspaceIcon v-if="entry.role === 'user'" name="user" /><CompanionOrb v-else />{{ entry.role === 'user' ? '你' : 'AI 助手' }}<span v-if="entry.status === 'pending'"> · 等待答复</span><span v-if="entry.status === 'failed'"> · 未获得有效答复</span><span v-if="entry.status === 'cancelled'"> · 已取消</span></div>
               <details v-if="entry.role === 'assistant' && entry.thinking?.length" class="fp-thinking-details">
                 <summary>查看思考过程</summary>
                 <div class="fp-thinking-body">
@@ -306,7 +320,8 @@ function formatTokenUsage(trace) {
                 <template v-if="tool.candidate">
                   <template v-if="tool.paths?.length > 1">
                     <strong>{{ tool.candidate.title }}</strong>
-                    <p>勾选想尝试的路径，即可编辑任务草案。</p>
+                    <p>先试试 {{ tool.paths[0].steps[0] }}</p>
+                    <details><summary>比较并选择方案（{{ tool.paths.length }}）</summary>
                     <ul class="fp-chat-paths">
                       <li v-for="(path, pathIndex) in tool.paths" :key="pathIndex" class="fp-chat-path-row">
                         <label class="fp-chat-choice">
@@ -325,6 +340,7 @@ function formatTokenUsage(trace) {
                         </div>
                       </li>
                     </ul>
+                    </details>
                   </template>
                   <div v-else class="fp-chat-single">
                     <label class="fp-chat-choice">
@@ -332,8 +348,12 @@ function formatTokenUsage(trace) {
                         :disabled="locked || !state.online || !!tool.savedTaskId || !!state.pending"
                         @change="onToggleChatCandidate(tool.requestId)" />
                       <strong>{{ tool.paths?.[0]?.title || tool.candidate.title }}</strong>
+                      <span v-if="!tool.savedTaskId">勾选编辑</span>
                     </label>
-                    <ol class="fp-candidate-steps"><li v-for="(step, index) in tool.paths?.[0]?.steps || tool.candidate.steps" :key="index">{{ step }}</li></ol>
+                    <p>第一步 · {{ (tool.paths?.[0]?.steps || tool.candidate.steps)[0] }}</p>
+                    <details><summary>查看全部步骤</summary>
+                      <ol class="fp-candidate-steps"><li v-for="(step, index) in tool.paths?.[0]?.steps || tool.candidate.steps" :key="index">{{ step }}</li></ol>
+                    </details>
                     <div v-if="tool.savedTaskId" class="fp-chat-path-actions">
                       <span class="fb-badge fb-badge-success">已保存</span>
                       <RouterLink class="fb-link" :to="detailRoute(tool.savedTaskId)">查看任务详情</RouterLink>
@@ -366,7 +386,7 @@ function formatTokenUsage(trace) {
             </article>
           </div>
           <article v-if="state.chatPreview" class="fp-message" aria-label="生成预览" aria-live="off">
-            <div class="fp-message-label"><WorkspaceIcon name="spark" />AI 助手 · 正在生成</div>
+            <div class="fp-message-label"><CompanionOrb />AI 助手 · 正在生成</div>
             <div v-if="state.chatPreview.stage || state.chatPreview.thinkingSteps.length" class="fp-thinking-panel">
               <button type="button" class="fp-thinking-toggle" :aria-expanded="state.chatPreview.thinkingOpen" @click="workspace.togglePreviewThinking()">
                 <span>{{ state.chatPreview.text ? '已思考 · 查看思考过程' : (previewStageLabel(state.chatPreview.stage) || '正在思考…') }}</span>
@@ -396,7 +416,7 @@ function formatTokenUsage(trace) {
             </div>
           </div>
         </section>
-        <form class="fp-chat-form" @submit.prevent="sendMessage">
+        <form id="composer" class="fp-chat-form" @submit.prevent="sendMessage">
           <div v-if="helping" class="fp-quiet-note" role="status">
             <strong>{{ helpTitle || helpError || '正在读取任务…' }}</strong>
             <div class="fp-actions">
@@ -405,28 +425,37 @@ function formatTokenUsage(trace) {
               <button type="button" class="fb-link" :disabled="!!state.busy" @click="exitHelp">退出求助</button>
             </div>
           </div>
-          <RouterLink v-else-if="activeSession" class="fb-link"
-            :to="{ query: { helpTask: String(activeSession.taskId), helpSession: String(activeSession.id),
-              ...(activeSession.stepId ? { helpStep: String(activeSession.stepId) } : {}) } }">我卡在当前专注任务了</RouterLink>
-          <RouterLink v-else class="fb-link" to="/focusbuddy/tasks">选择已有任务求助</RouterLink>
-          <label for="task-description">{{ helping ? '说说具体卡在哪里' : '消息或任务描述' }}</label>
+          <label class="fb-sr-only" for="task-description">{{ helping ? '说说具体卡在哪里' : '消息或任务描述' }}</label>
           <textarea id="task-description" ref="descriptionInput" v-model="state.description" maxlength="2000" rows="2" :disabled="locked"
-            :placeholder="helping ? '例如：我看懂了数据，但不知道怎么解释差异' : '想先从哪件事聊起？'" aria-describedby="description-help assistant-error"
+            :placeholder="helping ? '例如：我看懂了数据，但不知道怎么解释差异' : '比如，明天要做分享，但我还没开始准备…'" aria-describedby="description-help assistant-error"
             @keydown.enter="sendWithShortcut" />
-          <p id="description-help" class="fp-live-help">{{ local.state.enter ? 'Enter 发送，Shift + Enter 换行' : 'Ctrl / ⌘ + Enter 发送' }} · {{ helping ? '发送时会结合任务和步骤内容，仅提供建议，不改动进度或计时' : '任务草案需确认后保存' }}</p>
           <div class="fp-actions">
             <button class="fb-button fb-button-primary" :disabled="!canSend" type="submit">{{ state.busy === 'chatting' ? '正在生成…' : '发送消息' }}<WorkspaceIcon name="arrow" /></button>
             <button v-if="state.busy === 'chatting'" class="fb-button fb-button-secondary" type="button" @click="workspace.cancelChat()">取消生成</button>
             <button v-if="!helping" class="fb-button fb-button-secondary" :disabled="locked || !state.online || !state.description.trim()" type="button" @click="generateSuggestion({ forceNew: canRegenerateSuggestion })">快速拆步骤</button>
-            <button v-if="state.error" type="button" class="fb-button" :disabled="locked" @click="manual = true">转手动创建</button>
+            <button type="button" class="fb-button" :disabled="locked" @click="manual = true"><WorkspaceIcon name="plus" />手动创建</button>
             <button v-if="state.suggestionRequest && !state.busy" class="fb-button fb-button-secondary" :disabled="locked || !state.online" type="button" @click="generateSuggestion({ retry: true })">查询或重试这次生成</button>
             <button v-if="state.chatRetry && !state.busy" class="fb-button fb-button-secondary" :disabled="locked || !state.online" type="button" @click="workspace.sendChat({ retry: true })">{{ canRecoverChat ? '查询或重试这次对话' : '重试上条消息' }}</button>
           </div>
           <p v-if="state.chatRetry && !state.busy" class="fp-live-help">可手动重试上条消息，候选任务仍需确认保存。</p>
         </form>
+        <div class="home-hints">
+          <p id="description-help" class="fp-live-help">{{ local.state.enter ? 'Enter 发送，Shift + Enter 换行' : 'Ctrl / ⌘ + Enter 发送' }} · {{ helping ? '发送时会结合任务和步骤内容，仅提供建议，不改动进度或计时' : '任务草案需确认后保存' }}</p>
+          <template v-if="!helping">
+          <RouterLink v-if="activeSession" class="fb-link"
+            :to="{ query: { helpTask: String(activeSession.taskId), helpSession: String(activeSession.id),
+              ...(activeSession.stepId ? { helpStep: String(activeSession.stepId) } : {}) } }">我卡在当前专注任务了</RouterLink>
+          <RouterLink v-else class="fb-link" to="/focusbuddy/tasks">选择已有任务求助</RouterLink>
+          </template>
+        </div>
+        <div v-if="empty" class="fp-prompt-chips">
+          <button v-for="prompt in (helping ? helpPrompts : prompts)" :key="prompt" type="button" :disabled="locked || !!state.description.trim()"
+            @click="choosePrompt(prompt)">{{ prompt }}</button>
+        </div>
       </section>
 
-      <div v-if="panelOpen" class="fp-assistant-tasks">
+      <Workspace v-if="overview && !panelOpen && state.user" :key="state.user.id" :owner="state.user.id" />
+      <div v-if="panelOpen" ref="editor" tabindex="-1" class="fp-assistant-tasks">
         <section class="fp-panel fp-candidate-queue" aria-labelledby="queue-heading">
           <div class="fp-panel-heading fp-queue-heading">
             <div>
@@ -434,6 +463,7 @@ function formatTokenUsage(trace) {
               <p class="fp-muted" role="status">已勾选 {{ checkedCount }} / 待确认 {{ pendingItems.length }}</p>
             </div>
             <div class="fp-header-actions">
+              <button class="fb-button fb-button-secondary" type="button" :disabled="locked" @click="workspace.addManualQueueItem()">新增草案</button>
               <button class="fb-button fb-button-secondary" type="button" @click="panelOpen = false; panelToggle?.focus()">收起</button>
               <RouterLink v-if="savedQueueCount" class="fb-button fb-button-secondary" :to="{ name: 'focusbuddy-tasks' }">前往我的任务</RouterLink>
             </div>
@@ -491,6 +521,9 @@ function formatTokenUsage(trace) {
             </div>
           </template>
           <form v-else @submit.prevent="workspace.confirm()">
+            <p v-if="state.draft.steps[0]" class="home-first-step">第一步 · {{ state.draft.steps[0] }}
+              <span v-if="state.suggestion"> · 建议 {{ Math.ceil(state.suggestion.suggestedTimeboxSeconds / 60) }} 分钟</span>
+            </p>
             <div class="fp-actions fp-followup-row">
               <button class="fb-button fb-button-secondary" type="button" :disabled="locked" @click="followUp">基于这版追问</button>
             </div>

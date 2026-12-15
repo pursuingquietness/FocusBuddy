@@ -179,7 +179,7 @@ flowchart TB
     Core -->|"本地事务 + 数据库约束"| PG[("PostgreSQL 16<br/>任务、番茄钟、登录态、确认记录的唯一真源")]
     Guard -->|"作业状态 + 代次号"| PG
     Guard -->|"两级限流 + 在途去重<br/>不可用时拒绝付费 AI"| Redis[("Redis 7.4<br/>成本护栏")]
-    Agent -->|"远程调用，不占数据库事务"| LLM["阿里云百炼 DashScope<br/>默认 glm-5.4"]
+    Agent -->|"远程调用，不占数据库事务"| LLM["阿里云百炼 DashScope<br/>默认 deepseek-v4.1-flash-1017"]
 ```
 
 > **为什么用单体而不拆微服务？** 保存任务、切换番茄钟状态、记录执行反馈这些核心动作，都依赖同一个数据库里的本地强一致事务。按当前体量，单体开发快、好排错，也不用承担分布式事务和额外的运维复杂度。
@@ -190,7 +190,7 @@ flowchart TB
 | **后端** | Java 21、Spring Boot 3.4.4、Spring Security、Spring Session JDBC | 统一可信身份、防跨用户越权、业务事务与 SSE 推送 |
 | **数据库** | PostgreSQL 16、Spring JDBC（迁移脚本 `V001`–`V018`） | 任务、步骤、番茄钟、登录态、确认记录与 AI 作业 |
 | **限流与防重** | Redis 7.4（Lua 原子脚本 + 主节点 `TIME`） | 两级滑动窗限流与在途去重；不可用时拒绝付费 AI，依赖 PostgreSQL 的业务不受影响 |
-| **AI** | Spring AI Alibaba 1.0.0.2、阿里云百炼 DashScope（默认 `glm-5.4`，可配置 Qwen 等） | 多任务/多路径微步骤草稿、下一步建议与日程草稿；限制工具范围、预算与输出格式 |
+| **AI** | Spring AI Alibaba 1.0.0.2、阿里云百炼 DashScope（默认 `deepseek-v4.1-flash-1017`，可配置 Qwen 等） | 多任务/多路径微步骤草稿、下一步建议与日程草稿；限制工具范围、预算与输出格式 |
 | **工程验证** | JUnit 5、Testcontainers（PostgreSQL + Redis + Toxiproxy）、Node Test、Python | 离线单测、真实中间件故障注入与离线对照评测 |
 
 ## 本地运行

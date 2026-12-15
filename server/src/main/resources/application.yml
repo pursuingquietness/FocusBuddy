@@ -40,8 +40,8 @@ spring:
       api-key: ${DASHSCOPE_API_KEY:not-configured}
       chat:
         options:
-          model: glm-5.4
-          # glm-5.4 需走多模态接口且百炼强制开启思考模式；切换其他模型时按实际约束调整。
+          model: deepseek-v4.1-flash-1017
+          # 百炼为该版本提供 multimodal-generation 接口。
           multi-model: true
           enable-thinking: true
 focusbuddy:

@@ -1132,6 +1132,23 @@ test('malformed stages preserve the preview and unknown codes are normalized to 
   assert.equal(w.state.messages[1].role, 'assistant')
 })
 
+test('agent budget errors preserve the input without suggesting a connection failure or resending', async () => {
+  let sent = 0
+  const { workspace: w } = fixture({
+    chatStream: (_, { onEvent }) => {
+      sent++
+      return readFixtureEvents(sseFrame('app_error', { code: 'AGENT_LIMIT_REACHED' }), onEvent)
+    }
+  }, new Map(), { streamChat: true, assistantSession: true })
+  await w.open()
+  w.state.description = '准备论文分享'
+  await w.sendChat()
+  assert.match(w.state.error, /处理上限/)
+  assert.equal(w.state.description, '准备论文分享')
+  assert.equal(w.state.messages[0].status, 'failed')
+  assert.equal(sent, 1)
+})
+
 test('app_error after OUTPUT_REPAIRING clears the preview and fails the user message', async () => {
   const { workspace: w } = fixture({
     chatStream: (_, { onEvent }) => readFixtureEvents(sseFrame('stage', thinkingStage) + previewFrames

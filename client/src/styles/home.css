@@ -1,0 +1,102 @@
+/* Shared navigation, with the mist palette scoped to the conversation routes. */
+@media (min-width: 761px) {
+  .fb-preview.nav-compact { --fb-sidebar-width: 78px; }
+  .nav-compact .fb-sidebar { align-items: center; padding-inline: 6px; overflow-x: hidden; }
+  .nav-compact .fb-brand { padding: 0; }
+  .nav-compact .fb-brand > span + span, .nav-compact .fb-space-label, .nav-compact .fb-nav-item span { display: none; }
+  .nav-compact .fb-sidebar nav { margin-top: 38px; }
+}
+.fb-preview.is-home {
+  --fb-text: #273e58; --fb-text-muted: #576c83; --fb-primary: #386599; --fb-primary-hover: #285381;
+  --fb-primary-text: white; --fb-sidebar-bg: #edf3fa; --fb-hover-bg: #dfebf8;
+  --fb-bg: white; --fb-border: #dae5ef; --fb-border-strong: #c2d4e5;
+  --fb-radius-card: 16px; --fb-radius-control: 11px;
+  background: radial-gradient(ellipse at 42% 30%, #e3efff, transparent 49%),
+    radial-gradient(ellipse at 77% 98%, #f7e8ef, transparent 46%), #f4f8fc;
+}
+.is-home .fb-sidebar { background: #f5f9fdd9; }
+.is-home .fb-brand-mark { border-radius: 50%; background: linear-gradient(145deg,#689ad4,#6b7fb2); }
+.is-home .fb-brand { color: #305378; }
+.is-home .fb-nav-item { font-size: 15px; min-height: 45px; color: #495f78; }
+.is-home .fb-nav-item.is-active { background: #dceafa; color: #264e7d; font-weight: 600; }
+.is-home .fb-topbar { background: #ffffff80; }
+.is-home .fb-avatar { background: #dceaf9; border-color: var(--fb-border); }
+.is-home .fb-button { border-radius: 24px; }
+.is-home .fb-button-primary:disabled { background: #dbe7f4; border-color: transparent; color: #526880; }
+.is-home .fb-workspace { overflow: auto; }
+.home-tools, .home-hints { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.home-tools { margin-bottom: 14px; }
+.home-tools button:first-child { margin-right: auto; }
+.home-tools .fb-button { padding: 0 12px; color: #435e7b; }
+.home-tools button[aria-expanded=true] { background: #ffffffb8; border-color: var(--fb-border); }
+.is-home .fp-assistant-grid.has-overview { max-width: none; gap: 26px; }
+.is-home .fp-chat-pane {
+  width: 100%; max-width: 760px; margin: 0 auto; min-width: 0;
+  display: flex; flex-direction: column; overflow-wrap: anywhere;
+}
+.is-home .fp-chat-pane.is-empty { justify-content: center; }
+.is-home .is-empty .fp-conversation { flex: none; overflow: visible; }
+.is-home .fp-chat-empty { padding: 10px 0 26px; gap: 10px; min-height: 0; }
+.is-home .fp-chat-empty h1 { font-size: clamp(26px,2.4vw,35px); }
+.fp-chat-empty p { font-size: 16px; color: var(--fb-text-muted); }
+.fp-chat-empty .buddy-orb { font-size: clamp(82px,15vh,144px); margin-bottom: 18px; }
+.fp-message-label .buddy-orb { font-size: 26px; }
+.home-first-step { margin-top: 12px; padding: 12px; background: #edf5ff; border-radius: 12px; overflow-wrap: anywhere; }
+.is-home .fp-message + .fp-message { margin-top: 14px; }
+.is-home .fp-message { font-size: 16px; line-height: 1.8; background: white; border-radius: 16px; padding: 16px 20px; }
+.is-home .fp-message-user { background: #dae9fa; width: fit-content; max-width: 88%; margin-left: auto; }
+.is-home .fp-tool-result summary { cursor: pointer; color: #305c90; margin-top: 10px; }
+.is-home .fp-chat-form {
+  padding: 16px; background: white; border: 1px solid #cbdced; border-radius: 23px;
+  box-shadow: 0 12px 36px #44699312, 0 2px 6px #44699309;
+}
+.is-home .fp-chat-form:focus-within { border-color: #7ea5d2; box-shadow: 0 0 0 3px #95b7dd36; }
+.is-home .fp-chat-form #task-description {
+  font-size: 16px; background: transparent; border: 0; outline: 0; box-shadow: none;
+  padding: 5px 6px; min-height: 64px; resize: vertical;
+}
+.is-home .fp-chat-form .fp-actions { gap: 6px; }
+.is-home .fp-chat-form button[type=submit] { margin-left: auto; order: 1; padding: 0 18px; }
+.is-home .fp-chat-form .fb-button-secondary { background: #f1effa; color: #554b83; border-color: transparent; }
+.is-home .fp-chat-form .fb-button-secondary:disabled { background: #f3f4f7; color: #687489; }
+.home-hints { justify-content: space-between; margin: 10px 8px 0; color: var(--fb-text-muted); font-size: 12px; }
+.home-hints .fp-live-help { margin: 0; }
+.is-home .fp-prompt-chips { margin-top: 23px; }
+.is-home .fp-prompt-chips button { font-size: 13px; background: #ffffffb8; }
+.home-rail { display: grid; align-content: start; gap: 16px; min-width: 0; overflow-wrap: anywhere; }
+.home-card {
+  min-width: 0;
+  background: #ffffffed; border-radius: 18px; padding: 22px; border: 1px solid #fff;
+  box-shadow: 0 6px 24px #465e8110; position: relative;
+}
+.home-card h2 { display: flex; gap: 10px; align-items: center; margin-bottom: 18px; font-size: 16px; }
+.home-card h2 svg { color: #537dac; }
+.home-card p, .home-card small { color: var(--fb-text-muted); font-size: 14px; }
+.home-card .fb-link { margin-top: 16px; color: #386394; font-size: 13px; }
+.home-card > .fb-text-button { position: absolute; top: 22px; right: 20px; }
+.home-next { display: grid; justify-items: start; gap: 8px; background: linear-gradient(145deg,#fff,#e3effe); }
+.home-next h2 { margin-bottom: 8px; }
+.home-next b { font-size: 38px; font-variant-numeric: tabular-nums; }
+.home-next > * { min-width: 0; max-width: 100%; }
+.home-next strong, .home-next .home-target { font-size: 20px; font-weight: 600; }
+.home-next .fb-link { margin-top: 6px; }
+@media (min-width: 1101px) {
+  .fp-assistant-grid.has-overview { grid-template-columns: minmax(0,1fr) clamp(270px,23vw,340px); }
+  .home-rail, .is-home .fp-chat-pane { overflow-y: auto; scrollbar-width: thin; padding: 6px; }
+  .is-home .fp-chat-pane.is-empty { justify-content: safe center; padding-bottom: 8vh; }
+  .is-home .fp-chat-pane:not(.is-empty) .fp-conversation { min-height: 160px; }
+  .is-home .fp-assistant-page { min-height: 440px; }
+}
+@media (max-width: 1100px) {
+  .is-home .fp-conversation { max-height: 56dvh; overflow-y: auto; }
+  .home-rail { grid-template-columns: repeat(auto-fit,minmax(min(255px,100%),1fr)); }
+  .is-home .fp-assistant-tasks { scroll-margin-top: var(--fb-header-height); }
+}
+@media (max-width: 760px) {
+  .is-home .fb-workspace { padding: 12px; }
+  .home-tools { gap: 2px; }
+  .home-tools .fb-button, .is-home .fp-chat-form .fb-button { padding: 0 8px; font-size: 12px; gap: 4px; }
+  .is-home .fp-chat-form { padding: 10px; }
+  .is-home .fp-prompt-chips { margin: 14px 0; }
+  .is-home .fp-chat-empty p { font-size: 14px; }
+}

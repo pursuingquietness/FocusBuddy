@@ -1,4 +1,5 @@
 <script setup>
+import { PanelLeft } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { DRAFT_SHELF, useDraftShelf } from '../composables/draftShelf.js'
@@ -21,13 +22,13 @@ const reminders = useScheduleReminders(options.state)
 provide(SCHEDULE_REMINDERS, reminders)
 const base = '/focusbuddy'
 const navigation = [
-  { label: '工作台', icon: 'grid', path: base },
-  { label: 'AI 助手', icon: 'spark', path: base + '/assistant' },
+  { label: '首页', icon: 'grid', path: base },
   { label: '我的任务', icon: 'tasks', path: base + '/tasks' },
   { label: '每日日程', icon: 'calendar', path: base + '/schedule' },
   { label: '专注模式', icon: 'timer', path: base + '/focus' },
   { label: '历史记录', icon: 'history', path: base + '/history' }
 ]
+const collapsed = ref(false)
 const menuOpen = ref(false)
 const menuButton = ref(null)
 const sidebar = ref(null)
@@ -70,6 +71,7 @@ async function onNavClick(path, event) {
   if (route.path === path) await focusWorkspace()
 }
 function isActiveNav(path) {
+  if (path === base) return route.meta.conversationHome
   return path === base + '/tasks' ? route.path.startsWith(path) : route.path === path
 }
 function onKeydown(event) {
@@ -94,24 +96,24 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="fb-preview">
+  <div class="fb-preview" :class="{ 'is-home': route.meta.conversationHome, 'nav-compact': collapsed }">
     <a class="fb-skip" href="#workspace">跳到工作区</a>
     <button v-if="menuOpen" class="fb-scrim" tabindex="-1" aria-label="关闭导航" @click="closeMenu(true)" />
     <aside id="preview-sidebar" ref="sidebar" class="fb-sidebar" :class="{ 'is-open': menuOpen }" :role="menuOpen ? 'dialog' : undefined" :aria-modal="menuOpen ? 'true' : undefined" aria-label="FocusBuddy 导航">
       <div class="fb-brand"><span class="fb-brand-mark"><WorkspaceIcon name="check" /></span><span>FocusBuddy<span class="fb-brand-caption">让开始，简单一点</span></span><button class="fb-icon-button fb-mobile-only" aria-label="关闭导航" @click="closeMenu(true)"><WorkspaceIcon name="close" /></button></div>
       <div class="fb-space-label">个人工作空间</div>
       <nav aria-label="主导航">
-        <RouterLink v-for="item in navigation" :key="item.label" class="fb-nav-item" :class="{ 'is-active': isActiveNav(item.path) }" :aria-current="isActiveNav(item.path) ? 'page' : undefined" :to="item.path" @click="onNavClick(item.path, $event)"><WorkspaceIcon :name="item.icon" /><span>{{ item.label }}</span></RouterLink>
+        <RouterLink v-for="item in navigation" :key="item.label" class="fb-nav-item" :title="item.label" :aria-label="item.label" :class="{ 'is-active': isActiveNav(item.path) }" :aria-current="isActiveNav(item.path) ? 'page' : undefined" :to="item.path" @click="onNavClick(item.path, $event)"><WorkspaceIcon :name="item.icon" /><span>{{ item.label }}</span></RouterLink>
       </nav>
       <div class="fb-sidebar-bottom">
-        <RouterLink class="fb-nav-item" :class="{ 'is-active': route.path === base + '/settings' }" :aria-current="route.path === base + '/settings' ? 'page' : undefined" :to="base + '/settings'" @click="onNavClick(base + '/settings', $event)"><WorkspaceIcon name="settings" /><span>偏好设置</span></RouterLink>
-        <RouterLink class="fb-nav-item" :class="{ 'is-active': route.path === base + '/account' }" :aria-current="route.path === base + '/account' ? 'page' : undefined" :to="base + '/account'" @click="onNavClick(base + '/account', $event)"><WorkspaceIcon name="user" /><span>我的账户</span></RouterLink>
+        <RouterLink title="偏好设置" aria-label="偏好设置" class="fb-nav-item" :class="{ 'is-active': route.path === base + '/settings' }" :aria-current="route.path === base + '/settings' ? 'page' : undefined" :to="base + '/settings'" @click="onNavClick(base + '/settings', $event)"><WorkspaceIcon name="settings" /><span>偏好设置</span></RouterLink>
+        <RouterLink title="我的账户" aria-label="我的账户" class="fb-nav-item" :class="{ 'is-active': route.path === base + '/account' }" :aria-current="route.path === base + '/account' ? 'page' : undefined" :to="base + '/account'" @click="onNavClick(base + '/account', $event)"><WorkspaceIcon name="user" /><span>我的账户</span></RouterLink>
       </div>
     </aside>
 
     <div class="fb-main-shell" :inert="menuOpen || undefined">
       <header class="fb-topbar">
-        <div class="fb-breadcrumb"><button ref="menuButton" class="fb-icon-button fb-mobile-only" aria-label="打开导航" aria-controls="preview-sidebar" :aria-expanded="menuOpen" @click="toggleMenu"><WorkspaceIcon name="menu" /></button><span class="fb-desktop-only">个人空间</span><span class="fb-desktop-only fb-breadcrumb-divider">/</span><span>{{ route.meta.previewLabel }}</span></div>
+        <div class="fb-breadcrumb"><button ref="menuButton" class="fb-icon-button fb-mobile-only" aria-label="打开导航" aria-controls="preview-sidebar" :aria-expanded="menuOpen" @click="toggleMenu"><WorkspaceIcon name="menu" /></button><button class="fb-icon-button fb-desktop-only" :aria-label="collapsed ? '展开导航' : '收起导航'" aria-controls="preview-sidebar" :aria-expanded="!collapsed" @click="collapsed = !collapsed"><PanelLeft :size="19" /></button><span>{{ route.meta.previewLabel }}</span></div>
         <div class="fb-topbar-actions">
           <div v-if="active && route.path !== base + '/focus'" class="mini-focus" :class="running ? 'is-running' : 'is-paused'">
             <RouterLink class="mini-focus-link" to="/focusbuddy/focus" aria-label="返回专注">
@@ -127,7 +129,7 @@ onBeforeUnmount(() => {
           </RouterLink>
         </div>
       </header>
-      <main id="workspace" class="fb-workspace" :class="{ 'fb-workspace-assistant': route.name === 'focusbuddy-assistant' }" tabindex="-1">
+      <main id="workspace" class="fb-workspace" :class="{ 'fb-workspace-assistant': route.meta.conversationHome }" tabindex="-1">
         <div v-if="alertNotice" role="status" class="fp-inline-feedback">{{ alertNotice }}
           <RouterLink class="fb-link" to="/focusbuddy/focus">查看专注</RouterLink><button class="fb-button fb-button-secondary" @click="alertNotice = ''">知道了</button>
         </div>

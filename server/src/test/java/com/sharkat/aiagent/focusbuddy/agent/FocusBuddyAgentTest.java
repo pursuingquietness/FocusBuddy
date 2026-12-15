@@ -130,6 +130,26 @@ class FocusBuddyAgentTest {
         return agent(Duration.ofSeconds(2), tools(() -> "{\"code\":\"OK\",\"task\":{\"id\":41}}"));
     }
 
+    @Test
+    void streamingDoesNotMergeCompleteDuplicatesOrRelaxTheToolBudget() {
+        var round = new StreamedAgentRound();
+        var complete = call("id", "get_task_status", "{}");
+        round.accept(requested(complete, complete), 4, ignored -> {});
+        assertThat(round.result().getResult().getOutput().getToolCalls()).containsExactly(complete, complete);
+        assertAgentFailure(() -> new StreamedAgentRound().accept(requested(5, "get_task_status"), 4,
+                ignored -> {}), AGENT_LIMIT_REACHED);
+    }
+
+    @Test
+    void streamedFragmentsCannotSwitchToolsOrSmuggleExtraArguments() {
+        var start = call("id", "get_task_status", "{");
+        for (var end : List.of(call("id", "create_micro_task", "}"), call("id", "", "}{}"),
+                call("id", "", " ".repeat(16384) + "}"), call("id", "", "unfinished"))) {
+            assertAgentFailure(() -> new StreamedAgentRound().accept(requested(start, end), 4,
+                    ignored -> {}), INVALID_MODEL_OUTPUT);
+        }
+    }
+
     private static ChatResponse requested(int count, String name) {
         var calls = java.util.stream.IntStream.range(0, count)
                 .mapToObj(index -> new AssistantMessage.ToolCall("call-" + index, "function", name, "{\"taskId\":41}")).toList();

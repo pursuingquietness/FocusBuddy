@@ -1,11 +1,13 @@
 <script setup>
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import api, { readCurrentUser } from '../../api/focusbuddy.js'
 import { scheduleLocalTime } from '../../constants/scheduleTime.js'
 import { scheduleItems } from '../../constants/scheduleWindows.js'
 import ScheduleTimeline from './ScheduleTimeline.vue'
 
 const props = defineProps({ owner: Number })
+const emit = defineEmits(['loaded'])
+onMounted(read)
 const result = ref(null), busy = ref(false), failed = ref(false)
 const request = new AbortController()
 onBeforeUnmount(() => request.abort())
@@ -14,6 +16,7 @@ async function read() {
   busy.value = true
   failed.value = false
   result.value = null
+  emit('loaded', null)
   try {
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
     const today = z => scheduleLocalTime(Date.now(), z).slice(0, 10)
@@ -38,8 +41,8 @@ function label(ref) {
 </script>
 
 <template>
-  <button class="fb-button fb-button-secondary fb-focus-button" :disabled="busy || !owner" @click="read">
-    {{ busy ? '读取中…' : result || failed ? '刷新今日安排' : '查看今日安排' }}
+  <button class="fb-text-button" :disabled="busy || !owner" @click="read">
+    {{ busy ? '读取中…' : result || failed ? '刷新' : '读取日程' }}
   </button>
   <p v-if="failed" class="fp-caption" role="alert">暂时无法读取日程，请稍后重试。</p>
   <template v-if="result">
