@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { DRAFT_SHELF, useDraftShelf } from '../composables/draftShelf.js'
 import { useAlerts } from '../composables/alerts.js'
 import { LOCAL_OPTIONS, localOptions } from '../composables/localOptions.js'
+import IcpFooter from '../components/focusbuddy/IcpFooter.vue'
 import WorkspaceIcon from '../components/focusbuddy/WorkspaceIcon.vue'
 import ScheduleReminder from '../components/focusbuddy/ScheduleReminder.vue'
 import { FOCUS_SESSION, createLiveFocus } from '../composables/useFocusSession.js'
@@ -160,6 +161,7 @@ onBeforeUnmount(() => {
           <ScheduleReminder :reminders="reminders" />
           <RouterView :key="route.path" />
         </main>
+        <IcpFooter v-if="!immersive" />
       </div>
     </div>
   </div>

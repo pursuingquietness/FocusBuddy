@@ -75,7 +75,7 @@
   display: flex; align-items: center; gap: 20px; padding: 22px var(--fb-gutter) 18px;
 }
 #fb-page-heading { flex: 1; min-width: 0; }
-.fb-page-scroll { min-width: 0; min-height: 0; overflow: auto; }
+.fb-page-scroll { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: auto; }
 .fb-floating-controls .fb-user-chip { max-width: clamp(116px, 13vw, 196px); }
 .fb-floating-controls > button, .fb-account-actions .fb-user-chip {
   background: rgb(255 255 255 / 80%); backdrop-filter: blur(14px);
@@ -117,12 +117,27 @@
 .fb-preview :is(h1, h2, h3, h4, .fb-button) { overflow-wrap: anywhere; }
 .fb-preview .fb-nav-item[aria-current=page] { box-shadow: inset 3px 0 currentColor; }
 .fb-preview .fb-button[aria-pressed=true] { font-weight: 600; border-color: currentColor; box-shadow: 0 0 0 1px currentColor; }
-.fb-workspace { width: 100%; max-width: var(--fb-content-max-width); margin: 0 auto; padding: 12px var(--fb-gutter) 44px; }
+.fb-icp-footer {
+  flex-shrink: 0; width: 100%; text-align: center; padding: 10px var(--fb-gutter, 16px) 14px;
+  font-size: 12px; line-height: 1.5;
+}
+.fb-icp-footer .fb-icp-link {
+  display: inline-block; color: var(--fb-text-muted); text-decoration: none;
+  text-underline-offset: 3px; border-radius: 4px; transition: color var(--fb-motion);
+}
+.fb-icp-footer .fb-icp-link:hover,
+.fb-icp-footer .fb-icp-link:focus-visible {
+  color: var(--fb-text); text-decoration: underline; text-decoration-color: var(--fb-editor-hover);
+}
+.fb-icp-footer .fb-icp-link:focus-visible { outline: 2px solid var(--fb-text); outline-offset: 3px; }
+
+.fb-workspace { flex: 1 0 auto; width: 100%; max-width: var(--fb-content-max-width); margin: 0 auto; padding: 12px var(--fb-gutter) 44px; }
 @media (min-width: 1101px) {
   .fb-workspace-assistant {
-    height: 100%; padding-block: 6px 26px;
+    flex: 1 1 0; min-height: 0; padding-block: 6px 8px;
     display: flex; flex-direction: column; overflow: hidden;
   }
+  .is-home .fb-icp-footer { padding: 4px var(--fb-gutter) 10px; }
 }
 
 .fb-page-heading { margin-bottom: 28px; }

@@ -1,6 +1,15 @@
 export const statusLabels = { TODO: '待开始', IN_PROGRESS: '进行中', COMPLETED: '已完成', CANCELLED: '已取消' }
 export const focusBuddyBase = '/focusbuddy'
 export const wechatEnabled = import.meta.env?.VITE_FOCUSBUDDY_WECHAT_ENABLED === 'true'
+export const DEFAULT_ICP_RECORD = '沪ICP备2026069627号'
+export const ICP_RECORD_URL = 'https://beian.miit.gov.cn/'
+export function resolveIcpRecord(env = import.meta.env) {
+  const raw = env?.VITE_FOCUSBUDDY_ICP_RECORD
+  if (raw === undefined) return DEFAULT_ICP_RECORD
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+export const icpRecord = resolveIcpRecord()
+
 export const isActionableTask = task => task?.status === 'TODO' || task?.status === 'IN_PROGRESS'
 
 export function formatTaskDate(value) {

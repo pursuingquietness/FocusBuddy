@@ -1,17 +1,23 @@
 /* Shared welcome screen for password, registration and access recovery. */
-.fb-login {
+.fb-auth-shell {
   min-height: 100vh;
   min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: radial-gradient(ellipse at 25% 42%, #cce4ff 0, transparent 47%),
+    radial-gradient(ellipse at 73% 60%, #e6e1fa 0, transparent 52%),
+    radial-gradient(ellipse at 50% 120%, #f9dce9 0, transparent 55%), #f4f8fc;
+  color: var(--fb-text);
+}
+.fb-auth-shell .fb-icp-footer { padding: 0 16px 18px; }
+.fb-login {
+  flex: 1;
   display: grid;
   grid-template-columns: minmax(0, 540px) minmax(340px, 448px);
   align-items: center;
   justify-content: center;
   gap: clamp(40px, 7vw, 120px);
   padding: clamp(32px, 6vw, 96px);
-  background: radial-gradient(ellipse at 25% 42%, #cce4ff 0, transparent 47%),
-    radial-gradient(ellipse at 73% 60%, #e6e1fa 0, transparent 52%),
-    radial-gradient(ellipse at 50% 120%, #f9dce9 0, transparent 55%), #f4f8fc;
-  color: var(--fb-text);
 }
 .fb-welcome { display: grid; justify-items: center; text-align: center; gap: clamp(20px, 4vh, 44px); }
 .fb-welcome .fb-brand { font-size: 24px; letter-spacing: -.04em; }
@@ -142,5 +148,5 @@
   .fb-auth-card h1 { animation: fb-enter 180ms ease-out; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .fb-login * { transition: none !important; }
+  .fb-auth-shell * { transition: none !important; }
 }

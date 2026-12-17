@@ -5,6 +5,7 @@ RUN npm ci --no-audit --no-fund
 COPY index.html vite.config.js ./
 COPY src ./src
 ARG VITE_FOCUSBUDDY_WECHAT_ENABLED=false
+ARG VITE_FOCUSBUDDY_ICP_RECORD
 RUN npm run build
 
 FROM nginx:alpine
