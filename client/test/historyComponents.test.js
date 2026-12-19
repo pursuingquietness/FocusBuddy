@@ -65,15 +65,49 @@ async function mount(location, overrides = {}) {
   return { root, router, calls, listeners, cleanup: () => { app.unmount(); Object.assign(api, originals) } }
 }
 
-test('today schedule passes current confirmed blocks to home, independently of the four-row preview', async () => {
+test('today schedule passes current confirmed today plan to home, independently of the four-row preview', async () => {
   const original = { ...api }
   const now = Date.now()
-  const current = { startsAt: new Date(now - 60000).toISOString(), endsAt: new Date(now + 60000).toISOString(), ref: null }
-  const confirmed = Array.from({ length: 5 }, (_, index) => ({
-    ...current, startsAt: new Date(now - (5 - index) * 60000).toISOString()
+  const flatSteps = Array.from({ length: 5 }, (_, index) => ({
+    orderIndex: index + 1,
+    ref: { taskId: 10, stepId: 101 + index },
+    label: `今日步骤 ${index + 1}`,
+    stepOrder: index + 1,
+    minutes: 15,
+    estimate: 15,
+    estimatedDefaulted: false,
+    deadlineAt: null,
+    inProgress: false
   }))
   api.getMe = async () => user
-  api.getSchedule = async () => ({ zone: 'UTC', tasks: [], confirmed, carryovers: [], draft: { blocks: [current] } })
+  api.getTodayPlan = async () => ({
+    date: '2026-12-17',
+    version: 1,
+    zone: 'UTC',
+    budgetMinutes: 90,
+    preferenceText: '',
+    tasks: [],
+    confirmed: {
+      basis: 'b1',
+      source: 'RULES',
+      budgetMinutes: 90,
+      preferenceText: '',
+      adjustmentText: null,
+      completedMinutes: 0,
+      plannedRemainingMinutes: 75,
+      totalPlannedMinutes: 75,
+      remainingBudgetGapMinutes: 15,
+      completedItems: [],
+      groups: [],
+      flatSteps,
+      unplanned: [],
+      advices: [],
+      summary: ''
+    },
+    draft: null,
+    basis: 'b1',
+    aiAvailable: false
+  })
   const root = node('root')
   let received
   const app = renderer.createApp(TodaySchedule, { owner: user.id, now, onLoaded: result => { received = result } })
@@ -81,8 +115,8 @@ test('today schedule passes current confirmed blocks to home, independently of t
   try {
     app.mount(root)
     await flush()
-    assert.equal(received.blocks.length, 5)
-    assert.equal(text(root).match(/休息/g)?.length, 4)
+    assert.equal(received.todayPlan.confirmed.flatSteps.length, 5)
+    assert.equal(text(root).match(/今日步骤/g)?.length, 4)
   } finally { app.unmount(); Object.assign(api, original) }
 })
 

@@ -9,4 +9,8 @@ public interface TaskSuggestionModel {
     default String generate(String description, ModelCallLog call) {
         return generate(description);
     }
+
+    default String repair(String description, String previousOutput, String feedback, ModelCallLog call) {
+        return generate(description, call);
+    }
 }

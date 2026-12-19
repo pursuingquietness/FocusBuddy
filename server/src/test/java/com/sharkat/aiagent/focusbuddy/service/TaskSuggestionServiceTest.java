@@ -27,6 +27,7 @@ import static com.sharkat.aiagent.focusbuddy.service.TaskSuggestionException.Rea
 class TaskSuggestionServiceTest {
     static final String VALID = """
             {"title":" Prepare meeting ","steps":[" Open notes ","Write one point"],
+             "stepEstimatedMinutes":[2,3],
              "suggestedFirstStep":"Open notes","suggestedTimeboxSeconds":120,
              "reason":"Start with a small action","evidenceRecordIds":[]}
             """;
@@ -102,11 +103,14 @@ class TaskSuggestionServiceTest {
 
     @Test
     void acceptsTwoAndFiveStepsAndTimeboxBoundaries() {
-        assertThat(TaskSuggestion.parse(VALID.replace("120", "60"), json).suggestedTimeboxSeconds()).isEqualTo(60);
+        var oneMin = VALID.replace("[2,3]", "[1,3]").replace("\"suggestedTimeboxSeconds\":120", "\"suggestedTimeboxSeconds\":60");
+        assertThat(TaskSuggestion.parse(oneMin, json).suggestedTimeboxSeconds()).isEqualTo(60);
         var five = VALID.replace("\" Open notes \",\"Write one point\"", "\"Open notes\",\"b\",\"c\",\"d\",\"e\"")
-                .replace("120", "7200");
+                .replace("[2,3]", "[120,5,5,5,5]")
+                .replace("\"suggestedTimeboxSeconds\":120", "\"suggestedTimeboxSeconds\":7200");
         assertThat(TaskSuggestion.parse(five, json).steps()).hasSize(5);
         assertThat(TaskSuggestion.parse(five, json).suggestedTimeboxSeconds()).isEqualTo(7200);
+        assertThat(TaskSuggestion.parse(five, json).stepEstimatedMinutes()).containsExactly(120, 5, 5, 5, 5);
     }
 
     @Test
@@ -327,5 +331,87 @@ class TaskSuggestionServiceTest {
                 .isEqualTo(TaskSuggestion.ParseFailure.INVALID_TEXT_VALUE);
         assertThat(TaskSuggestion.parseDetailed(VALID.replace("Prepare meeting", "a\\u0000b"), json).failure())
                 .isEqualTo(TaskSuggestion.ParseFailure.INVALID_TEXT_VALUE);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("Prepare meeting", "这是一个超过二十四个字的超级冗长的任务标题用来测试拦截"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.TITLE_TOO_LONG);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("Write one point", "这是一个超过二十六个字且故意写得很啰嗦的步骤用来测试拦截上限"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.STEP_TOO_LONG);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("Write one point", "先写一句；再核对一下"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.STEP_NOT_SIMPLE_SENTENCE);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("Write one point", "写下两点（例如要点一和二）"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.STEP_NOT_SIMPLE_SENTENCE);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("Write one point", "用 2 分钟写一点"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.STEP_CONTAINS_DURATION);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("Write one point", "Open notes"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.DUPLICATE_STEP);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("[2,3]", "[2,721]"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.INVALID_STEP_ESTIMATES);
+        assertThat(TaskSuggestion.parseDetailed(VALID.replace("[2,3]", "[5,3]"), json).failure())
+                .isEqualTo(TaskSuggestion.ParseFailure.TIMEBOX_ESTIMATE_MISMATCH);
+    }
+
+    @Test
+    void retriesAtMostOnceForRepairableQualityFailureAndDecodesLegacySixFieldJson() throws Exception {
+        var calls = new AtomicInteger();
+        var repairPolicy = new AgentOutputGuard.OutputGuardPolicy(true, 1);
+        TaskSuggestionModel model = new TaskSuggestionModel() {
+            @Override
+            public String generate(String description) {
+                return generate(description, null);
+            }
+
+            @Override
+            public String generate(String description, com.sharkat.aiagent.focusbuddy.agent.ModelCallLog call) {
+                calls.incrementAndGet();
+                return VALID.replace("Write one point", "用 3 分钟写下重点");
+            }
+
+            @Override
+            public String repair(String description, String previousOutput, String feedback,
+                                 com.sharkat.aiagent.focusbuddy.agent.ModelCallLog call) {
+                calls.incrementAndGet();
+                assertThat(feedback).contains("stepEstimatedMinutes");
+                return VALID;
+            }
+        };
+        var logs = captureServiceLogs(() -> {
+            var suggestion = service(model, repairPolicy).suggest("Prepare meeting");
+            assertThat(suggestion.steps()).containsExactly("Open notes", "Write one point");
+            assertThat(suggestion.stepEstimatedMinutes()).containsExactly(2, 3);
+        });
+        assertThat(calls).hasValue(2);
+        assertThat(suggestionLogLine(logs)).contains("status=SUCCESS", "repairAttempts=1");
+
+        // Exhaustion after 1 retry fails cleanly without truncating text
+        var failCalls = new AtomicInteger();
+        TaskSuggestionModel alwaysBad = new TaskSuggestionModel() {
+            @Override
+            public String generate(String description) {
+                return generate(description, null);
+            }
+
+            @Override
+            public String generate(String description, com.sharkat.aiagent.focusbuddy.agent.ModelCallLog call) {
+                failCalls.incrementAndGet();
+                return VALID.replace("Write one point", "用 3 分钟写下重点");
+            }
+
+            @Override
+            public String repair(String description, String previousOutput, String feedback,
+                                 com.sharkat.aiagent.focusbuddy.agent.ModelCallLog call) {
+                failCalls.incrementAndGet();
+                return VALID.replace("Write one point", "还是用 5 分钟写下重点");
+            }
+        };
+        assertThatThrownBy(() -> service(alwaysBad, repairPolicy).suggest("Prepare meeting"))
+                .isInstanceOfSatisfying(TaskSuggestionException.class, e -> assertThat(e.reason()).isEqualTo(INVALID_MODEL_OUTPUT));
+        assertThat(failCalls).hasValue(2);
+
+        // Legacy 6-field stored TaskSuggestion JSON still deserializes cleanly
+        String legacy = """
+                {"title":"Old task","steps":["Open","Write"],"suggestedFirstStep":"Open",
+                 "suggestedTimeboxSeconds":120,"reason":"Old","evidenceRecordIds":[]}
+                """;
+        var decoded = json.readValue(legacy, TaskSuggestion.class);
+        assertThat(decoded.stepEstimatedMinutes()).isNull();
     }
 }

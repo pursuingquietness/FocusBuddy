@@ -41,10 +41,10 @@ public class TaskRepository {
     public Optional<Task> insertIfAbsent(long userId, CreateTaskCommand command, String fingerprint) {
         // A losing insert waits for the winner, without aborting the PostgreSQL transaction.
         return jdbc.query("INSERT INTO " + tasks
-                        + " (user_id,client_request_id,request_fingerprint,title,category,deadline_at) VALUES (?,?,?,?,?,?)"
+                        + " (user_id,client_request_id,request_fingerprint,title,category,deadline_at,estimated_minutes) VALUES (?,?,?,?,?,?,?)"
                         + " ON CONFLICT (user_id,client_request_id) DO NOTHING RETURNING *", TaskRepository::task,
                 userId, command.requestId(), fingerprint, command.title(), command.category(),
-                command.deadlineAt()).stream().findFirst();
+                command.deadlineAt(), command.estimatedMinutes()).stream().findFirst();
     }
 
     public Optional<Task> findByRequestId(long userId, UUID key) {
@@ -231,9 +231,14 @@ public class TaskRepository {
                                 Integer stepEstimate) { }
 
     public TaskStep insertStep(long userId, long taskId, int order, String description, OffsetDateTime deadlineAt) {
+        return insertStep(userId, taskId, order, description, deadlineAt, null);
+    }
+
+    public TaskStep insertStep(long userId, long taskId, int order, String description, OffsetDateTime deadlineAt,
+                               Integer estimatedMinutes) {
         return jdbc.queryForObject("INSERT INTO " + steps
-                        + " (user_id,task_id,step_order,description,deadline_at) VALUES (?,?,?,?,?) RETURNING *",
-                TaskRepository::step, userId, taskId, order, description, deadlineAt);
+                        + " (user_id,task_id,step_order,description,deadline_at,estimated_minutes) VALUES (?,?,?,?,?,?) RETURNING *",
+                TaskRepository::step, userId, taskId, order, description, deadlineAt, estimatedMinutes);
     }
 
     public List<TaskStep> findSteps(long userId, long taskId) {
@@ -288,13 +293,15 @@ public class TaskRepository {
                 row.getString("request_fingerprint"), row.getString("title"), row.getString("category"),
                 TaskStatus.valueOf(row.getString("status")), row.getObject("completed_at", OffsetDateTime.class),
                 row.getLong("version"), row.getObject("created_at", OffsetDateTime.class),
-                row.getObject("updated_at", OffsetDateTime.class), row.getObject("deadline_at", OffsetDateTime.class));
+                row.getObject("updated_at", OffsetDateTime.class), row.getObject("deadline_at", OffsetDateTime.class),
+                row.getObject("estimated_minutes", Integer.class));
     }
 
     private static TaskStep step(ResultSet row, int index) throws SQLException {
         return new TaskStep(row.getLong("id"), row.getLong("task_id"), row.getLong("user_id"),
                 row.getInt("step_order"), row.getString("description"), StepStatus.valueOf(row.getString("status")),
                 row.getObject("completed_at", OffsetDateTime.class), row.getObject("created_at", OffsetDateTime.class),
-                row.getObject("updated_at", OffsetDateTime.class), row.getObject("deadline_at", OffsetDateTime.class));
+                row.getObject("updated_at", OffsetDateTime.class), row.getObject("deadline_at", OffsetDateTime.class),
+                row.getObject("estimated_minutes", Integer.class));
     }
 }

@@ -136,4 +136,33 @@ class BusinessInputTest {
         assertThatIllegalArgumentException().isThrownBy(() ->
                 new com.sharkat.aiagent.focusbuddy.dto.CreationEventPayload.SessionCreated(1, "CREATED", 1, 2, null, 59));
     }
+
+    @Test
+    void stepEstimatedMinutesComputeBoundedTotalAndPreserveLegacyFingerprints() {
+        var legacy = new CreateTaskCommand(key, "Plan", "study", List.of("Read", "Open"));
+        var explicitNulls = new CreateTaskCommand(key, "Plan", "study", List.of("Read", "Open"),
+                null, null, Arrays.asList(null, null));
+        assertThat(explicitNulls.fingerprint()).isEqualTo(legacy.fingerprint());
+        assertThat(explicitNulls.estimatedMinutes()).isNull();
+
+        var withEstimates = new CreateTaskCommand(key, "Plan", "study", List.of("Read", "Open"),
+                null, null, List.of(2, 5));
+        assertThat(withEstimates.estimatedMinutes()).isEqualTo(7);
+        assertThat(withEstimates.fingerprint()).isNotEqualTo(legacy.fingerprint());
+
+        var partial = new CreateTaskCommand(key, "Plan", "study", List.of("Read", "Open"),
+                null, null, Arrays.asList(2, null));
+        assertThat(partial.estimatedMinutes()).isNull();
+
+        var over720Sum = new CreateTaskCommand(key, "Plan", "study", List.of("Read", "Open"),
+                null, null, List.of(400, 400));
+        assertThat(over720Sum.estimatedMinutes()).isNull();
+
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CreateTaskCommand(key, "Plan", "study", List.of("Read", "Open"), null, null, List.of(0, 5)));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CreateTaskCommand(key, "Plan", "study", List.of("Read", "Open"), null, null, List.of(2, 721)));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CreateTaskCommand(key, "Plan", "study", List.of("Read", "Open"), null, null, List.of(2)));
+    }
 }

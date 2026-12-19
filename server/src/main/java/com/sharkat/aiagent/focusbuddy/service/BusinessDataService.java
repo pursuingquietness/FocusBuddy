@@ -173,8 +173,13 @@ public final class BusinessDataService {
     private TaskDetails finishTaskCreation(long userId, Task task, CreateTaskCommand command) {
         var steps = new ArrayList<TaskStep>();
         for (int index = 0; index < command.steps().size(); index++) {
-            steps.add(tasks.insertStep(userId, task.id(), index + 1, command.steps().get(index),
-                    command.stepDeadlines().get(index)));
+            Integer estimatedMinutes = command.stepEstimatedMinutes().get(index);
+            var step = estimatedMinutes == null
+                    ? tasks.insertStep(userId, task.id(), index + 1, command.steps().get(index),
+                            command.stepDeadlines().get(index))
+                    : tasks.insertStep(userId, task.id(), index + 1, command.steps().get(index),
+                            command.stepDeadlines().get(index), estimatedMinutes);
+            steps.add(step);
         }
         events.insertTaskCreated(userId, new CreationEventPayload.TaskCreated(1, "TODO", "USER_CONFIRMATION",
                 task.id(), steps.stream().map(TaskStep::id).toList()));

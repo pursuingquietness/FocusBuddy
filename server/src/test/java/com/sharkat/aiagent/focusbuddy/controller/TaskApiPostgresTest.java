@@ -45,8 +45,9 @@ class TaskApiPostgresTest {
     private final ObjectMapper json = new ObjectMapper();
     private static final String INPUT = "{\"title\":\" Prepare meeting \",\"steps\":[\"Read notes\",\"Write slides\"]}";
     private static final String SUGGESTION = """
-            {"title":"Prepare meeting","steps":["Read notes","Write slides"],"suggestedFirstStep":"Read notes",
-             "suggestedTimeboxSeconds":120,"reason":"Small action first","evidenceRecordIds":[]}
+            {"title":"Prepare meeting","steps":["Read notes","Write slides"],"stepEstimatedMinutes":[2,3],
+             "suggestedFirstStep":"Read notes","suggestedTimeboxSeconds":120,
+             "reason":"Small action first","evidenceRecordIds":[]}
             """;
     private final ExecutorService suggestionWorkers = Executors.newFixedThreadPool(2);
     private DriverManagerDataSource dataSource;

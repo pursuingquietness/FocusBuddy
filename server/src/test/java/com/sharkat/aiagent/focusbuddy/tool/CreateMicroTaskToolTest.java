@@ -45,7 +45,7 @@ import static org.mockito.Mockito.*;
 class CreateMicroTaskToolTest {
     private static final String CONTEXT_KEY = "focusbuddy.confirmedTaskCreation";
     private static final UUID KEY = UUID.fromString("c9519c17-a128-4db2-9896-1b31c532eb5b");
-    private static final String INPUT = "{\"title\":\" Prepare meeting \",\"steps\":[\" Read notes \",\"Write slides\"]}";
+    private static final String INPUT = "{\"title\":\" Prepare meeting \",\"steps\":[\" Read notes \",\"Write slides\"],\"stepEstimatedMinutes\":[2,5]}";
     private static final OffsetDateTime TIME = OffsetDateTime.parse("2026-11-01T03:00:00Z");
     private final ObjectMapper json = new ObjectMapper();
     private final CurrentUserProvider identity = mock(CurrentUserProvider.class);
@@ -94,7 +94,8 @@ class CreateMicroTaskToolTest {
     }
 
     private CreateTaskCommand command() {
-        return new CreateTaskCommand(KEY, "Prepare meeting", null, List.of("Read notes", "Write slides"));
+        return new CreateTaskCommand(KEY, "Prepare meeting", null, List.of("Read notes", "Write slides"),
+                null, null, List.of(2, 5));
     }
 
     private TaskCreationConfirmation confirmed(CreateTaskCommand command) {
@@ -115,14 +116,15 @@ class CreateMicroTaskToolTest {
 
     private Task original(CreateTaskCommand command) {
         return new Task(41, 7, command.requestId(), command.fingerprint(), command.title(), command.category(),
-                TaskStatus.TODO, null, 0, TIME, TIME);
+                TaskStatus.TODO, null, 0, TIME, TIME, null, command.estimatedMinutes());
     }
 
     private void successfulInsert() {
         when(tasks.insertIfAbsent(eq(7L), any(), anyString())).thenAnswer(call -> Optional.of(original(call.getArgument(1))));
-        when(tasks.insertStep(eq(7L), eq(41L), anyInt(), anyString(), isNull())).thenAnswer(call -> {
+        when(tasks.insertStep(eq(7L), eq(41L), anyInt(), anyString(), isNull(), any())).thenAnswer(call -> {
             int order = call.getArgument(2);
-            return new TaskStep(10 + order, 41, 7, order, call.getArgument(3), StepStatus.TODO, null, TIME, TIME);
+            return new TaskStep(10 + order, 41, 7, order, call.getArgument(3), StepStatus.TODO, null, TIME, TIME,
+                    null, call.getArgument(5));
         });
     }
 
@@ -132,15 +134,16 @@ class CreateMicroTaskToolTest {
             var tool = callback(ctx);
             var schema = read(tool.getToolDefinition().inputSchema());
             assertThat(schema.path("properties").properties()).extracting(Map.Entry::getKey)
-                    .containsExactlyInAnyOrder("title", "category", "steps", "paths");
+                    .containsExactlyInAnyOrder("title", "category", "steps", "stepEstimatedMinutes", "paths");
             assertThat(schema.path("required")).containsExactlyInAnyOrder(json.getNodeFactory().textNode("title"),
-                    json.getNodeFactory().textNode("steps"));
+                    json.getNodeFactory().textNode("steps"), json.getNodeFactory().textNode("stepEstimatedMinutes"));
             assertThat(schema.path("additionalProperties").asBoolean(true)).isFalse();
             var pathSchema = schema.path("properties").path("paths").path("items");
             assertThat(pathSchema.path("properties").properties()).extracting(Map.Entry::getKey)
-                    .containsExactlyInAnyOrder("label", "approach", "title", "category", "steps");
+                    .containsExactlyInAnyOrder("label", "approach", "title", "category", "steps", "stepEstimatedMinutes");
             assertThat(pathSchema.path("required")).containsExactlyInAnyOrder(json.getNodeFactory().textNode("label"),
-                    json.getNodeFactory().textNode("approach"), json.getNodeFactory().textNode("steps"));
+                    json.getNodeFactory().textNode("approach"), json.getNodeFactory().textNode("steps"),
+                    json.getNodeFactory().textNode("stepEstimatedMinutes"));
             assertThat(pathSchema.path("additionalProperties").asBoolean(true)).isFalse();
             assertThat(tool.getToolMetadata().returnDirect()).isFalse();
         });
@@ -168,12 +171,12 @@ class CreateMicroTaskToolTest {
     void returnsNormalizedPathOptionsAlongsideTheExplicitDefaultCandidate() {
         enabled().run(ctx -> {
             var result = read(callback(ctx).call("""
-                    {"title":" Prepare meeting ","category":" work ","steps":["List topics","Draft an agenda"],"paths":[
-                      {"label":" Agenda first ","approach":" Outline the discussion. ","steps":[" List topics ","Draft an agenda"]},
+                    {"title":" Prepare meeting ","category":" work ","steps":["List topics","Draft an agenda"],"stepEstimatedMinutes":[2,5],"paths":[
+                      {"label":" Agenda first ","approach":" Outline the discussion. ","steps":[" List topics ","Draft an agenda"],"stepEstimatedMinutes":[2,5]},
                       {"label":"Slide rehearsal","approach":"Rehearse with a short deck.","title":" Rehearse meeting ",
-                       "category":" presentation ","steps":["Build slides","Practice aloud"]},
+                       "category":" presentation ","steps":["Build slides","Practice aloud"],"stepEstimatedMinutes":[10,15]},
                       {"label":"Ask participants","approach":"Collect attendee priorities.","title":null,"category":null,
-                       "steps":["Send a question","Summarize replies"]}
+                       "steps":["Send a question","Summarize replies"],"stepEstimatedMinutes":[3,5]}
                     ]}
                     """));
             assertThat(result.path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
@@ -181,16 +184,17 @@ class CreateMicroTaskToolTest {
             assertThat(action.path("paths")).isEqualTo(read("""
                     [
                       {"label":"Agenda first","approach":"Outline the discussion.","title":"Prepare meeting",
-                       "category":"work","steps":["List topics","Draft an agenda"]},
+                       "category":"work","steps":["List topics","Draft an agenda"],"stepEstimatedMinutes":[2,5]},
                       {"label":"Slide rehearsal","approach":"Rehearse with a short deck.","title":"Rehearse meeting",
-                       "category":"presentation","steps":["Build slides","Practice aloud"]},
+                       "category":"presentation","steps":["Build slides","Practice aloud"],"stepEstimatedMinutes":[10,15]},
                       {"label":"Ask participants","approach":"Collect attendee priorities.","title":"Prepare meeting",
-                       "category":"work","steps":["Send a question","Summarize replies"]}
+                       "category":"work","steps":["Send a question","Summarize replies"],"stepEstimatedMinutes":[3,5]}
                     ]
                     """));
             assertThat(action.path("candidate").path("title").asText()).isEqualTo("Prepare meeting");
             assertThat(action.path("candidate").path("category").asText()).isEqualTo("work");
             assertThat(action.path("candidate").path("steps")).isEqualTo(read("[\"List topics\",\"Draft an agenda\"]"));
+            assertThat(action.path("candidate").path("stepEstimatedMinutes")).isEqualTo(read("[2,5]"));
         });
         verifyNoInteractions(users, tasks, sessions, events, transactions);
     }
@@ -202,7 +206,7 @@ class CreateMicroTaskToolTest {
             var result = read(callback(ctx).call("""
                     {"title":" Prepare meeting "%s,"paths":[
                       {"label":"Slides","approach":"Present a draft.","title":"Prepare slides",
-                       "category":" work ","steps":[" Read notes ","Write slides"]}
+                       "category":" work ","steps":[" Read notes ","Write slides"],"stepEstimatedMinutes":[2,5]}
                     ]}
                     """.formatted(rootSteps)));
             assertThat(result.path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
@@ -212,6 +216,7 @@ class CreateMicroTaskToolTest {
             assertThat(candidate.path("category").asText()).isEqualTo("work");
             assertThat(candidate.path("steps")).isEqualTo(read("[\"Read notes\",\"Write slides\"]"))
                     .isEqualTo(action.path("paths").get(0).path("steps"));
+            assertThat(candidate.path("stepEstimatedMinutes")).isEqualTo(read("[2,5]"));
         });
     }
 
@@ -279,20 +284,33 @@ class CreateMicroTaskToolTest {
     }
 
     @Test
-    void fiveStepsAreAllowedAndExistingTextLengthLimitsAreReused() {
+    void fiveStepsAreAllowedAndAiQualityChecksDoNotBlockManualConfirmedEdits() {
+        successfulInsert();
         enabled().run(ctx -> {
             var tool = callback(ctx);
-            var five = json.writeValueAsString(Map.of("title", "x".repeat(200),
-                    "steps", List.of("x".repeat(500), "Two", "Three", "Four", "Five")));
+            var five = json.writeValueAsString(Map.of("title", "整理书桌并清理杂物",
+                    "steps", List.of("扔掉桌面垃圾", "清洗水杯餐具", "书本叠放整齐", "文具放进笔筒", "擦拭桌面灰尘"),
+                    "stepEstimatedMinutes", List.of(2, 3, 5, 2, 3)));
             assertThat(read(tool.call(five)).path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
             for (var invalid : List.of(
-                    Map.of("title", "x".repeat(201), "steps", List.of("One", "Two")),
-                    Map.of("title", "Task", "steps", List.of("x".repeat(501), "Two")),
-                    Map.of("title", "Task", "category", "x".repeat(65), "steps", List.of("One", "Two")))) {
+                    Map.of("title", "超".repeat(25), "steps", List.of("打开文档", "写第一句"), "stepEstimatedMinutes", List.of(2, 3)),
+                    Map.of("title", "任务标题", "steps", List.of("步".repeat(27), "写第二句"), "stepEstimatedMinutes", List.of(2, 3)),
+                    Map.of("title", "任务标题", "steps", List.of("用 2 分钟打开文档", "写第二句"), "stepEstimatedMinutes", List.of(2, 3)),
+                    Map.of("title", "任务标题", "steps", List.of("打开文档", "打开文档"), "stepEstimatedMinutes", List.of(2, 3)),
+                    Map.of("title", "任务标题", "steps", List.of("打开文档", "写第二句")),
+                    Map.of("title", "任务标题", "steps", List.of("打开文档", "写第二句"), "stepEstimatedMinutes", List.of(0, 3)),
+                    Map.of("title", "Task", "category", "x".repeat(65), "steps", List.of("One", "Two"), "stepEstimatedMinutes", List.of(2, 3)))) {
                 assertThat(read(tool.call(json.writeValueAsString(invalid))).path("code").asText()).isEqualTo("INVALID_ARGUMENT");
             }
+
+            // Confirmed manual edits (up to 200/500 chars) are not blocked by AI brevity rules
+            var manualEdited = new CreateTaskCommand(KEY, "手".repeat(200), null,
+                    List.of("步".repeat(500), "Two"), null, null, List.of(2, 5));
+            var manualJson = json.writeValueAsString(Map.of("title", manualEdited.title(),
+                    "steps", manualEdited.steps(), "stepEstimatedMinutes", manualEdited.stepEstimatedMinutes()));
+            var saved = read(tool.call(manualJson, trustedContext(ctx, manualEdited)));
+            assertThat(saved.path("code").asText()).isEqualTo("SAVED");
         });
-        verifyNoInteractions(users, tasks, sessions, events, transactions);
     }
 
     @Test
@@ -315,14 +333,15 @@ class CreateMicroTaskToolTest {
 
     @Test
     void onlyTheDefaultCandidateCanMatchBackendConfirmationWithPathsPresent() {
-        var alternative = new CreateTaskCommand(KEY, "Prepare meeting", null, List.of("List topics", "Draft an agenda"));
+        var alternative = new CreateTaskCommand(KEY, "Prepare meeting", null, List.of("List topics", "Draft an agenda"),
+                null, null, List.of(2, 5));
         successfulInsert();
         enabled().run(ctx -> {
             var tool = callback(ctx);
             String input = """
-                    {"title":"Prepare meeting","steps":["Read notes","Write slides"],"paths":[
-                      {"label":"Agenda","approach":"Outline the discussion.","steps":["List topics","Draft an agenda"]},
-                      {"label":"Slides","approach":"Present a draft.","steps":["Read notes","Write slides"]}
+                    {"title":"Prepare meeting","steps":["Read notes","Write slides"],"stepEstimatedMinutes":[2,5],"paths":[
+                      {"label":"Agenda","approach":"Outline the discussion.","steps":["List topics","Draft an agenda"],"stepEstimatedMinutes":[2,5]},
+                      {"label":"Slides","approach":"Present a draft.","steps":["Read notes","Write slides"],"stepEstimatedMinutes":[2,5]}
                     ]}
                     """;
             var pending = read(tool.call(input, trustedContext(ctx, alternative)));
@@ -391,18 +410,18 @@ class CreateMicroTaskToolTest {
         });
         verify(tasks).insertIfAbsent(7, command(), command().fingerprint());
         verify(events, times(1)).insertTaskCreated(eq(7L), any());
-        verify(tasks, times(2)).insertStep(eq(7L), eq(41L), anyInt(), anyString(), isNull());
+        verify(tasks, times(2)).insertStep(eq(7L), eq(41L), anyInt(), anyString(), isNull(), any());
         verifyNoInteractions(sessions);
     }
 
     @Test
     void sameKeyWithDifferentConfirmedContentStillUsesTheServiceConflictRule() {
-        var changed = new CreateTaskCommand(KEY, "Other", null, command().steps());
+        var changed = new CreateTaskCommand(KEY, "Other", null, command().steps(), null, null, List.of(2, 5));
         when(confirmations.find(7, KEY)).thenReturn(Optional.of(
                 new AgentTaskConfirmationRepository.Committed(KEY, command().fingerprint(), "original", 41, null, null)));
         enabled().run(ctx -> {
             var tool = callback(ctx);
-            var result = read(tool.call("{\"title\":\"Other\",\"steps\":[\"Read notes\",\"Write slides\"]}",
+            var result = read(tool.call("{\"title\":\"Other\",\"steps\":[\"Read notes\",\"Write slides\"],\"stepEstimatedMinutes\":[2,5]}",
                     trustedContext(ctx, changed)));
             assertThat(result.path("code").asText()).isEqualTo("CONFLICT");
             assertThat(result.path("task").isNull()).isTrue();

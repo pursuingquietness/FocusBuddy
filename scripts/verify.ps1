@@ -71,6 +71,10 @@ $groups = @{
         'com.sharkat.aiagent.focusbuddy.service.TaskEventServiceTest'
         'com.sharkat.aiagent.focusbuddy.service.StatisticsServiceTest'
         'com.sharkat.aiagent.focusbuddy.schedule.SchedulePlannerTest'
+        'com.sharkat.aiagent.focusbuddy.schedule.ScheduleServiceScopeTest'
+        'com.sharkat.aiagent.focusbuddy.todayplan.TodayPlanPlannerTest'
+        'com.sharkat.aiagent.focusbuddy.todayplan.TodayPlanServiceTest'
+        'com.sharkat.aiagent.focusbuddy.controller.TodayPlanControllerTest'
         'com.sharkat.aiagent.focusbuddy.dto.FocusBuddyAgentOutputTest'
         'com.sharkat.aiagent.focusbuddy.dto.UserPreferenceWriteRequestTest'
         'com.sharkat.aiagent.focusbuddy.service.FocusTimingTest'
@@ -111,6 +115,7 @@ $groups = @{
         'com.sharkat.aiagent.focusbuddy.controller.TaskApiPostgresTest'
         'com.sharkat.aiagent.focusbuddy.service.FocusSessionPostgresTest'
         'com.sharkat.aiagent.focusbuddy.service.FailureRecoveryPostgresTest'
+        'com.sharkat.aiagent.focusbuddy.todayplan.TodayPlanPostgresTest'
     )
 }
 
@@ -256,9 +261,10 @@ try {
         $nodeReport = Join-Path $resultDirectory 'node-tests.xml'
         Invoke-Checked $NodeCommand @('--test', '--test-reporter=junit', "--test-reporter-destination=$nodeReport",
             'test/contracts.test.js', 'test/routes.test.js', 'test/focusbuddyApi.test.js', 'test/chatStream.test.js',
-            'test/home.test.js', 'test/candidateGuidance.test.js', 'test/draftShelf.test.js', 'test/taskWorkspace.test.js',
+            'test/home.test.js', 'test/candidateGuidance.test.js', 'test/draftShelf.test.js', 'test/taskWorkspace.test.js', 'test/taskConfirmation.test.js',
             'test/tasksProgress.test.js', 'test/taskFeedback.test.js', 'test/focusSession.test.js', 'test/focusImmersive.test.js',
             'test/scheduleWindows.test.js', 'test/scheduleMove.test.js', 'test/scheduleEdit.test.js', 'test/scheduleTime.test.js',
+            'test/scheduleRedesign.test.js', 'test/todayPlan.test.js',
             'test/scheduleReminders.test.js', 'test/scheduleJobs.test.js', 'test/scheduleIssues.test.js', 'test/datePicker.test.js',
             'test/historyModule.test.js', 'test/historyComponents.test.js', 'test/historyReview.test.js',
             'test/preferences.test.js', 'test/account.test.js', 'test/demoRuntime.test.js') 'Frontend Node tests'

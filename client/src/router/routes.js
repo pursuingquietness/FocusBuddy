@@ -19,7 +19,7 @@ export const routes = [
     { path: 'assistant', name: 'focusbuddy-assistant', component: conversationHome, meta: { previewLabel: '首页', title: '首页 - FocusBuddy', conversationHome: true } },
     { path: 'tasks', name: 'focusbuddy-tasks', component: () => import('../views/focusbuddy/Tasks.vue'), meta: { previewLabel: '我的任务', title: '我的任务 - FocusBuddy' } },
     { path: 'tasks/:taskId', name: 'focusbuddy-task', component: () => import('../views/focusbuddy/TaskDetail.vue'), meta: { previewLabel: '我的任务', title: '任务详情 - FocusBuddy' } },
-    { path: 'schedule', name: 'focusbuddy-schedule', component: () => import('../views/focusbuddy/Schedule.vue'), meta: { previewLabel: '每日日程', title: '每日日程 - FocusBuddy' } },
+    { path: 'schedule', name: 'focusbuddy-schedule', component: () => import('../views/focusbuddy/Schedule.vue'), meta: { previewLabel: '今日计划', title: '今日计划 - FocusBuddy' } },
     { path: 'focus', component: () => import('../views/focusbuddy/Focus.vue'), meta: { previewLabel: '专注模式', title: '专注模式 - FocusBuddy' } },
     { path: 'history', name: 'focusbuddy-history', component: () => import('../views/focusbuddy/History.vue'), meta: { previewLabel: '历史记录', title: '历史记录 - FocusBuddy' } },
     { path: 'settings', component: () => import('../views/focusbuddy/Preferences.vue'), meta: { previewLabel: '偏好设置', title: '偏好设置 - FocusBuddy' } },

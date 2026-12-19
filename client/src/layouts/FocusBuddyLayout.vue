@@ -41,7 +41,7 @@ watch(immersive, enabled => { if (enabled) menuOpen.value = false })
 const navigation = [
   { label: '首页', icon: 'grid', path: base },
   { label: '我的任务', icon: 'tasks', path: base + '/tasks' },
-  { label: '每日日程', icon: 'calendar', path: base + '/schedule' },
+  { label: '今日计划', icon: 'calendar', path: base + '/schedule' },
   { label: '专注模式', icon: 'timer', path: base + '/focus' },
   { label: '历史记录', icon: 'history', path: base + '/history' }
 ]

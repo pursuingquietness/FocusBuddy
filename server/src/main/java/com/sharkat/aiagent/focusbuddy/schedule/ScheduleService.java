@@ -112,21 +112,24 @@ public class ScheduleService {
             throw invalid("缺少日程生成操作或版本。");
         }
         Long feedback = feedbackId(change);
+        var rawSelected = parseSelectedTaskIds(change, feedback);
         long userId = activeUser();
-        byte[] requestDigest = sha256(fingerprint(Arrays.asList("schedule-request:v2", date, change.zone(),
+        var requestParts = Arrays.asList("schedule-request:v2", date, change.zone(),
                 change.version(), change.basis(), feedback, Boolean.TRUE.equals(change.ai()), forceNew,
-                change.windows(), change.blocks())));
+                change.windows(), change.blocks());
+        byte[] requestDigest = sha256(scopedFingerprint(requestParts, rawSelected));
         UUID hint = requestId == null ? null : coordinator.findHint(userId, requestId, null, false);
         StartPlan start;
         try {
-            start = jobTx.execute(status -> prepareSubmission(userId, date, change, requestId, feedback, forceNew, requestDigest, hint));
+            start = jobTx.execute(status -> prepareSubmission(userId, date, change, requestId, feedback,
+                    rawSelected, forceNew, requestDigest, hint));
         } catch (AiJobCoordinator.RequestKeyUnavailable unavailable) {
             throw new BusinessDataException(NOT_FOUND);
         }
         if (start == null) {
             // Eligibility checks already ran. The fallback must not enter the legacy paid path.
             var rules = new Change(change.action(), change.version(), change.basis(), change.zone(), change.windows(),
-                    change.blocks(), false, change.feedbackEventId());
+                    change.blocks(), false, change.feedbackEventId(), change.selectedTaskIds());
             return new ScheduleGenerationJob.Submission(null, change(date, rules));
         }
         var registration = start.registration();
@@ -140,7 +143,7 @@ public class ScheduleService {
     }
 
     private StartPlan prepareSubmission(long userId, LocalDate date, Change change, UUID requestId, Long feedback,
-                                        boolean forceNew, byte[] requestDigest, UUID hint) {
+                                        List<Long> rawSelected, boolean forceNew, byte[] requestDigest, UUID hint) {
         if (users.findActiveByIdForNoKeyUpdate(userId).isEmpty()) throw new BusinessDataException(FORBIDDEN);
         var existing = requestId == null ? null : jobs.find(userId, requestId).orElse(null);
         if (existing != null) {
@@ -157,16 +160,17 @@ public class ScheduleService {
         var current = checked(userId, date, change);
         var evidence = feedback == null ? null : history.findNotStartedFeedbackEvidence(feedback)
                 .orElseThrow(() -> new BusinessDataException(NOT_FOUND));
-        var candidate = generation(current, evidence);
+        var selectedIds = resolveSelectedTaskIds(current, rawSelected);
+        var candidate = generation(current, evidence, selectedIds);
         if (!jobModelAvailable(change) || !"ELIGIBLE".equals(modelEligibility(change, candidate))) {
             return replay(existing);
         }
         if (requestId == null) throw invalid("日程 AI 作业需要请求键。");
 
-        var effective = effectiveInput(candidate, evidence);
+        var effective = effectiveInput(candidate, evidence, selectedIds);
         if (effective.windows().isEmpty()) return replay(existing);
         var input = modelInput(effective);
-        String basis = executionBasis(current, candidate, evidence);
+        String basis = executionBasis(current, candidate, evidence, selectedIds);
         var provider = model.inputConfiguration(json).add(jobSettings.endpoint()).add(jobSettings.workspace());
         byte[] inputDigest = sha256(fingerprint(List.of("schedule-input:v1", userId, date, change.version(), basis, input, provider)));
         var request = new Request(userId, requestId, SCHEDULE_GENERATE, requestDigest, inputDigest, forceNew, date, feedback);
@@ -185,7 +189,7 @@ public class ScheduleService {
         return new StartPlan(new Registration(execution.id(), execution.generation(), Start.REPLAY), null, null, null);
     }
 
-    private Generation effectiveInput(Generation plan, NotStartedFeedbackEvidence feedback) {
+    private Generation effectiveInput(Generation plan, NotStartedFeedbackEvidence feedback, List<Long> selectedIds) {
         var snapshot = plan.current();
         var earliest = snapshot.earliest();
         var minute = earliest.truncatedTo(ChronoUnit.MINUTES);
@@ -197,12 +201,21 @@ public class ScheduleService {
         var adjusted = new Snapshot(snapshot.userId(), snapshot.date(), snapshot.day(), snapshot.choices(), snapshot.catalog(),
                 snapshot.order(), snapshot.confirmed(), snapshot.locked(), snapshot.carryovers(), snapshot.basis(),
                 modelEarliest, snapshot.feedback());
-        return generation(adjusted, feedback);
+        return generation(adjusted, feedback, selectedIds);
     }
 
-    private String executionBasis(Snapshot current, Generation candidate, NotStartedFeedbackEvidence evidence) {
-        return fingerprint(Arrays.asList(current.basis(), current.day().draft(), current.confirmed(), current.locked(),
-                current.carryovers(), candidate.fixed(), candidate.order(), candidate.fallback().feedbackTarget(), evidence));
+    private String executionBasis(Snapshot current, Generation candidate, NotStartedFeedbackEvidence evidence,
+                                  List<Long> selectedIds) {
+        return scopedFingerprint(Arrays.asList(current.basis(), current.day().draft(), current.confirmed(), current.locked(),
+                current.carryovers(), candidate.fixed(), candidate.order(), candidate.fallback().feedbackTarget(), evidence), selectedIds);
+    }
+
+    private String scopedFingerprint(List<?> parts, List<Long> selectedIds) {
+        if (selectedIds == null) return fingerprint(parts);
+        var scoped = new ArrayList<Object>(parts);
+        scoped.add("selectedTaskIds");
+        scoped.add(selectedIds);
+        return fingerprint(scoped);
     }
 
     private void executeSchedule(LocalDate date, Change change, StartPlan plan) {
@@ -252,8 +265,9 @@ public class ScheduleService {
         var feedbackId = plan.request().feedbackEventId();
         var evidence = feedbackId == null ? null : history.findNotStartedFeedbackEvidence(feedbackId)
                 .orElseThrow(() -> new BusinessDataException(CONFLICT));
-        var latest = generation(current, evidence);
-        if (!plan.basis().equals(executionBasis(current, latest, evidence))) throw new BusinessDataException(CONFLICT);
+        var selectedIds = resolveSelectedTaskIds(current, parseSelectedTaskIds(change, feedbackId));
+        var latest = generation(current, evidence, selectedIds);
+        if (!plan.basis().equals(executionBasis(current, latest, evidence, selectedIds))) throw new BusinessDataException(CONFLICT);
         var trace = new GenerationTrace();
         var draft = parseModel(modelResult.output(), latest, trace);
         long version = current.day().version() + 1;
@@ -281,6 +295,8 @@ public class ScheduleService {
     }
 
     private boolean draftVisible(long userId, Draft draft) {
+        if (draft.selectedTaskIds() != null && !draft.selectedTaskIds().stream()
+                .allMatch(taskId -> tasks.findById(userId, taskId).isPresent())) return false;
         if (draft.feedback() != null && history.findNotStartedFeedbackEvidence(draft.feedback().eventId())
                 .filter(draft.feedback()::equals).isEmpty()) return false;
         return Stream.concat(draft.blocks().stream().map(Block::ref), Stream.of(draft.feedbackTarget()))
@@ -312,6 +328,7 @@ public class ScheduleService {
         if (change == null || change.action() == null || change.version() == null) throw invalid("缺少日程操作或版本。");
         var feedbackId = feedbackId(change);
         if (change.action() == Action.GENERATE) return generate(date, change, feedbackId);
+        parseSelectedTaskIds(change, feedbackId);
         return tx.execute(status -> {
             var current = checked(lockUser(), date, change);
             var old = current.day();
@@ -321,10 +338,13 @@ public class ScheduleService {
             Day next = switch (change.action()) {
                 case WINDOWS -> new Day(version, old.zone(), windows(date, zone(old.zone()), change.windows()),
                         old.draft(), old.confirmedBasis(), null);
-                case EDIT -> new Day(version, old.zone(), old.windows(),
-                        new Draft(requestBasis(current), Source.MANUAL, editedBlocks(current, change.blocks()), feedback,
-                                feedback == null ? null : old.draft().feedbackTarget()),
-                        old.confirmedBasis(), null);
+                case EDIT -> {
+                    var selectedScope = feedback != null || old.draft() == null ? null : old.draft().selectedTaskIds();
+                    yield new Day(version, old.zone(), old.windows(),
+                            new Draft(requestBasis(current), Source.MANUAL, editedBlocks(current, change.blocks()), feedback,
+                                    feedback == null ? null : old.draft().feedbackTarget(), selectedScope),
+                            old.confirmedBasis(), null);
+                }
                 case CONFIRM -> {
                     var confirmed = editedBlocks(current, change.blocks());
                     save(current, new Day(version, old.zone(), old.windows(), null, current.basis(), null));
@@ -364,6 +384,44 @@ public class ScheduleService {
         return id.longValue();
     }
 
+    private static List<Long> parseSelectedTaskIds(Change change, Long feedbackId) {
+        var node = change.selectedTaskIds();
+        if (node == null || node.isNull()) return null;
+        if (change.action() != Action.GENERATE) throw invalid("任务选择范围仅用于常规生成日程。");
+        if (feedbackId != null) throw invalid("按反馈补排不支持指定多任务选择范围。");
+        if (!node.isArray() || node.isEmpty()) throw invalid("请至少选择一项可安排任务。");
+        var ids = new TreeSet<Long>();
+        for (var el : node) {
+            if (!el.isIntegralNumber() || !el.canConvertToLong() || el.longValue() <= 0) {
+                throw invalid("所选任务编号无效。");
+            }
+            ids.add(el.longValue());
+        }
+        return List.copyOf(ids);
+    }
+
+    private static List<Long> resolveSelectedTaskIds(Snapshot current, List<Long> rawSelectedIds) {
+        if (rawSelectedIds == null) return null;
+        var remaining = new HashSet<>(rawSelectedIds);
+        var eligible = new HashSet<Long>();
+        for (var item : current.order()) {
+            if (item.eligible()) eligible.add(item.ref().taskId());
+        }
+        var selected = new ArrayList<Long>();
+        for (var choice : current.choices()) {
+            long id = choice.task().ref().taskId();
+            if (choice.task().eligible() && eligible.contains(id) && remaining.remove(id)) selected.add(id);
+        }
+        if (!remaining.isEmpty()) throw invalid("所选任务不存在、无权访问或当前不可安排。");
+        return List.copyOf(selected);
+    }
+
+    private static List<Item> scopedOrder(Snapshot current, List<Long> selectedTaskIds) {
+        if (selectedTaskIds == null) return current.order();
+        var selected = new HashSet<>(selectedTaskIds);
+        return current.order().stream().filter(item -> selected.contains(item.ref().taskId())).toList();
+    }
+
     private View generate(LocalDate date, Change change, Long feedbackId) {
         var trace = new GenerationTrace();
         try {
@@ -394,15 +452,17 @@ public class ScheduleService {
     }
 
     private View generate(LocalDate date, Change change, Long feedbackId, GenerationTrace trace) {
+        var rawSelected = parseSelectedTaskIds(change, feedbackId);
         var initial = tx.execute(status -> {
             var current = checked(lockUser(), date, change);
             var feedback = feedbackId == null ? null : history.findNotStartedFeedbackEvidence(feedbackId)
                     .orElseThrow(() -> new BusinessDataException(NOT_FOUND));
-            var plan = generation(current, feedback);
+            var selectedIds = resolveSelectedTaskIds(current, rawSelected);
+            var plan = generation(current, feedback, selectedIds);
             trace.modelStatus = modelEligibility(change, plan);
             if ("ELIGIBLE".equals(trace.modelStatus)) {
                 // Requests that pass the same optimistic version check share a group until they finish.
-                trace.generationKey = fingerprint(List.of(change.version(), change.basis()));
+                trace.generationKey = scopedFingerprint(List.of(change.version(), change.basis()), selectedIds);
                 trace.concurrent = inFlight.compute(trace.generationKey, (key, group) -> {
                     var active = group == null ? new ConcurrentGeneration() : group;
                     active.requests++;
@@ -433,7 +493,8 @@ public class ScheduleService {
                 throw new BusinessDataException(CONFLICT);
             }
             trace.phase = "MODEL_VALIDATION";
-            Draft draft = parseModel(proposal, generation(current, feedback), trace);
+            var selectedIds = resolveSelectedTaskIds(current, rawSelected);
+            Draft draft = parseModel(proposal, generation(current, feedback, selectedIds), trace);
             trace.phase = "DRAFT_SAVE";
             var old = current.day();
             save(current, new Day(old.version() + 1, old.zone(), old.windows(), draft, old.confirmedBasis(), null));
@@ -455,10 +516,11 @@ public class ScheduleService {
         return "ELIGIBLE";
     }
 
-    private Generation generation(Snapshot current, NotStartedFeedbackEvidence feedback) {
+    private Generation generation(Snapshot current, NotStartedFeedbackEvidence feedback, List<Long> selectedIds) {
         if (feedback == null) {
             var fixed = fixed(current, current.day().draft());
-            return new Generation(current, current.order(), current.day().windows(), fixed, rules(current, fixed));
+            return new Generation(current, scopedOrder(current, selectedIds), current.day().windows(), fixed,
+                    rules(current, fixed, selectedIds));
         }
 
         requireFreshFeedbackDraft(current);
@@ -648,16 +710,17 @@ public class ScheduleService {
         // A feedback draft must be explicitly regenerated or discarded when its inputs change.
         if (draftFeedback(day) == null && !current.basis().equals(day.dismissedBasis())) {
             if (draft != null && !current.basis().equals(draft.basis())) {
-                var computed = rules(current, fixed(current, draft));
+                var computed = rules(current, fixed(current, draft), draft.selectedTaskIds());
                 if (draft.source() == Source.MANUAL) update = computed;
                 else draft = computed;
             } else if (draft == null && day.confirmedBasis() != null && !day.confirmedBasis().equals(current.basis())) {
-                update = rules(current, fixed(current, null));
+                update = rules(current, fixed(current, null), null);
             }
         }
         var proposed = update != null ? update.blocks() : draft != null ? draft.blocks() : current.confirmed();
         var placed = Stream.concat(proposed.stream(), current.carryovers().stream()).toList();
-        var unplanned = current.order().stream()
+        var activeScope = update != null ? update.selectedTaskIds() : draft != null ? draft.selectedTaskIds() : null;
+        var unplanned = scopedOrder(current, activeScope).stream()
                 .filter(item -> placed.stream().noneMatch(block -> duplicates(item.ref(), block.ref())))
                 .map(item -> new Unplanned(item.ref(), reason(item, current))).toList();
         var conflicts = Stream.concat(current.confirmed().stream(), draft == null ? Stream.empty() : draft.blocks().stream())
@@ -701,11 +764,11 @@ public class ScheduleService {
         return fixed;
     }
 
-    private static Draft rules(Snapshot current, List<Block> fixed) {
+    private static Draft rules(Snapshot current, List<Block> fixed, List<Long> selectedTaskIds) {
         var occupied = Stream.concat(fixed.stream(), current.carryovers().stream()).toList();
-        var blocks = place(current.order(), current.day().windows(), occupied, current.earliest(),
+        var blocks = place(scopedOrder(current, selectedTaskIds), current.day().windows(), occupied, current.earliest(),
                 MAX_BLOCKS - fixed.size()).stream().filter(block -> !current.carryovers().contains(block)).toList();
-        return new Draft(current.basis(), Source.RULES, blocks);
+        return new Draft(current.basis(), Source.RULES, blocks, null, null, selectedTaskIds);
     }
 
     private static List<Block> validateBlocks(Snapshot current, List<Block> blocks) {
@@ -811,7 +874,8 @@ public class ScheduleService {
             if (fallback.blocks().stream().map(Block::ref).filter(Objects::nonNull)
                     .anyMatch(ref -> !offered.contains(ref))) return fallback;
             trace.validation = "ACCEPTED";
-            return new Draft(fallback.basis(), Source.QWEN, validated, fallback.feedback(), fallback.feedbackTarget());
+            return new Draft(fallback.basis(), Source.QWEN, validated, fallback.feedback(), fallback.feedbackTarget(),
+                    fallback.selectedTaskIds());
         } catch (JsonProcessingException | IllegalArgumentException | DateTimeException failure) {
             return fallback;
         }

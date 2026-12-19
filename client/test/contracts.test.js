@@ -177,11 +177,16 @@ test('client operations match Spring methods, paths and request headers', async 
     chat: [{ message: 'x' }, { requestId: key }], getChatJob: [key],
     getSchedule: [date, 'UTC'], getScheduleReminders: [], setScheduleReminderLead: [5],
     changeScheduleReminder: [1, {}], changeSchedule: [date, {}], submitScheduleGeneration: [date, {}, key],
-    getScheduleGeneration: [key], setScheduleEstimate: [date, 'UTC', {}]
+    getScheduleGeneration: [key], setScheduleEstimate: [date, 'UTC', {}],
+    getTodayPlan: [date, 'UTC'], generateTodayPlan: [date, {}, key],
+    adjustTodayPlan: [date, {}, key], reorderTodayPlan: [date, {}],
+    confirmTodayPlan: [date, {}, key], discardTodayPlan: [date, {}],
+    setTodayPlanEstimate: [date, 'UTC', {}]
   }
   assert.deepEqual(Object.keys(api).sort(), [...Object.keys(cases), 'chatStream'].sort())
   assert.ok(routes.has('POST /focusbuddy/chat/stream')) // fetch tested in focusbuddyApi.test.js
-  const keyed = ['createTask', 'startSession', 'reportFeedback', 'submitSuggestionJob', 'chat', 'submitScheduleGeneration']
+  const keyed = ['createTask', 'startSession', 'reportFeedback', 'submitSuggestionJob', 'chat', 'submitScheduleGeneration',
+    'generateTodayPlan', 'adjustTodayPlan', 'confirmTodayPlan']
   for (const [name, args] of [...Object.entries(cases), ['setDeadline', [1, null, null]],
     ...['resume', 'end', 'cancel'].map(action => ['changeSession', [1, action]])]) {
     calls.length = 0

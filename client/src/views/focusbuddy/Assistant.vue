@@ -5,7 +5,7 @@ import { LOCAL_OPTIONS } from '../../composables/localOptions.js'
 import Workspace from './Workspace.vue'
 import CompanionOrb from '../../components/focusbuddy/CompanionOrb.vue'
 import { PanelRight, MessageCirclePlus, NotebookPen } from 'lucide-vue-next'
-import { computed, nextTick, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { statusLabels, formatTaskDate } from '../../constants/focusbuddy.js'
 import HistoryReference from '../../components/focusbuddy/HistoryReference.vue'
@@ -16,7 +16,7 @@ import { afterDeadline } from '../../constants/taskDeadlines.js'
 import { claimWorkspaceAutoSend } from '../../composables/taskWorkspace.js'
 import { useTaskWorkspace } from '../../composables/useTaskWorkspace.js'
 import { useFocusSession } from '../../composables/useFocusSession.js'
-import { analyzeCandidateTime } from '../../constants/candidateGuidance.js'
+import { analyzeCandidateTime, summarizeStepEstimates } from '../../constants/candidateGuidance.js'
 import { isActiveSession } from '../../constants/focusbuddy.js'
 import { helpLabel, helpTarget } from '../../composables/taskHelp.js'
 import api from '../../api/focusbuddy.js'
@@ -80,8 +80,243 @@ const guidance = computed(() => analyzeCandidateTime(state.draft, {
 const launchBusy = ref(false)
 const activeConflictPrompt = ref(false)
 const savedLaunchNotice = ref(null)
-watch(() => state.activeQueueId, () => { activeConflictPrompt.value = false })
-watch(() => state.user?.id, () => { savedLaunchNotice.value = null })
+const editingTitle = ref(false)
+const titleDraft = ref('')
+const titleInput = ref(null)
+const editingStepIndex = ref(null)
+const stepDraft = ref('')
+const editingEstimateIndex = ref(null)
+const estimateDraft = ref('')
+const estimateError = ref('')
+const estimateInput = ref(null)
+const stepMenuIndex = ref(null)
+const stepDeadlineIndex = ref(null)
+const bottomMenuOpen = ref(false)
+const taskDeadlineOpen = ref(false)
+const savedMoreOpen = ref(false)
+const estimatePresets = [2, 5, 10, 15]
+
+function closeAllMenus() {
+  stepMenuIndex.value = null
+  bottomMenuOpen.value = false
+  savedMoreOpen.value = false
+}
+
+function resetInlineEditors() {
+  editingTitle.value = false
+  editingStepIndex.value = null
+  editingEstimateIndex.value = null
+  estimateError.value = ''
+  stepDeadlineIndex.value = null
+  taskDeadlineOpen.value = false
+  closeAllMenus()
+}
+
+watch(() => [state.activeQueueId, activeItem.value?.selectedPathIndex], () => {
+  activeConflictPrompt.value = false
+  resetInlineEditors()
+})
+watch(() => state.user?.id, () => {
+  savedLaunchNotice.value = null
+  resetInlineEditors()
+})
+function onGlobalKeydown(event) {
+  if (event.key === 'Escape' && (stepMenuIndex.value !== null || bottomMenuOpen.value || savedMoreOpen.value)) {
+    closeAllMenus()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('click', closeAllMenus)
+  window.addEventListener('keydown', onGlobalKeydown)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('click', closeAllMenus)
+  window.removeEventListener('keydown', onGlobalKeydown)
+})
+
+const stepEstimate = index => {
+  const value = state.draft.stepEstimatedMinutes?.[index]
+  return Number.isSafeInteger(value) && value >= 1 && value <= 720 ? value : null
+}
+
+async function startTitleEdit() {
+  if (locked.value) return
+  closeAllMenus()
+  titleDraft.value = state.draft.title
+  editingTitle.value = true
+  await nextTick()
+  titleInput.value?.focus()
+  titleInput.value?.select()
+}
+
+function commitTitleEdit() {
+  if (!editingTitle.value) return
+  state.draft.title = titleDraft.value
+  editingTitle.value = false
+  workspace.persistAssistantSession()
+}
+
+function cancelTitleEdit() {
+  editingTitle.value = false
+  titleDraft.value = state.draft.title
+}
+
+function onTitleKeydown(event) {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    commitTitleEdit()
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelTitleEdit()
+  }
+}
+
+async function startStepEdit(index) {
+  if (locked.value) return
+  closeAllMenus()
+  stepDraft.value = state.draft.steps[index] ?? ''
+  editingStepIndex.value = index
+  await nextTick()
+  const el = document.getElementById('task-step-' + index)
+  el?.focus()
+  if (el) sizeStep(el)
+}
+
+function commitStepEdit(index) {
+  if (editingStepIndex.value !== index) return
+  state.draft.steps[index] = stepDraft.value
+  editingStepIndex.value = null
+  workspace.persistAssistantSession()
+}
+
+function cancelStepEdit() {
+  editingStepIndex.value = null
+}
+
+function onStepKeydown(event, index) {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault()
+    commitStepEdit(index)
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelStepEdit()
+  }
+}
+
+async function startEstimateEdit(index) {
+  if (locked.value) return
+  closeAllMenus()
+  const current = stepEstimate(index)
+  estimateDraft.value = current == null ? '' : String(current)
+  estimateError.value = ''
+  editingEstimateIndex.value = index
+  await nextTick()
+  const inputEl = Array.isArray(estimateInput.value) ? estimateInput.value[0] : estimateInput.value
+  inputEl?.focus()
+  inputEl?.select()
+}
+
+function commitEstimateEdit(index, explicitValue = undefined) {
+  if (editingEstimateIndex.value !== index) return true
+  const raw = explicitValue === undefined ? String(estimateDraft.value ?? '').trim() : explicitValue
+  if (raw === '' || raw === null) {
+    workspace.setDraftStepEstimate(index, null)
+    estimateError.value = ''
+    editingEstimateIndex.value = null
+    return true
+  }
+  const num = Number(raw)
+  if (!Number.isInteger(num) || num < 1 || num > 720) {
+    estimateError.value = '请输入 1–720 的整数分钟'
+    return false
+  }
+  workspace.setDraftStepEstimate(index, num)
+  estimateError.value = ''
+  editingEstimateIndex.value = null
+  return true
+}
+
+function cancelEstimateEdit() {
+  estimateError.value = ''
+  editingEstimateIndex.value = null
+}
+
+function onEstimateKeydown(event, index) {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    commitEstimateEdit(index)
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelEstimateEdit()
+  }
+}
+
+function toggleStepMenu(index) {
+  bottomMenuOpen.value = false
+  savedMoreOpen.value = false
+  stepMenuIndex.value = stepMenuIndex.value === index ? null : index
+}
+
+function openStepDeadline(index) {
+  stepMenuIndex.value = null
+  stepDeadlineIndex.value = stepDeadlineIndex.value === index ? null : index
+}
+
+function clearStepDeadline(index) {
+  stepMenuIndex.value = null
+  workspace.setDraftStepDeadline(index, null)
+  if (stepDeadlineIndex.value === index) stepDeadlineIndex.value = null
+}
+
+function removeStepFromMenu(index) {
+  stepMenuIndex.value = null
+  if (editingStepIndex.value === index) editingStepIndex.value = null
+  if (editingEstimateIndex.value === index) editingEstimateIndex.value = null
+  if (stepDeadlineIndex.value === index) stepDeadlineIndex.value = null
+  workspace.removeStep(index)
+}
+
+async function onAddStep() {
+  if (locked.value || state.draft.steps.length >= 5) return
+  flushInlineEditors()
+  workspace.addStep()
+  const newIndex = state.draft.steps.length - 1
+  await startStepEdit(newIndex)
+}
+
+function flushInlineEditors() {
+  if (editingTitle.value) commitTitleEdit()
+  if (editingStepIndex.value !== null) commitStepEdit(editingStepIndex.value)
+  if (editingEstimateIndex.value !== null) {
+    if (!commitEstimateEdit(editingEstimateIndex.value)) return false
+  }
+  return true
+}
+
+async function confirmTaskAction() {
+  if (!flushInlineEditors()) return
+  closeAllMenus()
+  if (checkedCount.value > 1) {
+    if (maySaveChecked.value) await workspace.confirmSelected()
+  } else if (maySave.value) {
+    await workspace.confirm()
+  }
+}
+
+const savedCardTitle = computed(() => activeItem.value?.savedTask?.title || state.draft.title.trim() || '未命名任务')
+const savedCardStepCount = computed(() => activeItem.value?.savedTask?.steps?.length ?? state.draft.steps.length)
+const savedCardTotalMinutes = computed(() => {
+  const savedSteps = activeItem.value?.savedTask?.steps
+  if (Array.isArray(savedSteps) && savedSteps.length) {
+    const summary = summarizeStepEstimates(savedSteps.map(step => step.estimatedMinutes ?? null), savedSteps.length)
+    return summary.totalMinutes
+  }
+  return summarizeStepEstimates(state.draft.stepEstimatedMinutes, state.draft.steps.length).totalMinutes
+})
 const savedQueueCount = computed(() => state.candidateQueue.filter(item => item.status === 'saved').length)
 const locked = computed(() => launchBusy.value || !state.user || !!state.busy || !!state.pending || state.recoveryError)
 const maySave = computed(() => !launchBusy.value && !!state.user && !state.busy && state.online && !state.recoveryError && isPending(activeItem.value))
@@ -202,35 +437,71 @@ const detailRoute = taskId => ({ name: 'focusbuddy-task', params: { taskId } })
 let leftPage = false
 onBeforeUnmount(() => { leftPage = true })
 
-function launchDuration(item) {
-  const seconds = item.suggestionMeta?.suggestedTimeboxSeconds
-  if (!Number.isFinite(seconds)) return item.source === 'suggestion' || item.suggestionMeta ? 120 : 1500
-  return Math.max(60, Math.min(7200, Math.round(seconds)))
+function launchDuration(item, firstStep = null) {
+  const est = firstStep?.estimatedMinutes
+  if (Number.isSafeInteger(est) && est >= 1) {
+    if (est > 120) return { overLimitMinutes: est, durationSeconds: null }
+    return { overLimitMinutes: null, durationSeconds: est * 60 }
+  }
+  const draftFirst = item?.paths?.[item.selectedPathIndex]?.draft?.stepEstimatedMinutes?.[0]
+  if (Number.isSafeInteger(draftFirst) && draftFirst >= 1) {
+    if (draftFirst > 120) return { overLimitMinutes: draftFirst, durationSeconds: null }
+    return { overLimitMinutes: null, durationSeconds: draftFirst * 60 }
+  }
+  const seconds = item?.suggestionMeta?.suggestedTimeboxSeconds
+  if (Number.isFinite(seconds)) {
+    return { overLimitMinutes: null, durationSeconds: Math.max(60, Math.min(7200, Math.round(seconds))) }
+  }
+  return { overLimitMinutes: null, durationSeconds: (local?.state?.minutes || 15) * 60 }
 }
 
-function saveAndStartFocus() {
-  if (locked.value || !maySave.value) return
-  if (isActiveSession(focus.session) || focus.pendingStart) {
+async function startFocusFromSaved(item) {
+  if (locked.value || !item?.savedTaskId) return
+  closeAllMenus()
+  const taskId = String(item.savedTaskId)
+  if (focus.pendingStart) {
+    if (String(focus.pendingStart.taskId) === taskId) {
+      return retryLaunch({ savedId: taskId, task: item.savedTask, title: savedCardTitle.value }, false)
+    }
     activeConflictPrompt.value = true
     return
   }
-  return saveAndLaunch(false)
-}
-
-function saveAndDirectDo() {
-  return saveAndLaunch(true)
-}
-
-async function saveAndLaunch(direct) {
-  if (locked.value || !maySave.value) return
-  const item = activeItem.value
-  const durationSeconds = launchDuration(item)
+  if (isActiveSession(focus.session)) {
+    if (String(focus.session.taskId) === taskId) {
+      await router.push('/focusbuddy/focus')
+      return
+    }
+    activeConflictPrompt.value = true
+    return
+  }
   activeConflictPrompt.value = false
   launchBusy.value = true
   try {
-    const saved = await workspace.confirm()
-    if (!saved?.savedId || leftPage) return
-    await launchSaved({ ...saved, durationSeconds, title: item.paths[item.selectedPathIndex].draft.title }, direct)
+    const task = item.savedTask ?? await api.getTask(item.savedTaskId)
+    if (leftPage || !state.user || !state.candidateQueue.some(entry => entry.savedTaskId === taskId)) return
+    if (String(task?.id) !== taskId || !Array.isArray(task.steps)) {
+      savedLaunchNotice.value = { savedId: taskId, title: savedCardTitle.value, reason: '任务详情暂不可用，请稍后重试。', direct: false }
+      return
+    }
+    item.savedTask = task
+    const firstStep = task.steps.filter(step => step.status === 'TODO').sort((a, b) => a.stepOrder - b.stepOrder)[0]
+    const resolved = launchDuration(item, firstStep)
+    if (resolved.overLimitMinutes != null) {
+      await router.push({
+        path: '/focusbuddy/focus',
+        query: {
+          taskId,
+          ...(firstStep ? { stepId: String(firstStep.id) } : {}),
+          minutes: String(resolved.overLimitMinutes)
+        }
+      })
+      return
+    }
+    await launchSaved({ savedId: taskId, task, durationSeconds: resolved.durationSeconds, title: task.title }, false)
+  } catch {
+    if (!leftPage && state.user) {
+      savedLaunchNotice.value = { savedId: taskId, title: savedCardTitle.value, reason: '暂时无法读取任务详情，请稍后重试。', direct: false }
+    }
   } finally {
     launchBusy.value = false
   }
@@ -659,7 +930,7 @@ function formatTokenUsage(trace) {
         </section>
 
         <section id="focused-task-editor" class="fp-panel fp-draft" aria-labelledby="candidate-heading">
-          <div class="fp-panel-heading"><h2 id="candidate-heading">聚焦编辑区</h2><span v-if="state.pending" class="fb-badge">保存结果待确认</span></div>
+          <div class="fp-panel-heading"><h2 id="candidate-heading">任务确认</h2><span v-if="state.pending" class="fb-badge">保存结果待确认</span></div>
           <div v-if="state.candidateDecision" class="home-guidance" role="status">
             <strong>新版「{{ state.candidateDecision.incomingTitle }}」要替换「{{ state.candidateDecision.targetTitle }}」吗？</strong>
             <p>替换只会取消勾选旧稿，手动编辑仍会保留。</p>
@@ -681,38 +952,84 @@ function formatTokenUsage(trace) {
               <RouterLink class="fb-link" :to="detailRoute(savedLaunchNotice.savedId)">查看任务详情</RouterLink>
             </div>
           </div>
-          <p v-if="!activeItem" class="fp-caption">从队列选择一项任务开始编辑。</p>
-          <template v-else-if="activeItem.status === 'saved'">
-            <h3 class="fp-detail-title">{{ state.draft.title }}</h3>
-            <p v-if="activePath.label" class="fp-caption">{{ activePath.label }} · {{ activePath.approach }}</p>
-            <p v-if="state.draft.deadlineAt" class="fp-caption">任务截止时间 {{ formatTaskDate(state.draft.deadlineAt) }}</p>
-            <ol class="fp-candidate-steps">
-              <li v-for="(step, index) in state.draft.steps" :key="index">
-                {{ step }}<small v-if="state.draft.stepDeadlines?.[index]" class="fp-caption"> · {{ formatTaskDate(state.draft.stepDeadlines[index]) }}</small>
-              </li>
-            </ol>
-            <div class="fp-actions">
-              <RouterLink class="fb-button fb-button-secondary" :to="detailRoute(activeItem.savedTaskId)">查看任务详情</RouterLink>
-              <button type="button" class="fb-button fb-button-secondary" :disabled="locked"
-                @click="retryLaunch({ savedId: activeItem.savedTaskId, task: activeItem.savedTask, title: state.draft.title }, true)">直接做（不计时）</button>
-              <RouterLink class="fb-button fb-button-primary" :to="{ path: '/focusbuddy/focus', query: {
-                taskId: activeItem.savedTaskId, first: '1', minutes: activeItem.suggestionMeta ? String(activeItem.suggestionMeta.suggestedTimeboxSeconds / 60) : undefined
-              } }">开始专注</RouterLink>
-              <RouterLink class="fb-button" :to="{ name: 'focusbuddy-schedule', query: { taskId: activeItem.savedTaskId } }">前往今日日程</RouterLink>
-              <button v-if="pendingItems.length" class="fb-button fb-button-secondary" type="button" :disabled="locked"
-                @click="workspace.selectQueueItem(pendingItems[0].id)">编辑下一个待确认任务</button>
+          <div v-if="state.batchSavedResult && state.batchSavedResult.items?.length > 1" class="fp-result-card">
+            <div class="fp-result-status">
+              <WorkspaceIcon name="checkCircle" />
+              <span>已保存 {{ state.batchSavedResult.items.length }} 个任务</span>
             </div>
-          </template>
+            <ul class="fp-batch-saved-list">
+              <li v-for="savedItem in state.batchSavedResult.items" :key="savedItem.id">
+                <strong>{{ savedItem.title }}</strong>
+                <span class="fp-result-meta">
+                  {{ savedItem.stepCount }} 个步骤<template v-if="savedItem.totalMinutes != null"> · 预计 {{ savedItem.totalMinutes }} 分钟</template>
+                </span>
+              </li>
+            </ul>
+            <RouterLink class="fb-button fb-button-primary fp-result-cta" :to="{
+              name: 'focusbuddy-schedule',
+              query: {
+                taskId: state.batchSavedResult.items[0].id,
+                taskIds: state.batchSavedResult.items.map(entry => entry.id).join(',')
+              }
+            }">
+              <WorkspaceIcon name="calendar" />
+              <span>加入今日计划</span>
+            </RouterLink>
+            <div class="fp-result-footer">
+              <RouterLink class="fp-result-schedule-link" :to="{ name: 'focusbuddy-tasks' }">前往我的任务</RouterLink>
+              <button v-if="pendingItems.length" type="button" class="fp-result-next-link" :disabled="locked"
+                @click="workspace.selectQueueItem(pendingItems[0].id)">继续处理剩余待确认（{{ pendingItems.length }}）</button>
+            </div>
+          </div>
+          <p v-else-if="!activeItem" class="fp-caption">从队列选择一项任务开始编辑。</p>
+          <div v-else-if="activeItem.status === 'saved'" class="fp-result-card">
+            <div class="fp-result-status">
+              <WorkspaceIcon name="checkCircle" />
+              <span>任务已保存</span>
+            </div>
+            <h3 class="fp-result-title">{{ savedCardTitle }}</h3>
+            <p class="fp-result-meta">
+              {{ savedCardStepCount }} 个步骤<template v-if="savedCardTotalMinutes != null"> · 预计 {{ savedCardTotalMinutes }} 分钟</template>
+            </p>
+            <div v-if="activeConflictPrompt" class="home-guidance" role="status">
+              <strong>{{ focus.pendingStart ? '上次启动结果待确认，暂未开始新专注。' : '已有其他专注进行中，当前任务已保存。' }}</strong>
+              <div class="fp-actions">
+                <RouterLink class="fb-link" to="/focusbuddy/focus">返回当前专注</RouterLink>
+              </div>
+            </div>
+            <button type="button" class="fb-button fb-button-primary fp-result-cta" :disabled="locked"
+              @click="startFocusFromSaved(activeItem)">
+              <WorkspaceIcon name="play" />
+              <span>开始专注</span>
+            </button>
+            <div class="fp-result-footer">
+              <RouterLink class="fp-result-schedule-link" :to="{ name: 'focusbuddy-schedule', query: { taskId: activeItem.savedTaskId } }">
+                <WorkspaceIcon name="calendar" />
+                <span>加入今日计划</span>
+              </RouterLink>
+              <div class="fp-menu-anchor">
+                <button type="button" class="fp-result-more-btn" :disabled="locked" aria-haspopup="menu"
+                  :aria-expanded="savedMoreOpen" @click.stop="savedMoreOpen = !savedMoreOpen">
+                  <span>更多</span>
+                  <WorkspaceIcon name="more" />
+                </button>
+                <div v-if="savedMoreOpen" class="fp-popover-menu" role="menu" @click.stop>
+                  <button type="button" role="menuitem" :disabled="locked"
+                    @click="savedMoreOpen = false; retryLaunch({ savedId: activeItem.savedTaskId, task: activeItem.savedTask, title: savedCardTitle }, true)">直接做（不计时）</button>
+                  <RouterLink role="menuitem" :to="detailRoute(activeItem.savedTaskId)" @click="savedMoreOpen = false">查看任务详情</RouterLink>
+                </div>
+              </div>
+            </div>
+            <button v-if="pendingItems.length" type="button" class="fp-result-next-btn" :disabled="locked"
+              @click="workspace.selectQueueItem(pendingItems[0].id)">还有 {{ pendingItems.length }} 个待确认任务 · 继续处理下一项</button>
+          </div>
           <template v-else-if="activeItem.status === 'discarded'">
             <h3 class="fp-detail-title">{{ state.draft.title.trim() || '未命名任务' }}</h3>
             <div class="fp-actions">
               <button class="fb-button fb-button-secondary" type="button" :disabled="locked" @click="workspace.restoreQueueItem(activeItem.id)">恢复编辑</button>
             </div>
           </template>
-          <form v-else @submit.prevent="maySave && workspace.confirm()">
-            <div class="fp-actions fp-followup-row">
-              <button class="fb-button fb-button-secondary" type="button" :disabled="locked" @click="followUp">基于这版追问</button>
-            </div>
+          <form v-else class="fp-confirm-form" @submit.prevent="confirmTaskAction">
             <p v-if="followUpError" class="fp-inline-feedback is-error" role="alert">{{ followUpError }}</p>
             <div v-if="activeItem.paths.length > 1" class="fp-path-switcher" role="radiogroup"
               aria-labelledby="path-switcher-label" aria-describedby="assistant-path-approach">
@@ -731,67 +1048,139 @@ function formatTokenUsage(trace) {
               <span v-if="activePath.label" class="fb-badge">{{ activePath.label }}</span>
               <p v-if="activePath.approach" class="fp-path-approach">{{ activePath.approach }}</p>
             </div>
-            <p v-if="state.draft.category" class="fp-caption">任务类别：{{ state.draft.category }}</p>
             <fieldset :disabled="locked">
-              <label for="task-title">任务名称</label>
-              <div class="fp-title-row">
-                <input id="task-title" v-model="state.draft.title" maxlength="200" aria-describedby="assistant-error" />
-                <DeadlineInput compact v-model="state.draft.deadlineAt" :disabled="locked" label="任务截止时间（可选）" />
+              <div class="fp-confirm-header">
+                <span v-if="state.draft.category" class="fb-badge fp-category-pill">{{ state.draft.category }}</span>
+                <div v-if="editingTitle" class="fp-title-edit">
+                  <input id="task-title" ref="titleInput" v-model="titleDraft" maxlength="200" aria-label="任务名称"
+                    aria-describedby="assistant-error" @keydown="onTitleKeydown" @blur="commitTitleEdit" />
+                </div>
+                <button v-else type="button" class="fp-title-trigger" :disabled="locked"
+                  :aria-label="'编辑任务名称：' + (state.draft.title.trim() || '未命名任务')" @click="startTitleEdit">
+                  <span class="fp-title-text">{{ state.draft.title.trim() || '未命名任务' }}</span>
+                  <WorkspaceIcon name="edit" />
+                </button>
+                <div v-if="state.draft.deadlineAt && !taskDeadlineOpen" class="fp-deadline-summary">
+                  <button type="button" class="fp-step-deadline-tag" :disabled="locked" @click="taskDeadlineOpen = true">
+                    任务截止：{{ formatTaskDate(state.draft.deadlineAt) }}
+                  </button>
+                </div>
+                <div v-if="taskDeadlineOpen" class="fp-inline-deadline">
+                  <DeadlineInput compact v-model="state.draft.deadlineAt" :disabled="locked" label="任务截止时间（可选）" />
+                  <button type="button" class="fb-button fb-button-secondary fp-small-button" @click="taskDeadlineOpen = false">完成</button>
+                </div>
               </div>
-              <div class="fp-panel-heading fp-steps-heading"><span>微步骤 · {{ state.draft.steps.length }} / 5</span><button class="fb-button fp-small-button" :disabled="state.draft.steps.length >= 5" type="button" @click="workspace.addStep()"><WorkspaceIcon name="plus" />添加</button></div>
-              <ol class="fp-editable-steps">
-                <li v-for="(step, index) in state.draft.steps" :key="index">
-                  <div class="fp-step-row">
-                    <label :for="'task-step-' + index"><span class="fb-sr-only">步骤 </span>{{ index + 1 }}</label>
-                    <textarea :id="'task-step-' + index" v-model="state.draft.steps[index]" v-size-step="step" maxlength="500"
-                      rows="1" aria-describedby="assistant-error" @focus="sizeStep($event.target)" />
-                    <div class="fp-step-actions">
-                      <DeadlineInput compact :model-value="state.draft.stepDeadlines?.[index]" :disabled="locked"
-                        :label="'第 ' + (index + 1) + ' 步截止时间（可选）'"
-                        @update:model-value="workspace.setDraftStepDeadline(index, $event)" />
-                      <button class="fb-icon-button" :disabled="state.draft.steps.length <= 2" type="button" :aria-label="'移除第 ' + (index + 1) + ' 步'" @click="workspace.removeStep(index)"><WorkspaceIcon name="close" /></button>
+
+              <div class="fp-panel-heading fp-steps-heading">
+                <span>微步骤 {{ state.draft.steps.length }}/5</span>
+                <button class="fb-button fp-small-button" :disabled="locked || state.draft.steps.length >= 5" type="button" @click="onAddStep">
+                  <WorkspaceIcon name="plus" />添加
+                </button>
+              </div>
+              <ol class="fp-step-rows">
+                <li v-for="(step, index) in state.draft.steps" :key="index" class="fp-step-item">
+                  <div class="fp-step-line">
+                    <span class="fp-step-num" aria-hidden="true">{{ index + 1 }}</span>
+                    <div class="fp-step-body">
+                      <textarea v-if="editingStepIndex === index" :id="'task-step-' + index" v-model="stepDraft"
+                        v-size-step="stepDraft" maxlength="500" rows="1" class="fp-step-inline-input"
+                        :aria-label="'编辑第 ' + (index + 1) + ' 步'" aria-describedby="assistant-error"
+                        @focus="sizeStep($event.target)" @keydown="onStepKeydown($event, index)" @blur="commitStepEdit(index)" />
+                      <button v-else type="button" class="fp-step-text-btn" :disabled="locked"
+                        :aria-label="'第 ' + (index + 1) + ' 步：' + (step || '待填写') + '，点击编辑'"
+                        @click="startStepEdit(index)">
+                        <span class="fp-step-text" :class="{ 'is-placeholder': !step.trim() }">{{ step || '点击输入微步骤…' }}</span>
+                      </button>
+                      <button v-if="state.draft.stepDeadlines?.[index] && stepDeadlineIndex !== index" type="button"
+                        class="fp-step-deadline-tag" :disabled="locked" @click="openStepDeadline(index)">
+                        截止：{{ formatTaskDate(state.draft.stepDeadlines[index]) }}
+                      </button>
+                    </div>
+                    <div class="fp-step-controls">
+                      <button type="button" class="fp-time-pill" :class="{ 'is-unset': stepEstimate(index) == null }"
+                        :disabled="locked"
+                        :aria-label="'第 ' + (index + 1) + ' 步推荐用时 ' + (stepEstimate(index) != null ? stepEstimate(index) + ' 分钟，点击修改' : '未设置，点击设置')"
+                        @click="startEstimateEdit(index)">
+                        {{ stepEstimate(index) != null ? stepEstimate(index) + ' 分钟' : '设时间' }}
+                      </button>
+                      <div class="fp-menu-anchor">
+                        <button type="button" class="fb-icon-button fp-more-trigger" :disabled="locked"
+                          :aria-label="'第 ' + (index + 1) + ' 步更多操作'" aria-haspopup="menu"
+                          :aria-expanded="stepMenuIndex === index" @click.stop="toggleStepMenu(index)">
+                          <WorkspaceIcon name="more" />
+                        </button>
+                        <div v-if="stepMenuIndex === index" class="fp-popover-menu" role="menu" @click.stop>
+                          <button type="button" role="menuitem" :disabled="locked" @click="openStepDeadline(index)">
+                            {{ state.draft.stepDeadlines?.[index] ? '修改截止时间' : '设置截止时间' }}
+                          </button>
+                          <button v-if="state.draft.stepDeadlines?.[index]" type="button" role="menuitem" :disabled="locked"
+                            @click="clearStepDeadline(index)">清除截止时间</button>
+                          <button type="button" role="menuitem" class="is-danger" :disabled="locked || state.draft.steps.length <= 2"
+                            @click="removeStepFromMenu(index)">删除步骤</button>
+                        </div>
+                      </div>
                     </div>
                   </div>
-                  <p v-if="afterDeadline(state.draft.stepDeadlines?.[index], state.draft.deadlineAt)" class="fp-caption">
+                  <div v-if="editingEstimateIndex === index" class="fp-estimate-editor">
+                    <div class="fp-estimate-input-row">
+                      <input ref="estimateInput" v-model="estimateDraft" type="number" min="1" max="720" step="1"
+                        inputmode="numeric" class="fp-estimate-input"
+                        :aria-label="'第 ' + (index + 1) + ' 步推荐分钟数（1–720）'"
+                        @keydown="onEstimateKeydown($event, index)" />
+                      <span>分钟</span>
+                      <button type="button" class="fb-button fb-button-secondary fp-small-button"
+                        @mousedown.prevent @click="commitEstimateEdit(index)">确定</button>
+                      <button type="button" class="fb-button fp-small-button"
+                        @mousedown.prevent @click="cancelEstimateEdit">取消</button>
+                    </div>
+                    <div class="fp-estimate-presets">
+                      <button v-for="presetMin in estimatePresets" :key="presetMin" type="button" class="fp-preset-chip"
+                        @mousedown.prevent @click="commitEstimateEdit(index, presetMin)">{{ presetMin }} 分钟</button>
+                      <button v-if="stepEstimate(index) != null" type="button" class="fp-preset-chip"
+                        @mousedown.prevent @click="commitEstimateEdit(index, null)">清除</button>
+                    </div>
+                    <p v-if="estimateError" class="fp-alert-text" role="alert">{{ estimateError }}</p>
+                  </div>
+                  <div v-if="stepDeadlineIndex === index" class="fp-inline-deadline">
+                    <DeadlineInput compact :model-value="state.draft.stepDeadlines?.[index]" :disabled="locked"
+                      :label="'第 ' + (index + 1) + ' 步截止时间（可选）'"
+                      @update:model-value="workspace.setDraftStepDeadline(index, $event)" />
+                    <button type="button" class="fb-button fb-button-secondary fp-small-button" @click="stepDeadlineIndex = null">完成</button>
+                  </div>
+                  <p v-if="afterDeadline(state.draft.stepDeadlines?.[index], state.draft.deadlineAt)" class="fp-caption fp-step-hint">
                     此步骤晚于任务截止时间，仍可保存。
                   </p>
                 </li>
               </ol>
             </fieldset>
-            <div v-if="state.suggestion && !state.pending" class="fp-advice"><span>建议先尝试</span><strong>{{ Math.ceil(state.suggestion.suggestedTimeboxSeconds / 60) }} 分钟</strong><p>{{ state.suggestion.reason }}</p></div>
             <p v-if="activeItem.error && activeItem.error !== state.error" class="fp-live-help">{{ activeItem.error }}</p>
             <p v-if="state.pending" class="fp-live-help">上次保存结果待确认，可以用原内容重试。</p>
-            <div class="home-guidance" aria-label="保存前核对">
-              <strong>{{ state.draft.title.trim() || '未命名任务' }} · {{ state.draft.steps.length }} 步</strong>
-              <p>第一步 · {{ state.draft.steps[0] || '待填写' }}</p>
-              <p v-if="guidance.firstMinutes != null">首次建议专注 {{ guidance.firstMinutes }} 分钟</p>
-              <p v-if="guidance.conflictWarning" role="status">{{ guidance.conflictWarning }}</p>
-            </div>
-            <div v-if="activeConflictPrompt" class="home-guidance" role="status">
-              <strong>{{ focus.pendingStart ? '上次启动结果待确认。' : '已有专注进行中。' }}当前任务尚未保存。</strong>
-              <div class="fp-actions">
-                <RouterLink class="fb-link" to="/focusbuddy/focus">返回当前专注</RouterLink>
-                <button type="submit" class="fb-button fb-button-secondary" :disabled="!maySave">仅保存此任务</button>
+            <p v-if="guidance.conflictWarning" class="fp-inline-feedback" role="status">{{ guidance.conflictWarning }}</p>
+            <div class="fp-confirm-bar">
+              <button class="fb-button fb-button-primary fp-confirm-cta"
+                :disabled="checkedCount > 1 ? !maySaveChecked : !maySave" type="submit">
+                {{ state.busy === 'saving'
+                  ? (state.batchSaveProgress ? `正在保存 (${state.batchSaveProgress.current}/${state.batchSaveProgress.total})…` : '正在保存…')
+                  : checkedCount > 1 ? `确认 ${checkedCount} 个任务` : (state.pending ? '重试确认任务' : '确认任务') }}
+              </button>
+              <div class="fp-menu-anchor">
+                <button type="button" class="fb-button fb-button-secondary fp-bottom-more-btn" :disabled="locked"
+                  aria-label="更多任务操作" aria-haspopup="menu" :aria-expanded="bottomMenuOpen"
+                  @click.stop="stepMenuIndex = null; bottomMenuOpen = !bottomMenuOpen">
+                  <WorkspaceIcon name="more" />
+                </button>
+                <div v-if="bottomMenuOpen" class="fp-popover-menu fp-popover-up" role="menu" @click.stop>
+                  <button type="button" role="menuitem" :disabled="locked"
+                    @click="bottomMenuOpen = false; taskDeadlineOpen = !taskDeadlineOpen">
+                    {{ state.draft.deadlineAt ? '修改任务截止时间' : '设置任务截止时间' }}
+                  </button>
+                  <button v-if="state.draft.deadlineAt" type="button" role="menuitem" :disabled="locked"
+                    @click="bottomMenuOpen = false; state.draft.deadlineAt = null; workspace.persistAssistantSession()">清除任务截止时间</button>
+                  <button type="button" role="menuitem" :disabled="locked" @click="bottomMenuOpen = false; followUp()">基于这版追问</button>
+                  <button type="button" role="menuitem" class="is-danger" :disabled="locked"
+                    @click="bottomMenuOpen = false; workspace.discardQueueItem(activeItem.id)">放弃此任务</button>
+                </div>
               </div>
-            </div>
-            <div class="fp-save-actions">
-              <button class="fb-button fb-button-primary" :disabled="locked || !maySave" type="button"
-                @click="saveAndStartFocus">保存并开始专注</button>
-              <button class="fb-button fb-button-secondary" :disabled="locked || !maySave" type="button"
-                @click="saveAndDirectDo">保存并直接做（不计时）</button>
-              <button class="fb-button" :disabled="!maySave" type="submit">仅保存</button>
-              <div v-if="checkedCount > 1" class="home-guidance home-batch">
-                <strong>批量仅保存以下任务</strong>
-                <ul>
-                  <li v-for="item in checkedItems" :key="item.id">
-                    {{ item.id === state.activeQueueId ? state.draft.title || '未命名任务' : item.paths[item.selectedPathIndex].draft.title || '未命名任务' }}
-                  </li>
-                </ul>
-                <button class="fb-button fb-button-secondary" :disabled="!maySaveChecked" type="button"
-                  @click="workspace.confirmSelected()">确认保存已勾选任务 ({{ checkedCount }})</button>
-              </div>
-              <button class="fb-button fp-discard-task" :disabled="locked" type="button"
-                @click="workspace.discardQueueItem(activeItem.id)">放弃此任务</button>
             </div>
           </form>
         </section>

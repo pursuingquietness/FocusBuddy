@@ -144,7 +144,7 @@ class QwenScheduleModelTest {
                 throw new IllegalStateException(failure);
             }
             return """
-                    {"title":"Review","steps":["Open","Read"],"suggestedFirstStep":"Open",
+                    {"title":"Review","steps":["Open","Read"],"stepEstimatedMinutes":[5,10],"suggestedFirstStep":"Open",
                      "suggestedTimeboxSeconds":300,"reason":"Small start","evidenceRecordIds":[]}
                     """;
         }, new ObjectMapper(), shared, Duration.ofSeconds(6));

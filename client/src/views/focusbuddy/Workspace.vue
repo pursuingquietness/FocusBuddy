@@ -94,9 +94,9 @@ watch(() => props.savedCount, async (_, previous, cleanup) => {
       <button v-if="compact" class="fb-button" @click="emit('expand')">查看完整概览 <WorkspaceIcon name="chevron" /></button>
     </section>
     <section v-show="!compact" class="home-card">
-      <h2><WorkspaceIcon name="calendar" />今日日程</h2>
+      <h2><WorkspaceIcon name="calendar" />今日计划</h2>
       <TodaySchedule :owner="owner" :now="now" @loaded="schedule = $event" />
-      <RouterLink class="fb-link" to="/focusbuddy/schedule">查看每日日程<WorkspaceIcon name="chevron" /></RouterLink>
+      <RouterLink class="fb-link" to="/focusbuddy/schedule">查看今日计划<WorkspaceIcon name="chevron" /></RouterLink>
     </section>
   </aside>
 </template>

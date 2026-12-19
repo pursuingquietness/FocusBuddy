@@ -331,7 +331,7 @@ class FocusBuddyAgentTest {
     }
 
     private static ChatResponse proposal() {
-        return requested(call("proposal", "create_micro_task", "{\"title\":\"Plan\",\"steps\":[\"Open\",\"Read\"]}"));
+        return requested(call("proposal", "create_micro_task", "{\"title\":\"Plan\",\"steps\":[\"Open\",\"Read\"],\"stepEstimatedMinutes\":[2,5]}"));
     }
 
     private FocusBuddyAgent candidateAgent() {
@@ -1151,8 +1151,8 @@ class FocusBuddyAgentTest {
         var callbacks = tools(() -> "{}");
         callbacks[1] = new CreateMicroTaskTool(() -> new AppUser(7, "fixture", UserStatus.ACTIVE), new ObjectMapper());
         when(model.call(any(Prompt.class))).thenReturn(requested(
-                call("proposal-a", "create_micro_task", "{\"title\":\"Plan\",\"steps\":[\"Open\",\"Read\"]}"),
-                call("proposal-b", "create_micro_task", "{\"steps\":[\"Open\",\"Read\"],\"title\":\" Plan \",\"category\":\"general\"}")),
+                call("proposal-a", "create_micro_task", "{\"title\":\"Plan\",\"steps\":[\"Open\",\"Read\"],\"stepEstimatedMinutes\":[2,5]}"),
+                call("proposal-b", "create_micro_task", "{\"steps\":[\"Open\",\"Read\"],\"title\":\" Plan \",\"category\":\"general\",\"stepEstimatedMinutes\":[2,5]}")),
                 text("先浏览资料，准备好再确认保存。"));
 
         var result = agent(Duration.ofSeconds(3), callbacks).chat("plan this");
@@ -1172,9 +1172,9 @@ class FocusBuddyAgentTest {
         var calls = new ArrayList<AssistantMessage.ToolCall>();
         for (int i = 1; i <= taskCount; i++) {
             calls.add(call("proposal-" + i, "create_micro_task", """
-                    {"title":"Plan","steps":["Open","Read"],"paths":[
-                      {"label":"Read first","approach":"Review the source.","steps":["Open","Read"]},
-                      {"label":"Action first","approach":"Start from a concrete action.","steps":["Try option %d","Record the result"]}
+                    {"title":"Plan","steps":["Open","Read"],"stepEstimatedMinutes":[2,5],"paths":[
+                      {"label":"Read first","approach":"Review the source.","steps":["Open","Read"],"stepEstimatedMinutes":[2,5]},
+                      {"label":"Action first","approach":"Start from a concrete action.","steps":["Try option %d","Record the result"],"stepEstimatedMinutes":[2,4]}
                     ]}
                     """.formatted(i)));
         }
@@ -1203,10 +1203,10 @@ class FocusBuddyAgentTest {
         var callbacks = tools(() -> "{}");
         callbacks[1] = new CreateMicroTaskTool(() -> new AppUser(7, "fixture", UserStatus.ACTIVE), new ObjectMapper());
         when(model.call(any(Prompt.class))).thenReturn(requested(call("proposal", "create_micro_task", """
-                {"title":"Paper talk","steps":["Open the paper","Note the main claim"],"paths":[
-                  {"label":"Read first","approach":"Start with the paper.","steps":["Open the paper","Note the main claim"]},
-                  {"label":"Outline first","approach":"Start with the structure.","steps":["List three sections","Write a heading"]},
-                  {"label":"Rehearse first","approach":"Start by speaking.","steps":["Record a summary","Review the recording"]}
+                {"title":"Paper talk","steps":["Open the paper","Note the main claim"],"stepEstimatedMinutes":[2,5],"paths":[
+                  {"label":"Read first","approach":"Start with the paper.","steps":["Open the paper","Note the main claim"],"stepEstimatedMinutes":[2,5]},
+                  {"label":"Outline first","approach":"Start with the structure.","steps":["List three sections","Write a heading"],"stepEstimatedMinutes":[2,4]},
+                  {"label":"Rehearse first","approach":"Start by speaking.","steps":["Record a summary","Review the recording"],"stepEstimatedMinutes":[3,5]}
                 ]}
                 """)), (ChatResponse) null);
 
@@ -1247,6 +1247,36 @@ class FocusBuddyAgentTest {
         assertThat(toolExecutions).hasValue(2);
         assertThat(logs.getAll()).containsPattern("round=3 .*status=TOOL_ROUND_CLOSED .*executed=false")
                 .contains("status=AGENT_LIMIT_REACHED phase=MODEL_ROUND_BUDGET");
+    }
+
+    @Test
+    void retriesInvalidCandidateToolCallAtMostOnceBeforeRecovering() {
+        var callbacks = tools(() -> "{}");
+        callbacks[1] = new CreateMicroTaskTool(() -> new AppUser(7, "fixture", UserStatus.ACTIVE), new ObjectMapper());
+        var repairAgent = guardedAgent(REPAIR_ENABLED, callbacks, mock(TaskHistoryService.class), AgentContextFixtures.validator());
+        when(model.call(any(Prompt.class))).thenReturn(
+                requested(call("bad", "create_micro_task", "{\"title\":\"减少饮料\",\"steps\":[\"用 2 分钟写下饮料\",\"选无糖饮品\"],\"stepEstimatedMinutes\":[2,1]}")),
+                requested(call("good", "create_micro_task", "{\"title\":\"减少含糖饮料\",\"steps\":[\"写下今天喝过的含糖饮料\",\"选一种无糖饮品替代\"],\"stepEstimatedMinutes\":[2,1]}")),
+                text("先写下今天喝过的含糖饮料。"));
+
+        var result = repairAgent.chat("少喝含糖饮料");
+        assertThat(result.toolResults()).singleElement().satisfies(tool -> {
+            assertThat(tool.result().path("code").asText()).isEqualTo("PENDING_CONFIRMATION");
+            assertThat(tool.result().at("/pendingAction/candidate/steps").get(0).asText()).isEqualTo("写下今天喝过的含糖饮料");
+        });
+        assertThat(result.trace().repairAttempts()).isEqualTo(1);
+        verify(model, times(3)).call(any(Prompt.class));
+
+        reset(model);
+        configuredOptions();
+        when(model.call(any(Prompt.class))).thenReturn(
+                requested(call("bad1", "create_micro_task", "{\"title\":\"减少饮料\",\"steps\":[\"用 2 分钟写下饮料\",\"选无糖饮品\"],\"stepEstimatedMinutes\":[2,1]}")),
+                requested(call("bad2", "create_micro_task", "{\"title\":\"减少饮料\",\"steps\":[\"再花 3 分钟写下饮料\",\"选无糖饮品\"],\"stepEstimatedMinutes\":[3,1]}")));
+        var exhausted = repairAgent.chat("少喝含糖饮料");
+        assertThat(exhausted.reply()).contains("工具未完成请求");
+        assertThat(exhausted.toolResults()).singleElement().satisfies(tool ->
+                assertThat(tool.result().path("code").asText()).isEqualTo("INVALID_ARGUMENT"));
+        verify(model, times(2)).call(any(Prompt.class));
     }
 
     @Test

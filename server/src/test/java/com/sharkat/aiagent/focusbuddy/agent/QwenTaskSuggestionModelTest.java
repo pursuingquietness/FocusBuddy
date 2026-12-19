@@ -121,7 +121,8 @@ class QwenTaskSuggestionModelTest {
     @Test
     void recordsProviderUsageOnTheSameTraceAsTheActualSuggestionRequest(CapturedOutput logs) {
         output = """
-                {"title":"private-suggestion-output","steps":["Open the file","Read the first line"],
+                {"title":"private-suggestion","steps":["Open the file","Read the first line"],
+                 "stepEstimatedMinutes":[2,5],
                  "suggestedFirstStep":"Open the file","suggestedTimeboxSeconds":120,
                  "reason":"Start with one line","evidenceRecordIds":[]}
                 """;
@@ -129,14 +130,14 @@ class QwenTaskSuggestionModelTest {
         try (var workers = Executors.newSingleThreadExecutor()) {
             var service = new TaskSuggestionService(() -> new AppUser(7, "Fixture", UserStatus.ACTIVE),
                     model, json, workers, Duration.ofSeconds(5));
-            assertThat(service.suggest("private-suggestion-input").title()).isEqualTo("private-suggestion-output");
+            assertThat(service.suggest("private-suggestion-input").title()).isEqualTo("private-suggestion");
         }
         assertThat(requests).hasSize(1);
         assertThat(logs.getAll()).containsPattern("event=focusbuddy_model_call entryPoint=task_suggestion .*"
                         + "promptTokens=10 completionTokens=10 totalTokens=20 .*sentRequests=1 .*usageStatus=reported")
                 .containsPattern("event=focusbuddy_qwen_http_attempt entryPoint=task_suggestion .*sendStage=SENT")
                 .containsPattern("event=focusbuddy_task_suggestion entryPoint=task_suggestion .*status=SUCCESS")
-                .doesNotContain("private-suggestion-input", "private-suggestion-output", "fake-not-a-real-key");
+                .doesNotContain("private-suggestion-input", "private-suggestion", "fake-not-a-real-key");
     }
 
     @Test

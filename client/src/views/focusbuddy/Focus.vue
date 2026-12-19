@@ -43,6 +43,9 @@ const waiting = computed(() => requested.value && active.value && (String(sessio
 const skipped = ref(false)
 const local = inject(LOCAL_OPTIONS, null)
 const overLimit = computed(() => typeof route.query.minutes === 'string' && /^\d+$/.test(route.query.minutes) && Number(route.query.minutes) > 120)
+const selectedStep = computed(() => list.savedTask?.steps.find(step => String(step.id) === stepId.value) ?? null)
+const stepEstimateOverLimit = computed(() => !route.query.minutes
+  && Number.isSafeInteger(selectedStep.value?.estimatedMinutes) && selectedStep.value.estimatedMinutes > 120)
 const choices = computed(() => {
   const available = list.items.filter(task => ['TODO', 'IN_PROGRESS'].includes(task.status))
   if (list.savedTask && ['TODO', 'IN_PROGRESS'].includes(list.savedTask.status) && !available.some(task => task.id === list.savedTask.id)) available.unshift(list.savedTask)
@@ -241,6 +244,15 @@ watch([taskId, () => list.busy], ([id, busy], [oldId]) => {
   if (id && !busy && list.savedTask?.id !== id && !list.error) tasks.selectTask(id)
 })
 watch([linkedStep, () => route.fullPath], ([step]) => { stepId.value = step ? String(step.id) : '' }, { immediate: true })
+watch([selectedStep, () => route.query.minutes, () => session.value?.id, () => state.pendingStart], ([step, queryMinutes, activeSessionId, pendingStart]) => {
+  if (queryMinutes !== undefined || activeSessionId || pendingStart) return
+  const estimated = step?.estimatedMinutes
+  if (Number.isSafeInteger(estimated) && estimated >= 1) {
+    const clamped = Math.min(120, estimated)
+    preset.value = presets.includes(clamped) ? clamped : null
+    customMinutes.value = preset.value == null ? clamped : null
+  }
+}, { immediate: true })
 watch(() => state.session?.id, () => { confirmation.value = ''; skipped.value = false; reviewing.value = false })
 function chooseTask(id) {
   router.replace({ path: route.path, query: { taskId: String(id) } })
@@ -361,7 +373,7 @@ async function perform() {
       <aside v-if="!immersive" class="fp-focus-settings"><section class="fp-panel"><h2>本次安排</h2>
         <template v-if="session"><p class="fp-caption">{{ state.task?.title || '当前任务' }}</p><p class="fp-caption">专注时长 · {{ session.durationSeconds / 60 }} 分钟</p><p class="fp-caption">{{ session.stepId ? '已关联微步骤' : '整个任务' }}</p><RouterLink class="fp-next-link fb-link" :to="{ name: 'focusbuddy-task', params: { taskId: String(session.taskId) } }">打开关联任务<WorkspaceIcon name="arrow" /></RouterLink></template>
         <template v-else-if="state.pendingStart"><p class="fp-caption">待确认的任务</p><p class="fp-caption">{{ state.pendingStart.body.durationSeconds / 60 }} 分钟 · {{ state.pendingStart.body.stepId ? '已关联微步骤' : '整个任务' }}</p><p class="fp-caption">请先确认上次启动结果。</p></template>
-        <fieldset v-else :disabled="settingsLocked"><label for="focus-task">关联任务</label><select id="focus-task" :value="taskId" @change="chooseTask($event.target.value)"><option :value="null" disabled>请选择任务</option><option v-for="task in choices" :key="task.id" :value="task.id">{{ task.title }}</option></select><label for="focus-step">专注范围</label><select id="focus-step" v-model="stepId"><option value="">整个任务</option><option v-for="step in list.savedTask?.steps.filter(item => item.status === 'TODO') || []" :key="step.id" :value="String(step.id)">步骤 {{ step.stepOrder }} · {{ step.description }}</option></select><p v-if="overLimit" class="fp-caption">原时段超过 120 分钟，已预填 120 分钟，可自行调整。</p>
+        <fieldset v-else :disabled="settingsLocked"><label for="focus-task">关联任务</label><select id="focus-task" :value="taskId" @change="chooseTask($event.target.value)"><option :value="null" disabled>请选择任务</option><option v-for="task in choices" :key="task.id" :value="task.id">{{ task.title }}</option></select><label for="focus-step">专注范围</label><select id="focus-step" v-model="stepId"><option value="">整个任务</option><option v-for="step in list.savedTask?.steps.filter(item => item.status === 'TODO') || []" :key="step.id" :value="String(step.id)">步骤 {{ step.stepOrder }} · {{ step.description }}</option></select><p v-if="overLimit || stepEstimateOverLimit" class="fp-caption">{{ stepEstimateOverLimit ? `该步骤预计 ${selectedStep.estimatedMinutes} 分钟，单次专注最长 120 分钟，已默认设为 120 分钟，不会修改步骤估时。` : '原时段超过 120 分钟，已预填 120 分钟，可自行调整。' }}</p>
           <div class="duration-picker" role="group" aria-labelledby="duration-label">
             <span id="duration-label">专注时长</span>
             <div class="duration-options">

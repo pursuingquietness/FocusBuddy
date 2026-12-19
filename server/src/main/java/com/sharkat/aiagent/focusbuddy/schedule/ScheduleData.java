@@ -30,9 +30,14 @@ public final class ScheduleData {
     public enum Source { QWEN, RULES, MANUAL }
     public record Draft(String basis, Source source, List<Block> blocks,
                         @JsonInclude(JsonInclude.Include.NON_NULL) NotStartedFeedbackEvidence feedback,
-                        @JsonInclude(JsonInclude.Include.NON_NULL) Ref feedbackTarget) {
+                        @JsonInclude(JsonInclude.Include.NON_NULL) Ref feedbackTarget,
+                        @JsonInclude(JsonInclude.Include.NON_NULL) List<Long> selectedTaskIds) {
         public Draft(String basis, Source source, List<Block> blocks) {
-            this(basis, source, blocks, null, null);
+            this(basis, source, blocks, null, null, null);
+        }
+        public Draft(String basis, Source source, List<Block> blocks,
+                     NotStartedFeedbackEvidence feedback, Ref feedbackTarget) {
+            this(basis, source, blocks, feedback, feedbackTarget, null);
         }
     }
     public record Day(long version, String zone, List<Slot> windows, Draft draft,
@@ -43,6 +48,11 @@ public final class ScheduleData {
                        Draft update, List<Unplanned> unplanned, List<Unplanned> conflicts, String basis) { }
     public enum Action { WINDOWS, GENERATE, EDIT, CONFIRM, DISCARD, REJECT_UPDATE }
     public record Change(Action action, Long version, String basis, String zone, List<Slot> windows,
-                         List<Block> blocks, Boolean ai, JsonNode feedbackEventId) { }
+                         List<Block> blocks, Boolean ai, JsonNode feedbackEventId, JsonNode selectedTaskIds) {
+        public Change(Action action, Long version, String basis, String zone, List<Slot> windows,
+                      List<Block> blocks, Boolean ai, JsonNode feedbackEventId) {
+            this(action, version, basis, zone, windows, blocks, ai, feedbackEventId, null);
+        }
+    }
     public record Estimate(Ref ref, Integer minutes, Integer previousMinutes) { }
 }

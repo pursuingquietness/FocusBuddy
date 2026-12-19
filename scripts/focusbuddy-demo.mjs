@@ -41,7 +41,7 @@ export function fakeMessage(body) {
   const text = message => typeof message?.content === 'string' ? message.content : (message?.content || []).map(item => item.text || '').join('')
   const input = text([...messages].reverse().find(message => message.role === 'user'))
   if (messages.some(message => message.role === 'system' && text(message).includes('suggestedFirstStep'))) {
-    return { role: 'assistant', content: JSON.stringify({ title: '准备论文分享', steps: ['打开论文摘要', '写下一条问题'], suggestedFirstStep: '打开论文摘要', suggestedTimeboxSeconds: 120, reason: '【受控假模型】只验证业务流程，先从一个具体动作开始。', evidenceRecordIds: [] }) }
+    return { role: 'assistant', content: JSON.stringify({ title: '准备论文分享', steps: ['打开论文摘要', '写下一条问题'], stepEstimatedMinutes: [2, 3], suggestedFirstStep: '打开论文摘要', suggestedTimeboxSeconds: 120, reason: '【受控假模型】只验证业务流程，先从一个具体动作开始。', evidenceRecordIds: [] }) }
   }
   const tool = messages.at(-1)
   if (tool?.role === 'tool') {
@@ -51,7 +51,7 @@ export function fakeMessage(body) {
   }
   const create = /创建|拆解/.test(input), history = /历史/.test(input), preference = /偏好|回复风格/.test(input)
   const name = create ? 'create_micro_task' : history ? 'get_recent_task_records' : preference ? 'get_user_preferences' : 'get_task_status'
-  const args = create ? { title: '准备论文分享', category: 'general', steps: ['打开论文摘要', '写下一条问题'] } : history ? { category: input.includes('study') ? 'study' : 'general', limit: 5 } : preference ? {} : { taskId: Number(input.match(/任务\s*#?\s*(\d+)/)?.[1] || 1) }
+  const args = create ? { title: '准备论文分享', category: 'general', steps: ['打开论文摘要', '写下一条问题'], stepEstimatedMinutes: [2, 3] } : history ? { category: input.includes('study') ? 'study' : 'general', limit: 5 } : preference ? {} : { taskId: Number(input.match(/任务\s*#?\s*(\d+)/)?.[1] || 1) }
   return { role: 'assistant', content: '', tool_calls: [{ id: randomUUID(), type: 'function', function: { name, arguments: JSON.stringify(args) } }] }
 }
 

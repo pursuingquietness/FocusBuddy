@@ -9,6 +9,16 @@ export function nextAction(schedule, tasks, now) {
       && (row.ref.stepId ?? null) === (block.ref.stepId ?? null))
     if (item) return { title: item.label, scheduled: true, reason: '当前安排', to: '/focusbuddy/tasks/' + block.ref.taskId }
   }
+  const firstPlanned = schedule?.todayPlan?.confirmed?.flatSteps?.[0]
+  if (firstPlanned?.ref?.taskId) {
+    return {
+      taskId: firstPlanned.ref.taskId,
+      title: firstPlanned.label,
+      scheduled: true,
+      reason: '今日计划下一步',
+      to: '/focusbuddy/tasks/' + firstPlanned.ref.taskId
+    }
+  }
   const available = tasks.filter(isActionableTask)
   const urgent = available.filter(task => Date.parse(task.deadlineAt) <= now + 86400000)
     .sort((a, b) => Date.parse(a.deadlineAt) - Date.parse(b.deadlineAt))[0]

@@ -68,6 +68,32 @@ export function createFocusBuddyApi(request = transport, fetcher = globalThis.fe
     setScheduleEstimate: async (date, zone, estimate, options = {}) =>
       (await request.put('/focusbuddy/schedule/' + encodeURIComponent(date) + '/estimate',
         estimate, { ...options, params: { zone } })).data,
+    getTodayPlan: async (date, zone, options = {}) =>
+      (await request.get('/focusbuddy/today-plan/' + encodeURIComponent(date), { ...options, params: { zone } })).data,
+    generateTodayPlan: async (date, payload, requestId, options = {}) =>
+      (await request.post('/focusbuddy/today-plan/' + encodeURIComponent(date) + '/generate', payload, {
+        ...options,
+        timeout: 35000,
+        ...(requestId ? { headers: { ...options.headers, 'Idempotency-Key': requestId } } : {})
+      })).data,
+    adjustTodayPlan: async (date, payload, requestId, options = {}) =>
+      (await request.post('/focusbuddy/today-plan/' + encodeURIComponent(date) + '/adjust', payload, {
+        ...options,
+        timeout: 35000,
+        ...(requestId ? { headers: { ...options.headers, 'Idempotency-Key': requestId } } : {})
+      })).data,
+    reorderTodayPlan: async (date, payload, options = {}) =>
+      (await request.post('/focusbuddy/today-plan/' + encodeURIComponent(date) + '/reorder', payload, options)).data,
+    confirmTodayPlan: async (date, payload, requestId, options = {}) =>
+      (await request.post('/focusbuddy/today-plan/' + encodeURIComponent(date) + '/confirm', payload, {
+        ...options,
+        ...(requestId ? { headers: { ...options.headers, 'Idempotency-Key': requestId } } : {})
+      })).data,
+    discardTodayPlan: async (date, payload, options = {}) =>
+      (await request.post('/focusbuddy/today-plan/' + encodeURIComponent(date) + '/discard', payload, options)).data,
+    setTodayPlanEstimate: async (date, zone, estimate, options = {}) =>
+      (await request.put('/focusbuddy/today-plan/' + encodeURIComponent(date) + '/estimate',
+        estimate, { ...options, params: { zone } })).data,
     getStatistics: async ({ from, to }, options = {}) => (await request.get('/focusbuddy/stats/overview', { ...options, params: { from, to } })).data,
     listPreferences: async (options = {}) => (await request.get('/focusbuddy/preferences', options)).data,
     setDeadlineOrder: async (scope, value, options = {}) => {

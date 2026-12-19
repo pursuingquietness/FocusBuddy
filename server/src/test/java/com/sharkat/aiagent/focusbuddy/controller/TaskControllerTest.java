@@ -80,11 +80,45 @@ class TaskControllerTest {
             var response = json.readTree(body);
             var fields = new java.util.HashSet<String>();
             response.fieldNames().forEachRemaining(fields::add);
-            assertThat(fields).isEqualTo(Set.of("id", "title", "category", "status", "version", "createdAt", "updatedAt", "completedAt", "deadlineAt", "steps"));
+            assertThat(fields).isEqualTo(Set.of("id", "title", "category", "status", "version", "createdAt", "updatedAt", "completedAt", "deadlineAt", "estimatedMinutes", "steps"));
             assertThat(OffsetDateTime.parse(response.path("createdAt").asText())).isEqualTo(TIME);
             assertThat(response.path("steps").get(0).has("userId")).isFalse();
             assertThat(response.path("steps").get(0).has("taskId")).isFalse();
             verify(service).createTask(new CreateTaskCommand(key, "Prepare meeting", null, List.of("Read notes", "Write slides")));
+        });
+    }
+
+    @Test
+    void postAndGetExposeStepAndTaskEstimatedMinutesAndRejectOutOfRangeEstimates() {
+        var estimatedTask = new Task(70, 420, key, "c".repeat(64), "Prepare meeting", "general",
+                TaskStatus.TODO, null, 0, TIME, TIME, null, 7);
+        var details = new TaskDetails(estimatedTask, List.of(
+                new TaskStep(71, 70, 420, 1, "Read notes", StepStatus.TODO, null, TIME, TIME, null, 2),
+                new TaskStep(72, 70, 420, 2, "Write slides", StepStatus.TODO, null, TIME, TIME, null, 5)));
+        when(service.createTask(any())).thenReturn(details);
+        when(service.getTask(70)).thenReturn(Optional.of(details));
+        String bodyWithEstimates = """
+                {"title":"Prepare meeting","steps":["Read notes","Write slides"],"stepEstimatedMinutes":[2,5]}
+                """;
+        runner(true).run(context -> {
+            var mvc = mvc(context);
+            mvc.perform(create(bodyWithEstimates))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.estimatedMinutes").value(7))
+                    .andExpect(jsonPath("$.steps[0].estimatedMinutes").value(2))
+                    .andExpect(jsonPath("$.steps[1].estimatedMinutes").value(5));
+            mvc.perform(get("/api/focusbuddy/tasks/70").contextPath("/api"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.estimatedMinutes").value(7))
+                    .andExpect(jsonPath("$.steps[0].estimatedMinutes").value(2));
+            for (String bad : List.of(
+                    "{\"title\":\"T\",\"steps\":[\"A\",\"B\"],\"stepEstimatedMinutes\":[0,5]}",
+                    "{\"title\":\"T\",\"steps\":[\"A\",\"B\"],\"stepEstimatedMinutes\":[2,721]}",
+                    "{\"title\":\"T\",\"steps\":[\"A\",\"B\"],\"stepEstimatedMinutes\":[2]}",
+                    "{\"title\":\"T\",\"steps\":[\"A\",\"B\"],\"stepEstimatedMinutes\":[2.5,3]}",
+                    "{\"title\":\"T\",\"steps\":[\"A\",\"B\"],\"stepEstimatedMinutes\":[\"2\",3]}")) {
+                mvc.perform(create(bad)).andExpect(status().isBadRequest());
+            }
         });
     }
 

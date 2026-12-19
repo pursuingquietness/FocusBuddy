@@ -30,8 +30,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 class TaskSuggestionControllerTest {
     private static final String VALID = """
-            {"title":"meeting","steps":["Open notes","Write one point"],"suggestedFirstStep":"Open notes",
-             "suggestedTimeboxSeconds":120,"reason":"Small action first","evidenceRecordIds":[]}
+            {"title":"meeting","steps":["Open notes","Write one point"],"stepEstimatedMinutes":[2,3],
+             "suggestedFirstStep":"Open notes","suggestedTimeboxSeconds":120,
+             "reason":"Small action first","evidenceRecordIds":[]}
             """;
     private final ObjectMapper json = new ObjectMapper();
     private final ExecutorService workers = Executors.newSingleThreadExecutor();
@@ -66,7 +67,7 @@ class TaskSuggestionControllerTest {
                     .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
                     .andExpect(jsonPath("$.title").value("meeting")).andExpect(jsonPath("$.steps.length()").value(2))
                     .andExpect(jsonPath("$.evidenceRecordIds").isEmpty()).andReturn().getResponse();
-            assertThat(json.readTree(response.getContentAsByteArray()).size()).isEqualTo(6);
+            assertThat(json.readTree(response.getContentAsByteArray()).size()).isEqualTo(7);
             assertThat(response.getContentAsString()).doesNotContain("userId", "requestId", "saved", "status");
             assertThat(calls).hasValue(1);
         });

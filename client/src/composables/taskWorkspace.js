@@ -57,9 +57,10 @@ const text = value => typeof value === 'string' ? value.trim() : ''
 const flowError = code => Object.assign(new Error(code), { code })
 const validText = (value, limit) => value.length > 0 && !value.includes('\0') && [...value].length <= limit
 const emptyDraft = () => ({ title: '', steps: ['', ''] })
-const cloneDraft = ({ title, category, steps, deadlineAt, stepDeadlines }) => ({
+const cloneDraft = ({ title, category, steps, deadlineAt, stepDeadlines, stepEstimatedMinutes }) => ({
   title, ...(category === undefined ? {} : { category }), steps: [...steps],
-  ...(deadlineAt ? { deadlineAt } : {}), ...(stepDeadlines ? { stepDeadlines: [...stepDeadlines] } : {})
+  ...(deadlineAt ? { deadlineAt } : {}), ...(stepDeadlines ? { stepDeadlines: [...stepDeadlines] } : {}),
+  ...(stepEstimatedMinutes ? { stepEstimatedMinutes: [...stepEstimatedMinutes] } : {})
 })
 const taskId = value => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
 const isPendingItem = item => item?.status === 'pending' || item?.status === 'error'
@@ -102,11 +103,24 @@ function waitForSuggestionPoll(milliseconds, signal) {
 }
 
 export function copyTaskDraft(task) {
+  const stepEstimatedMinutes = task.steps.map(step => step.estimatedMinutes ?? null)
   return normalizeDraft({
     title: task.title, category: task.category, deadlineAt: task.deadlineAt,
     steps: task.steps.map(step => step.description),
-    stepDeadlines: task.steps.map(step => step.deadlineAt)
+    stepDeadlines: task.steps.map(step => step.deadlineAt),
+    ...(stepEstimatedMinutes.some(value => value != null) ? { stepEstimatedMinutes } : {})
   })
+}
+
+function normalizeStepEstimates(values, count) {
+  if (values == null) return undefined
+  if (!Array.isArray(values) || values.length !== count) throw flowError('INVALID_ESTIMATE')
+  const normalized = values.map(value => {
+    if (value == null) return null
+    if (!Number.isSafeInteger(value) || value < 1 || value > 720) throw flowError('INVALID_ESTIMATE')
+    return value
+  })
+  return normalized.some(value => value != null) ? normalized : undefined
 }
 
 function normalizeDraft(draft) {
@@ -121,8 +135,10 @@ function normalizeDraft(draft) {
     throw flowError('INVALID_DEADLINE')
   }
   const stepDeadlines = draft.stepDeadlines?.map(normalizeDeadline)
+  const stepEstimatedMinutes = normalizeStepEstimates(draft.stepEstimatedMinutes, steps.length)
   return { title, ...(category === undefined ? {} : { category }), steps,
-    ...(deadlineAt ? { deadlineAt } : {}), ...(stepDeadlines?.some(Boolean) ? { stepDeadlines } : {}) }
+    ...(deadlineAt ? { deadlineAt } : {}), ...(stepDeadlines?.some(Boolean) ? { stepDeadlines } : {}),
+    ...(stepEstimatedMinutes ? { stepEstimatedMinutes } : {}) }
 }
 
 function normalizeDeadline(value) {
@@ -161,7 +177,9 @@ function normalizeToolPaths(rawPaths, fallbackCandidate) {
       if (!validText(label, 40) || !validText(approach, 200) || labels.has(key)) return undefined
       const title = path.title ?? fallbackCandidate.title
       const category = path.category ?? fallbackCandidate.category
-      paths.push({ label, approach, ...normalizeDraft({ title, category, steps: path.steps }) })
+      const stepEstimatedMinutes = path.stepEstimatedMinutes ?? fallbackCandidate.stepEstimatedMinutes
+      paths.push({ label, approach, ...normalizeDraft({ title, category, steps: path.steps,
+        ...(stepEstimatedMinutes ? { stepEstimatedMinutes } : {}) }) })
       labels.add(key)
     }
     return paths
@@ -390,8 +408,12 @@ export function readStoredQueueItem(item) {
         || (draft.category !== undefined && typeof draft.category !== 'string')) invalidChat()
     const deadlineAt = normalizeDeadline(draft.deadlineAt)
     if (draft.stepDeadlines != null && (!Array.isArray(draft.stepDeadlines) || draft.stepDeadlines.length !== draft.steps.length)) invalidChat()
+    let stepEstimatedMinutes
+    try { stepEstimatedMinutes = normalizeStepEstimates(draft.stepEstimatedMinutes, draft.steps.length) }
+    catch { invalidChat() }
     return { label: path.label, approach: path.approach,
-      draft: cloneDraft({ ...draft, deadlineAt, stepDeadlines: draft.stepDeadlines?.map(normalizeDeadline) }) }
+      draft: cloneDraft({ ...draft, deadlineAt, stepDeadlines: draft.stepDeadlines?.map(normalizeDeadline),
+        ...(stepEstimatedMinutes ? { stepEstimatedMinutes } : {}) }) }
   })
   const status = item.status === 'saving' ? 'pending' : item.status
   const savedTaskId = status === 'saved' ? item.savedTaskId : null
@@ -413,6 +435,7 @@ function message(error) {
   const messages = {
     INVALID_DRAFT: '请填写 1–200 字的标题，以及 2–5 个小步骤（每步最多 500 字）。',
     INVALID_DEADLINE: '请选择有效的截止日期和时间。',
+    INVALID_ESTIMATE: '步骤推荐用时须为 1–720 分钟的整数。',
     INVALID_DESCRIPTION: '请输入 1–2000 字的任务描述。',
     INVALID_CHAT_RESPONSE: 'AI 未返回有效答复或引用，请手动重试；任务草稿已保留。',
     HELP_CONTEXT_STALE: '任务、步骤或专注已变化，请返回任务详情或专注页重新选择。',
@@ -474,7 +497,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     items: [], nextBeforeId: null, nextCursor: null, deadlineOrder: 'asc', orderMode: 'deadline',
     taskOrderVersion: null, stepOrdering: null, listLoaded: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
     pending: null, suggestionRequest: null, suggestionSettled: false, busy: '', error: '', notice: '', online: initiallyOnline, recoveryError: false,
-    candidateQueue: [], activeQueueId: null, replaceTargetId: null, candidateDecision: null, batchSaveProgress: null })
+    candidateQueue: [], activeQueueId: null, replaceTargetId: null, candidateDecision: null, batchSaveProgress: null, batchSavedResult: null })
   let disposed = false
   let sequence = 0
   let controller
@@ -507,7 +530,8 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
   const freezePending = (id, key, payload, candidate = false, queueId) => Object.freeze({ userId: id, key,
     ...(candidate ? { candidate: true } : {}), ...(queueId ? { queueId } : {}),
     payload: Object.freeze({ ...payload, steps: Object.freeze([...payload.steps]),
-      ...(payload.stepDeadlines ? { stepDeadlines: Object.freeze([...payload.stepDeadlines]) } : {}) }) })
+      ...(payload.stepDeadlines ? { stepDeadlines: Object.freeze([...payload.stepDeadlines]) } : {}),
+      ...(payload.stepEstimatedMinutes ? { stepEstimatedMinutes: Object.freeze([...payload.stepEstimatedMinutes]) } : {}) }) })
   const stopWatchingDescription = suggestionJobs ? watch(() => state.description, () => {
     if (state.suggestionRequest && state.busy === 'generating') controller?.abort()
     state.suggestionRequest = null
@@ -588,7 +612,8 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       sourceRequestId: tool.requestId, pathIndex, durable: false, checked: false,
       status: 'pending', savedTaskId: null, error: '', selectedPathIndex: 0, suggestionMeta: null,
       paths: [{ label: path.label, approach: path.approach, draft: cloneDraft({
-        title: composePathTitle(tool.candidate.title, path.title, path.label), category: path.category, steps: path.steps
+        title: composePathTitle(tool.candidate.title, path.title, path.label), category: path.category, steps: path.steps,
+        ...(path.stepEstimatedMinutes ? { stepEstimatedMinutes: path.stepEstimatedMinutes } : {})
       }) }]
     }))
   }
@@ -712,7 +737,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     Object.assign(state, { user: null, inbox: [], storageWarning: '', description: '', savedTask: null, savedCandidateTaskId: null, stepOrdering: null, draft: emptyDraft(),
       selectedCandidateId: null, suggestion: null, pending: null, suggestionRequest: null, suggestionSettled: false,
       notice: '', recoveryError: false, messages: [], conversationId: null, chatRetry: null, chatPreview: null,
-      candidateQueue: [], activeQueueId: null, replaceTargetId: null, candidateDecision: null, batchSaveProgress: null })
+      candidateQueue: [], activeQueueId: null, replaceTargetId: null, candidateDecision: null, batchSaveProgress: null, batchSavedResult: null })
     try {
       // If the authenticated Assistant route just opened, try verifying identity even in offline mode.
       if (!assistantSession || id !== undefined) requireOnline()
@@ -791,8 +816,13 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         await api.suggest(description, { signal: operation.signal })
       if (!current(operation) || operation.signal.aborted || suggestion === undefined) return
       const draft = normalizeDraft(suggestion)
+      if (!draft.stepEstimatedMinutes && positiveNumber(suggestion.suggestedTimeboxSeconds)) {
+        const firstMinutes = Math.min(720, Math.max(1, Math.ceil(suggestion.suggestedTimeboxSeconds / 60)))
+        draft.stepEstimatedMinutes = [firstMinutes, ...draft.steps.slice(1).map(() => null)]
+      }
       if (assistantSession) {
         syncDraftToActiveItem()
+        state.batchSavedResult = null
         const { suggestedTimeboxSeconds, reason } = suggestion
         const item = makeQueueItem({ source: 'suggestion', draft, suggestionMeta: { suggestedTimeboxSeconds, reason } })
         item.userPrompt = description
@@ -1229,10 +1259,11 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     Object.assign(state, { inbox: [], messages: [], conversationId: null, chatRetry: null, chatPreview: null, draft: emptyDraft(),
       selectedCandidateId: null, suggestion: null,
       suggestionRequest: null, suggestionSettled: false, description: '',
-      candidateQueue: [], activeQueueId: null, replaceTargetId: null, candidateDecision: null, batchSaveProgress: null })
+      candidateQueue: [], activeQueueId: null, replaceTargetId: null, candidateDecision: null, batchSaveProgress: null, batchSavedResult: null })
   }
 
   function focusQueueItem(item) {
+    state.batchSavedResult = null
     if (item.id !== state.activeQueueId) {
       syncDraftToActiveItem()
       loadQueueItemIntoEditor(item)
@@ -1429,6 +1460,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     const operation = start('saving')
     try {
       requireOnline()
+      if (assistantSession) state.batchSavedResult = null
       if (assistantSession && !item) {
         item = makeQueueItem({ source: 'manual', draft: state.draft })
         state.candidateQueue.push(item)
@@ -1445,8 +1477,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
       if (!current(operation) || !savedId) return
       if (item) {
         markQueueSaved(item, savedId)
-        const next = queueItem(findNextPendingId(item.id))
-        if (next) loadQueueItemIntoEditor(next)
+        state.activeQueueId = item.id
         state.notice = '任务已保存。'
         persistAssistantSession()
         clearPending()
@@ -1489,7 +1520,9 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     }
     const operation = start('saving')
     state.notice = ''
+    state.batchSavedResult = null
     let savedCount = 0
+    const savedItems = []
     try {
       for (const [index, item] of targets.entries()) {
         state.batchSaveProgress = { current: index + 1, total: targets.length }
@@ -1497,17 +1530,32 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
         requireOnline()
         item.status = 'saving'
         persistAssistantSession()
-        const savedId = (await saveDraft(operation, payloads[index], item))?.savedId
+        const saved = await saveDraft(operation, payloads[index], item)
+        const savedId = saved?.savedId
         if (!current(operation) || !savedId) return
         markQueueSaved(item, savedId)
         savedCount++
+        const draft = item.paths[item.selectedPathIndex].draft
+        const ests = saved.task?.steps?.map(s => s.estimatedMinutes) ?? draft.stepEstimatedMinutes ?? []
+        const allEst = ests.length === draft.steps.length && ests.every(v => Number.isSafeInteger(v) && v >= 1 && v <= 720)
+        savedItems.push({
+          id: savedId,
+          queueId: item.id,
+          title: saved.task?.title ?? draft.title,
+          stepCount: saved.task?.steps?.length ?? draft.steps.length,
+          totalMinutes: allEst ? ests.reduce((a, b) => a + b, 0) : null
+        })
         persistAssistantSession()
         clearPending()
         await notifySaved(operation, savedId)
         if (!current(operation)) return
       }
-      const next = queueItem(findNextPendingId())
-      if (next) loadQueueItemIntoEditor(next)
+      if (savedItems.length === 1) {
+        const single = queueItem(savedItems[0].queueId)
+        if (single) state.activeQueueId = single.id
+      } else if (savedItems.length > 1) {
+        state.batchSavedResult = { items: savedItems, partial: false, totalTargets: targets.length }
+      }
       state.notice = `已保存 ${savedCount} 项任务。`
       persistAssistantSession()
     } catch (error) {
@@ -1736,15 +1784,28 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     state.draft.stepDeadlines ??= state.draft.steps.map(() => null)
     state.draft.stepDeadlines[index] = value
   }
+  function setDraftStepEstimate(index, value) {
+    if (!mayAct() || state.pending || index < 0 || index >= state.draft.steps.length) return false
+    if (value != null && (!Number.isSafeInteger(value) || value < 1 || value > 720)) return false
+    state.draft.stepEstimatedMinutes ??= state.draft.steps.map(() => null)
+    state.draft.stepEstimatedMinutes[index] = value ?? null
+    if (state.draft.stepEstimatedMinutes.every(entry => entry == null)) delete state.draft.stepEstimatedMinutes
+    syncDraftToActiveItem()
+    persistAssistantSession()
+    return true
+  }
   function addStep() {
     if (!mayAct() || state.pending || state.draft.steps.length >= 5) return
     state.draft.steps.push('')
     state.draft.stepDeadlines?.push(null)
+    state.draft.stepEstimatedMinutes?.push(null)
   }
   function removeStep(index) {
     if (!mayAct() || state.pending || state.draft.steps.length <= 2) return
     state.draft.steps.splice(index, 1)
     state.draft.stepDeadlines?.splice(index, 1)
+    state.draft.stepEstimatedMinutes?.splice(index, 1)
+    if (state.draft.stepEstimatedMinutes?.every(entry => entry == null)) delete state.draft.stepEstimatedMinutes
   }
   function setOnline(online) {
     state.online = online
@@ -1769,7 +1830,7 @@ export function createTaskWorkspace(api, { storage, createRequestKey = () => cry
     selectQueueItem, selectQueuePath, toggleQueueChecked, toggleChatCandidate, isChatCandidateSelected,
     addManualQueueItem, discardQueueItem, restoreQueueItem,
     resetConversation, persistAssistantSession, confirmSelected, receiveWorkspaceMessages, useInboxMessage, consumeWorkspaceDescription,
-    setDraftStepDeadline, setSort, setDeadlineOrder: setSort, reorder, updateDeadline,
+    setDraftStepDeadline, setDraftStepEstimate, setSort, setDeadlineOrder: setSort, reorder, updateDeadline,
     completeStep: stepId => changeTask('completeStep', stepId),
     completeTask: () => changeTask('completeTask'), cancelTask: () => changeTask('cancelTask') }
 }

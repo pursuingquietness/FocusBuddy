@@ -641,6 +641,34 @@ class BusinessDataPostgresTest {
         assertReason(() -> service.listTasks(10, null), BusinessDataException.Reason.FORBIDDEN);
     }
 
+    @Test
+    void stepEstimatedMinutesPersistThroughCreateReadAndScheduleInputs() {
+        UUID key = UUID.randomUUID();
+        var saved = service.createTask(new CreateTaskCommand(key, "减少含糖饮料的摄入", "健康",
+                List.of("写下今天喝过的含糖饮料", "选一种无糖饮品替代", "把含糖饮料收进柜子"),
+                null, null, List.of(5, 2, 1)));
+        assertThat(saved.task().estimatedMinutes()).isEqualTo(8);
+        assertThat(saved.steps()).extracting(TaskStep::estimatedMinutes).containsExactly(5, 2, 1);
+
+        var loaded = service.getTask(saved.task().id()).orElseThrow();
+        assertThat(loaded.task().estimatedMinutes()).isEqualTo(8);
+        assertThat(loaded.steps()).extracting(TaskStep::estimatedMinutes).containsExactly(5, 2, 1);
+
+        // Idempotent replay returns identical estimates, whereas changing estimates conflicts
+        var replayed = service.createTask(new CreateTaskCommand(key, "减少含糖饮料的摄入", "健康",
+                List.of("写下今天喝过的含糖饮料", "选一种无糖饮品替代", "把含糖饮料收进柜子"),
+                null, null, List.of(5, 2, 1)));
+        assertThat(replayed.task().id()).isEqualTo(saved.task().id());
+        assertReason(() -> service.createTask(new CreateTaskCommand(key, "减少含糖饮料的摄入", "健康",
+                List.of("写下今天喝过的含糖饮料", "选一种无糖饮品替代", "把含糖饮料收进柜子"),
+                null, null, List.of(2, 2, 1))), BusinessDataException.Reason.CONFLICT);
+
+        // Schedule repository reads the exact persisted task & step estimates
+        var scheduleRows = tasks.executionSteps(userA, saved.task().id());
+        assertThat(scheduleRows).extracting(TaskRepository.ScheduleInput::taskEstimate).containsOnly(8);
+        assertThat(scheduleRows).extracting(TaskRepository.ScheduleInput::stepEstimate).containsExactly(5, 2, 1);
+    }
+
     @AfterAll
     void dropOnlyTheRandomSchemaOwnedByThisTest() {
         identity.remove();

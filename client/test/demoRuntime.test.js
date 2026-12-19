@@ -17,6 +17,7 @@ test('fake suggestion uses the real strict candidate DTO and never marks a task 
  const reply=fakeMessage({input:{messages:[{role:'system',content:'suggestedFirstStep'},{role:'user',content:'准备分享'}]}})
  const candidate=JSON.parse(reply.content)
  assert.deepEqual(candidate.steps,['打开论文摘要','写下一条问题'])
+ assert.deepEqual(candidate.stepEstimatedMinutes,[2,3])
  assert.equal(candidate.suggestedFirstStep,candidate.steps[0])
  assert.equal(candidate.suggestedTimeboxSeconds,120)
  assert.deepEqual(candidate.evidenceRecordIds,[])
@@ -26,7 +27,7 @@ test('fake chat requests only the actual allowlisted create tool without credent
  const reply=fakeMessage({input:{messages:[{role:'user',content:'创建任务'}]}})
  const call=reply.tool_calls[0]
  assert.equal(call.function.name,'create_micro_task')
- assert.deepEqual(JSON.parse(call.function.arguments),{title:'准备论文分享',category:'general',steps:['打开论文摘要','写下一条问题']})
+ assert.deepEqual(JSON.parse(call.function.arguments),{title:'准备论文分享',category:'general',steps:['打开论文摘要','写下一条问题'],stepEstimatedMinutes:[2,3]})
 })
 test('fake evidence response preserves original decimal IDs for real server validation',()=>{
  const record={event_id:'9223372036854775807',task_id:70,reported_started:false}

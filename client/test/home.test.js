@@ -33,3 +33,20 @@ test('only a current eligible confirmed block takes precedence, including rest',
   assert.equal(nextAction({ ...schedule, items: [] }, [soon], now).title, soon.title)
   assert.equal(nextAction({ blocks: [{ ...block, ref: null }] }, [soon], now).title, '休息一下')
 })
+
+test('home prioritizes first confirmed today-plan step before fallback task ranking', () => {
+  const todayPlanSchedule = {
+    blocks: [],
+    items: [],
+    todayPlan: {
+      confirmed: {
+        flatSteps: [{ ref: { taskId: 42, stepId: 4201 }, label: '编写 Redis 淘汰单测', minutes: 20 }]
+      }
+    }
+  }
+  const picked = nextAction(todayPlanSchedule, [soon], now)
+  assert.equal(picked.taskId, 42)
+  assert.equal(picked.title, '编写 Redis 淘汰单测')
+  assert.equal(picked.reason, '今日计划下一步')
+  assert.equal(picked.scheduled, true)
+})

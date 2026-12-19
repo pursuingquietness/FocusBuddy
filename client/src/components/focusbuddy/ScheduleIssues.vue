@@ -3,22 +3,31 @@ import { computed, ref } from 'vue'
 import { groupIssues } from '../../constants/scheduleIssues.js'
 import WorkspaceIcon from './WorkspaceIcon.vue'
 
-const props = defineProps({ view: { type: Object, required: true } })
-defineEmits(['windows'])
+const props = defineProps({
+  view: { type: Object, required: true }, working: { type: Array, default: () => [] },
+  selectedTaskIds: { type: Array, default: null }, eligibleTaskCount: { type: Number, default: 0 }
+})
+defineEmits(['windows', 'locate'])
+const unselectedCount = computed(() => props.selectedTaskIds === null ? 0 : props.eligibleTaskCount - props.selectedTaskIds.length)
 const expanded = ref({ unplanned: false, conflicts: false })
 const sections = computed(() => [
   { key: 'conflicts', title: '时间冲突' },
-  { key: 'unplanned', title: '未安排' }
-].filter(section => props.view[section.key].length).map(section => ({
+  { key: 'unplanned', title: props.selectedTaskIds === null ? '未安排' : '已选但未排入' }
+].map(section => ({
   ...section, count: props.view[section.key].length,
-  ...groupIssues(props.view.tasks, props.view[section.key])
-})))
+  ...groupIssues(props.view.tasks, props.view[section.key], section.key === 'conflicts' ? props.working : [],
+    section.key === 'unplanned' ? props.selectedTaskIds : null)
+})).filter(section => section.groups.length))
 </script>
 
 <template>
-  <details class="fp-panel schedule-issues" :open="sections.length > 0">
-    <summary>未安排与时间冲突<span v-if="!sections.length">（0）</span></summary>
-    <p v-if="!sections.length" class="fp-caption">暂无未安排项目或冲突。</p>
+  <details v-if="sections.length" class="schedule-issues">
+    <summary>
+      <span v-for="section in sections" :key="section.key" :class="section.key">
+        {{ section.title }} {{ section.key === 'conflicts' ? section.count + ' 项' : section.taskCount ? section.taskCount + ' 个任务' : '休息' }}
+      </span>
+    </summary>
+    <p v-if="unselectedCount > 0" class="fp-caption">另有 {{ unselectedCount }} 个任务未选入本次生成范围</p>
     <section v-for="section in sections" :key="section.key" :class="section.key" class="issue-section">
       <h3>{{ section.title }}<span v-if="section.key === 'conflicts'">{{ section.count }} 项</span></h3>
       <p v-if="section.key === 'unplanned' && (view.update || view.draft)" class="fp-caption">按当前候选日程统计</p>
@@ -42,7 +51,10 @@ const sections = computed(() => [
         </summary>
         <ul>
           <li v-for="(row, index) in group.rows" :key="index">
-            {{ row.label }}<span v-if="section.reasons.length > 1"> · {{ row.explanation }}</span>
+            <button type="button" class="fb-text-button"
+              @click="$emit('locate', { type: row.blockKey || !row.ref ? 'block' : 'task', ref: row.ref, blockKey: row.blockKey ?? null })">
+              {{ row.label }}<span v-if="section.reasons.length > 1"> · {{ row.explanation }}</span>
+            </button>
           </li>
         </ul>
       </details>
@@ -53,10 +65,15 @@ const sections = computed(() => [
       </button>
     </section>
   </details>
+  <p v-else-if="unselectedCount > 0" class="fp-caption schedule-scope-note">另有 {{ unselectedCount }} 个任务未纳入本次生成范围</p>
 </template>
 
 <style scoped>
-.schedule-issues > summary { cursor: pointer; font-weight: 600; }
+.schedule-scope-note { margin: 0; color: var(--fb-text-muted); }
+.schedule-issues { min-width: 0; }
+.schedule-issues > summary { cursor: pointer; font-weight: 600; padding: 10px 0; line-height: 24px; }
+.schedule-issues > summary span { display: inline-block; margin-right: 12px; }
+.schedule-issues > summary .conflicts { color: var(--fb-warning-text); }
 .issue-section { margin-top: 18px; min-width: 0; overflow-wrap: anywhere; }
 .issue-section + .issue-section { padding-top: 16px; border-top: 1px solid var(--fb-border); }
 .issue-section h3 { display: flex; justify-content: space-between; align-items: center; font-size: 15px; font-weight: 600; }

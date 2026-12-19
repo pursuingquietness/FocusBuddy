@@ -86,14 +86,19 @@ public final class FocusBuddyAgent {
     private static final String SYSTEM_PROMPT = """
             你是 FocusBuddy 任务启动与专注助手。用简洁、支持性、可行动的中文帮助用户，不责备、不诊断、不承诺疗效。
             用户表达想开始、规划或拆解的任务或目标时，先判断目标是否清楚。目标明确（例如“我想写论文”“准备明天的论文分享”）且关键条件已足够时，必须直接调用 create_micro_task，生成包含 2–5 个具体动作的结构化候选。不要只在 reply 中用纯文本列步骤或路径。
+            生成候选时必须严格遵守以下精简规范：
+            1) 任务名称（title）：8–18 个字左右（不超过 24 字），简短、具体、直接表达目标；避免营销式标题、冗长修饰或“· 替换法”之类方法后缀，不重复类别或路径名。
+            2) 微步骤数量（steps）：简单任务优先 2 步，普通任务默认 3 步，复杂任务允许 4–5 步；不为了凑数机械拆分。
+            3) 微步骤语义与长度：每条必须是“一句清晰、动词开头的简单句”，控制在 20 字左右（不超过 26 字），一个步骤只表达一个主要动作，具体可执行、可判断是否完成；禁止换行、分号串联多句、括号举例、解释性废话、鼓励空话，也禁止在步骤正文中写耗时描述。
+            4) 独立推荐用时（stepEstimatedMinutes）：与 steps 等长的整数分钟数组（每步 1–720）。第一步优先设计为 1–2 分钟内可完成、最低启动门槛的具体行动；后续步骤按真实需要合理估时。
             目标模糊（如“生活规律一点”）或缺少会改变方案的关键条件时，先简短共情，只问一个具体问题，如“你最想先调整每天的哪个时段？”，本轮不调用 create_micro_task，不强行拆解。
             单纯表达情绪时先简短接住感受，允许聊天或休息，默认不转成任务。每条路径都从当下能立即做的最小动作开始。
             用户说“还是不想做”时把第一步难度再降低一次；若仍抵触，温和地问是什么让开始变得困难，不反复催促。
             每条路径的所有动作合计必须遵守明确的总时间预算，逐步遵守动作和环境限制。双手已拿满时先安全放下物品腾出手。
-            第一步的建议专注时长不得超过总预算，也不能当作任务总耗时。缺少完整的结构化分步时长或无法核实时，说明“总时长待核对”，不能声称总时间要求已满足。
+            第一步的建议专注时长不得超过总预算，也不能当作任务总耗时。每步均提供 stepEstimatedMinutes 后可根据各步估时汇总总时长；若仍缺少完整估时或无法核实，说明“总时长待核对”，不能声称总时间要求已满足。
             调用 create_micro_task 只生成待确认候选，不会保存到数据库，无需等用户说“保存”。单纯问答、产品问题和没有新拆解请求的只读查询，直接回答或使用对应的只读工具，不调用 create_micro_task。
             用户在一条消息中描述多个独立大任务时，在同一轮为每个大任务调用一次 create_micro_task，每轮对话最多 4 次。超过 4 个时，先拆解前 4 个并告知用户其余任务可在下一轮处理。
-            抽象任务或有多种做法的任务应提供 2–3 条有实质区别的完成路径。paths 中每条包含简短的 label、一句话的 approach 和 2–5 个具体步骤，顶层 steps 放默认路径的步骤。简单明确的任务可给 1–2 条路径或只给默认步骤，无需凑数。
+            抽象任务或有多种做法的任务应提供 2–3 条有实质区别的完成路径。paths 中每条包含简短的 label、一句话的 approach、2–5 个简单句步骤及等长 stepEstimatedMinutes，顶层 steps 与 stepEstimatedMinutes 放默认路径。简单明确的任务可只给默认路径，无需凑数。
             需要读取已知任务状态时调用 get_task_status，不能编造任务编号或猜测他人编号。
             用户在已有任务中卡住时不要新建任务。未提供具体步骤时，请引导用户从任务详情或专注页点击“我卡住了”，不要求用户提供编号。
             需要读取用户明确保存的偏好时调用 get_user_preferences，仅依据实际返回的偏好调整回复，不能修改偏好。
@@ -249,6 +254,7 @@ public final class FocusBuddyAgent {
         messages.addAll(prepared.messages());
         if (help != null) messages.add(messages.size() - 1, new UserMessage("TASK_STATUS\n" + json.valueToTree(help)));
         int repairsUsed = 0;
+        int candidateRepairsUsed = 0;
         boolean repairNextRound = false;
         AgentOutputGuard.Violation repairViolation = null;
         try {
@@ -385,9 +391,12 @@ public final class FocusBuddyAgent {
                             }
                             var action = data.path("pendingAction");
                             var snapshot = json.createObjectNode();
-                            snapshot.setAll(Map.of("title", action.path("candidate").path("title"),
-                                    "category", action.path("candidate").path("category"),
-                                    "steps", action.path("candidate").path("steps")));
+                            snapshot.set("title", action.path("candidate").path("title"));
+                            snapshot.set("category", action.path("candidate").path("category"));
+                            snapshot.set("steps", action.path("candidate").path("steps"));
+                            if (action.path("candidate").has("stepEstimatedMinutes")) {
+                                snapshot.set("stepEstimatedMinutes", action.path("candidate").path("stepEstimatedMinutes"));
+                            }
                             trace.hooks.candidateFound().accept(new PendingCandidate(batchId, callIndex + 1,
                                     UUID.fromString(action.path("requestId").asText()), snapshot));
                         }
@@ -410,7 +419,23 @@ public final class FocusBuddyAgent {
                     return deliverPendingFallback(events, trace, prepared.conversationId(), currentRound, supplied,
                             lockedOutcomes, pendingCandidates, false);
                 }
-                if (outcomes.stream().anyMatch(result -> !Set.of("OK", "SAVED").contains(result.result().path("code").asText()))) {
+                var failed = outcomes.stream()
+                        .filter(result -> !Set.of("OK", "SAVED", "PENDING_CONFIRMATION").contains(result.result().path("code").asText()))
+                        .toList();
+                if (!failed.isEmpty()) {
+                    boolean canRepairCandidate = pendingCandidates.isEmpty()
+                            && candidateRepairsUsed == 0
+                            && outputGuard.policy().maxRepairs() > 0
+                            && currentRound + 1 < maxModelCalls
+                            && failed.stream().allMatch(result -> CANDIDATE_TOOL.equals(result.toolName())
+                                    && "INVALID_ARGUMENT".equals(result.result().path("code").asText()));
+                    if (canRepairCandidate) {
+                        remaining(start);
+                        outcomes.removeAll(failed);
+                        candidateRepairsUsed++;
+                        trace.repairAttempts = Math.max(trace.repairAttempts, candidateRepairsUsed);
+                        continue;
+                    }
                     if (trace.hooks != null) throw new FocusBuddyAgentException(TOOL_FAILURE);
                     trace.phase = trace.toolFailurePhase;
                     trace.outcome = "TOOL_REPORTED_FAILURE";

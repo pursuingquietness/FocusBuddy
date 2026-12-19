@@ -54,7 +54,18 @@ export function createScheduleJobs(api, { requestKey = () => crypto.randomUUID()
   let pending = null
   async function run(date, change, { retry = false, signal } = {}) {
     if (retry && pending?.date !== date) return null
-    const snapshot = retry ? pending : Object.freeze({ date, change: Object.freeze({ ...change }), id: requestKey() })
+    if (!retry && pending?.date === date) {
+      throw Object.assign(new Error('当前日期已有未完成的 AI 生成任务，请先查询或重试本次生成。'), {
+        code: 'SCHEDULE_JOB_PENDING'
+      })
+    }
+    const snapshot = retry ? pending : Object.freeze({
+      date, id: requestKey(),
+      change: Object.freeze({
+        ...change,
+        ...(Array.isArray(change.selectedTaskIds) ? { selectedTaskIds: Object.freeze([...change.selectedTaskIds]) } : {})
+      })
+    })
     pending = snapshot
     try {
       const response = await api.submitScheduleGeneration(snapshot.date, snapshot.change, snapshot.id, { signal })

@@ -83,6 +83,7 @@ public final class TaskSuggestionService {
         String outcome = "INTERNAL_ERROR";
         boolean complete = false;
         boolean formatCleaned = false;
+        int repairAttempts = 0;
         TaskSuggestion.ParseFailure parseFailure = TaskSuggestion.ParseFailure.NONE;
         Future<String> pending = null;
         try {
@@ -107,15 +108,25 @@ public final class TaskSuggestionService {
             if (remaining <= 0) throw new TimeoutException();
             String output = pending.get(remaining, TimeUnit.NANOSECONDS);
             complete = output != null;
-            String candidate = output;
-            if (outputGuardPolicy.cleanMarkdownFence() && TaskSuggestion.isWithinRawSizeLimit(output)) {
-                String cleaned = AgentOutputGuard.stripSingleFence(output);
-                if (cleaned != null) {
-                    formatCleaned = true;
-                    candidate = cleaned;
-                }
-            }
+            String candidate = cleanCandidate(output);
+            if (!Objects.equals(candidate, output)) formatCleaned = true;
             TaskSuggestion.ParseResult parsed = TaskSuggestion.parseDetailed(candidate, json);
+            if (parsed.suggestion() == null && parsed.failure().isRepairable() && outputGuardPolicy.maxRepairs() > 0) {
+                long repairRemaining = businessDeadline - System.nanoTime();
+                if (repairRemaining <= 0) throw new TimeoutException();
+                repairAttempts = 1;
+                String previousOutput = candidate;
+                String feedback = parsed.failure().repairInstruction();
+                pending = workers.submit(() -> {
+                    if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+                    return model.repair(input, previousOutput, feedback, call);
+                });
+                String repairedOutput = pending.get(repairRemaining, TimeUnit.NANOSECONDS);
+                complete = repairedOutput != null;
+                String repairedCandidate = cleanCandidate(repairedOutput);
+                if (!Objects.equals(repairedCandidate, repairedOutput)) formatCleaned = true;
+                parsed = TaskSuggestion.parseDetailed(repairedCandidate, json);
+            }
             if (parsed.suggestion() == null) {
                 parseFailure = parsed.failure();
                 throw new TaskSuggestionException(INVALID_MODEL_OUTPUT);
@@ -165,10 +176,18 @@ public final class TaskSuggestionService {
         } finally {
             call.finish(LOG, outcome, complete);
             if (usageObserver != null) usageObserver.accept(call.summary());
-            LOG.info("event=focusbuddy_task_suggestion entryPoint=task_suggestion requestId={} status={} formatCleaned={} parseFailure={} elapsedMs={}",
+            LOG.info("event=focusbuddy_task_suggestion entryPoint=task_suggestion requestId={} status={} formatCleaned={} parseFailure={} elapsedMs={} repairAttempts={}",
                     requestId, outcome, formatCleaned, parseFailure.name(),
-                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), repairAttempts);
         }
+    }
+
+    private String cleanCandidate(String output) {
+        if (outputGuardPolicy.cleanMarkdownFence() && TaskSuggestion.isWithinRawSizeLimit(output)) {
+            String cleaned = AgentOutputGuard.stripSingleFence(output);
+            if (cleaned != null) return cleaned;
+        }
+        return output;
     }
 
     private static final class ClaimFailed extends RuntimeException {

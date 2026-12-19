@@ -222,7 +222,7 @@ class FocusBuddyChatControllerTest {
     void streamUsesTheSameToolConfirmationBoundaryAndKeepsArgumentsOutOfEvents() {
         String explanation = "可以先从最短的路径开始，在下方勾选后到右侧确认保存。";
         when(model.stream(any(Prompt.class))).thenReturn(Flux.just(tool("create_micro_task",
-                "{\"title\":\"写提纲\",\"steps\":[\"打开资料\",\"" + PRIVATE_ARGUMENT + "\"]}")),
+                "{\"title\":\"写提纲\",\"steps\":[\"打开资料\",\"" + PRIVATE_ARGUMENT + "\"],\"stepEstimatedMinutes\":[2,3]}")),
                 Flux.just(chunk("{\"reply\":\"" + explanation, ""),
                         chunk("\",\"evidence_record_ids\":[],\"evidence_claims\":[]}", "stop")));
         runner(true).run(context -> {
@@ -566,7 +566,7 @@ class FocusBuddyChatControllerTest {
     void creationReturnsTheActualPendingActionAndNeverTreatsChatConfirmationAsWriteAuthority() {
         String explanation = "先从会议笔记开始，在下方勾选方案后到右侧确认保存。";
         when(model.call(any(Prompt.class))).thenReturn(tool("create_micro_task",
-                "{\"title\":\" Meeting \",\"steps\":[\"Open notes\",\"Write an outline\"]}"), text(explanation, "stop"));
+                "{\"title\":\" Meeting \",\"steps\":[\"Open notes\",\"Write an outline\"],\"stepEstimatedMinutes\":[2,5]}"), text(explanation, "stop"));
         runner(true).run(ctx -> MockMvcBuilders.webAppContextSetup(ctx).build()
                 .perform(request("{\"message\":\"确认创建会议任务\"}"))
                 .andExpect(jsonPath("$.reply").value(explanation))

@@ -3,7 +3,13 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { extractUserTimeLimitMinutes, parseStepMinutes, analyzeCandidateTime } from '../src/constants/candidateGuidance.js'
+import {
+  countVisibleChars,
+  summarizeStepEstimates,
+  extractUserTimeLimitMinutes,
+  parseStepMinutes,
+  analyzeCandidateTime
+} from '../src/constants/candidateGuidance.js'
 
 const clientRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -63,4 +69,25 @@ test('assistant queue and task detail step primary buttons avoid internal copy a
     taskDetailSource,
     /\.step-tools\s+\.fb-button:not\(\.fb-button-primary\):not\(\.fb-button-secondary\)\s*\{\s*color:\s*var\(--fb-primary\);/
   )
+})
+
+test('countVisibleChars and summarizeStepEstimates compute structured totals accurately', () => {
+  assert.equal(countVisibleChars('  写下今天喝过的含糖饮料  '), 11)
+  assert.equal(countVisibleChars('😀abc'), 4)
+  assert.deepEqual(summarizeStepEstimates([2, 3, 5], 3), { allEstimated: true, totalMinutes: 10, validCount: 3 })
+  assert.deepEqual(summarizeStepEstimates([2, null, 5], 3), { allEstimated: false, totalMinutes: null, validCount: 2 })
+  assert.deepEqual(summarizeStepEstimates([2, 0], 2), { allEstimated: false, totalMinutes: null, validCount: 1 })
+  const structured = analyzeCandidateTime(
+    { steps: ['A', 'B', 'C'], stepEstimatedMinutes: [2, 5, 4] },
+    { userPrompt: '总共 10 分钟', suggestedTimeboxSeconds: 120 }
+  )
+  assert.equal(structured.hasStructuredTotal, true)
+  assert.equal(structured.totalMinutes, 11)
+  assert.equal(structured.totalLabel, '预计 11 分钟')
+  assert.match(structured.conflictWarning, /合计 11 分钟已超出/)
+  const withinBudget = analyzeCandidateTime(
+    { steps: ['A', 'B'], stepEstimatedMinutes: [2, 3] },
+    { userPrompt: '总共 10 分钟', suggestedTimeboxSeconds: 120 }
+  )
+  assert.equal(withinBudget.conflictWarning, null)
 })
